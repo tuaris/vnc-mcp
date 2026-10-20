@@ -1326,7 +1326,11 @@ fn callHelperWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, co
     }
     defer allocator.free(request);
 
-    return conn.callWithTimeout(request, timeout_secs);
+    // The connection allocates replies from the pool allocator; hand the
+    // caller a copy in its own (per-call) allocator.
+    const reply = try conn.callWithTimeout(request, timeout_secs);
+    defer conn.allocator.free(reply);
+    return allocator.dupe(u8, reply);
 }
 
 fn helperNotConfigured(allocator: std.mem.Allocator) !JsonValue {
@@ -2456,10 +2460,7 @@ fn calibrationClause(allocator: std.mem.Allocator) ![]u8 {
 pub fn tailorDescriptions(allocator: std.mem.Allocator, root: *std.json.Value) !void {
     const clause = calibrationClause(allocator) catch return;
     defer allocator.free(clause);
-    if (clause.len == 0) {
-        allocator.free(clause);
-        return;
-    }
+    if (clause.len == 0) return;
 
     if (root.* != .array) return;
     for (root.array.items) |*tv| {

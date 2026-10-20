@@ -298,7 +298,8 @@ pub const McpServer = struct {
             return;
         };
         defer parsed.deinit();
-        tools_mod.tailorDescriptions(self.allocator, &parsed.value) catch {};
+        // Tailored strings join the parse arena so they are freed with the tree.
+        tools_mod.tailorDescriptions(parsed.arena.allocator(), &parsed.value) catch {};
 
         const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":{f}}}}}", .{ id_str, std.json.fmt(parsed.value, .{}) });
         defer self.allocator.free(response);
@@ -332,26 +333,58 @@ pub const McpServer = struct {
         // a deadline. For vnc_run_command, respect its timeout parameter;
         // for all other tools, use a 60-second default.
         const timeout_ns: u64 = self.computeToolDeadline(name, arguments);
+
+        // Everything a tool allocates for one call lives in this arena and is
+        // freed after the result is sent. The context is heap-allocated and
+        // owned by whichever side finishes last: normally the caller, or the
+        // worker when the caller abandoned it after a timeout.
         const ToolCtx = struct {
+            arena: std.heap.ArenaAllocator,
+            name: []u8,
+            arguments: ?JsonValue = null,
             value: ?JsonValue = null,
             err_msg: ?[]const u8 = null,
-            done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+            state: std.atomic.Value(u8) = std.atomic.Value(u8).init(running),
+
+            const running: u8 = 0;
+            const done: u8 = 1;
+            const abandoned: u8 = 2;
+
+            fn destroy(ctx: *@This(), backing: std.mem.Allocator) void {
+                ctx.arena.deinit();
+                backing.destroy(ctx);
+            }
         };
 
         const handler = self.tool_handler;
-        const alloc = self.allocator;
-        var tool_ctx = ToolCtx{};
+        const backing = self.allocator;
+        const tool_ctx = try backing.create(ToolCtx);
+        tool_ctx.* = .{ .arena = std.heap.ArenaAllocator.init(backing), .name = undefined };
+        const arena = tool_ctx.arena.allocator();
+        // The request tree is freed by the caller after this returns, so the
+        // worker gets its own copies.
+        tool_ctx.name = arena.dupe(u8, name) catch {
+            tool_ctx.destroy(backing);
+            try self.sendToolError(id, "Out of memory");
+            return;
+        };
+        if (arguments) |a| {
+            const json = std.fmt.allocPrint(arena, "{f}", .{std.json.fmt(a, .{})}) catch null;
+            if (json) |j| tool_ctx.arguments = std.json.parseFromSliceLeaky(JsonValue, arena, j, .{}) catch null;
+        }
 
         const thread = std.Thread.spawn(.{}, struct {
-            fn run(ctx: *ToolCtx, h: @TypeOf(handler), a: std.mem.Allocator, n: []const u8, ar: ?JsonValue) void {
-                ctx.value = h(a, n, ar) catch |err| {
+            fn run(ctx: *ToolCtx, h: @TypeOf(handler), b: std.mem.Allocator) void {
+                const a = ctx.arena.allocator();
+                ctx.value = h(a, ctx.name, ctx.arguments) catch |err| blk: {
                     ctx.err_msg = std.fmt.allocPrint(a, "Tool error: {}", .{err}) catch "Tool error (unknown)";
-                    ctx.done.store(true, .release);
-                    return;
+                    break :blk null;
                 };
-                ctx.done.store(true, .release);
+                if (ctx.state.cmpxchgStrong(ToolCtx.running, ToolCtx.done, .acq_rel, .acquire) != null)
+                    ctx.destroy(b);
             }
-        }.run, .{ &tool_ctx, handler, alloc, name, arguments }) catch {
+        }.run, .{ tool_ctx, handler, backing }) catch {
+            tool_ctx.destroy(backing);
             try self.sendToolError(id, "Failed to spawn tool thread");
             return;
         };
@@ -359,7 +392,7 @@ pub const McpServer = struct {
         // Poll for completion with 100ms intervals
         const deadline = @as(u64, @intCast(std.time.nanoTimestamp())) + timeout_ns;
         var timed_out = false;
-        while (!tool_ctx.done.load(.acquire)) {
+        while (tool_ctx.state.load(.acquire) == ToolCtx.running) {
             if (@as(u64, @intCast(std.time.nanoTimestamp())) >= deadline) {
                 timed_out = true;
                 log.err("tool call '{s}' timed out after {d}s — interrupting", .{ name, timeout_ns / std.time.ns_per_s });
@@ -380,16 +413,23 @@ pub const McpServer = struct {
         if (timed_out) {
             // Wait up to 5s for worker to notice the shutdown and exit
             const grace_deadline = @as(u64, @intCast(std.time.nanoTimestamp())) + 5 * std.time.ns_per_s;
-            while (!tool_ctx.done.load(.acquire)) {
+            while (tool_ctx.state.load(.acquire) == ToolCtx.running) {
                 if (@as(u64, @intCast(std.time.nanoTimestamp())) >= grace_deadline) break;
                 std.Thread.sleep(50 * std.time.ns_per_ms);
             }
-            thread.detach(); // Last resort if worker is truly stuck
-            const timeout_msg = std.fmt.allocPrint(self.allocator, "Tool call timed out after {d} seconds", .{timeout_ns / std.time.ns_per_s}) catch "Tool call timed out";
+            var timeout_buf: [96]u8 = undefined;
+            const timeout_msg = std.fmt.bufPrint(&timeout_buf, "Tool call timed out after {d} seconds", .{timeout_ns / std.time.ns_per_s}) catch "Tool call timed out";
+            if (tool_ctx.state.cmpxchgStrong(ToolCtx.running, ToolCtx.abandoned, .acq_rel, .acquire) == null) {
+                thread.detach(); // Last resort: the worker frees the context when it finishes
+            } else {
+                thread.join();
+                tool_ctx.destroy(backing);
+            }
             try self.sendToolError(id, timeout_msg);
             return;
         }
         thread.join();
+        defer tool_ctx.destroy(backing);
 
         if (tool_ctx.err_msg) |err_msg| {
             try self.sendToolError(id, err_msg);
