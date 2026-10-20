@@ -11,6 +11,7 @@ pub const rfb = struct {
     pub const keysym = @import("rfb/keysym.zig");
 };
 pub const image = @import("image.zig");
+pub const helper = @import("helper.zig");
 pub const registry = registry_mod;
 pub const mcp = struct {
     pub const server = mcp_server;

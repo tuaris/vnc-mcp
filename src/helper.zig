@@ -79,6 +79,9 @@ pub const HelperConnection = struct {
     password: ?[]const u8,
     stream: ?std.net.Stream = null,
     mutex: std.Thread.Mutex = .{},
+    /// Largest accepted response line. A longer one fails the call and drops
+    /// the connection, since its unread tail would desync the next response.
+    max_response: usize = 32 * 1024 * 1024,
 
     /// The password is duplicated — the connection owns its copy so that
     /// re-authentication after an idle drop never touches caller memory
@@ -238,50 +241,36 @@ pub const HelperConnection = struct {
 
     /// Read one newline-delimited response from the stream.
     /// Returns error.ReadTimeout if SO_RCVTIMEO fires (EAGAIN/WouldBlock).
-    /// Returns error.ConnectionFailed for genuine connection loss.
+    /// Returns error.ConnectionFailed for connection loss, including EOF before
+    /// the newline (an incomplete response). Returns error.ResponseTooLarge past
+    /// max_response. Every error path drops the connection.
     fn readResponse(self: *HelperConnection, stream: std.net.Stream) ![]u8 {
-        var response = std.ArrayList(u8){};
-        errdefer response.deinit(self.allocator);
+        var response: std.ArrayList(u8) = .empty;
+        defer response.deinit(self.allocator);
 
         var buf: [8192]u8 = undefined;
         while (true) {
             const n = stream.read(&buf) catch |err| {
                 self.disconnect();
-                response.deinit(self.allocator);
                 // Distinguish SO_RCVTIMEO timeout from real connection loss
                 if (err == error.WouldBlock) return error.ReadTimeout;
                 return error.ConnectionFailed;
             };
             if (n == 0) {
                 self.disconnect();
-                if (response.items.len > 0) break;
-                response.deinit(self.allocator);
                 return error.ConnectionFailed;
             }
 
-            // Check for newline delimiter
-            for (buf[0..n], 0..) |ch, i| {
-                if (ch == '\n') {
-                    try response.appendSlice(self.allocator, buf[0..i]);
-                    const owned = try self.allocator.dupe(u8, response.items);
-                    response.deinit(self.allocator);
-                    return owned;
-                }
+            const nl = std.mem.indexOfScalar(u8, buf[0..n], '\n');
+            const take = nl orelse n;
+            if (response.items.len + take > self.max_response) {
+                log.warn("helper response exceeded {d} bytes, dropping connection", .{self.max_response});
+                self.disconnect();
+                return error.ResponseTooLarge;
             }
-            try response.appendSlice(self.allocator, buf[0..n]);
-
-            // Safety limit: 4MB
-            if (response.items.len > 4 * 1024 * 1024) break;
+            try response.appendSlice(self.allocator, buf[0..take]);
+            if (nl != null) return self.allocator.dupe(u8, response.items);
         }
-
-        if (response.items.len > 0) {
-            const owned = try self.allocator.dupe(u8, response.items);
-            response.deinit(self.allocator);
-            return owned;
-        }
-
-        response.deinit(self.allocator);
-        return error.ConnectionFailed;
     }
 
     /// Send a JSON request and return the response. Thread-safe.
@@ -306,6 +295,8 @@ pub const HelperConnection = struct {
                 log.warn("helper read timeout ({}s) — not retrying", .{if (timeout_secs > 0) timeout_secs else @as(u32, 30)});
                 return error.ReadTimeout;
             }
+            // The command ran; repeating it would produce the same oversized reply.
+            if (err == error.ResponseTooLarge) return error.ResponseTooLarge;
         }
 
         // Retry once with fresh connection (genuine connection loss only)
@@ -347,4 +338,59 @@ pub fn callWithTimeout(allocator: std.mem.Allocator, host: []const u8, port: u16
     var conn = try HelperConnection.init(allocator, host, port, password);
     defer conn.deinit();
     return conn.callWithTimeout(request_json, timeout_secs);
+}
+
+const FakeAgent = struct {
+    server: std.net.Server,
+    second_request: [64]u8 = undefined,
+    second_len: usize = 0,
+
+    fn readLine(stream: std.net.Stream, out: []u8) !usize {
+        var n: usize = 0;
+        while (n < out.len) {
+            var b: [1]u8 = undefined;
+            if (try stream.read(&b) == 0) return error.EndOfStream;
+            if (b[0] == '\n') return n;
+            out[n] = b[0];
+            n += 1;
+        }
+        return error.LineTooLong;
+    }
+
+    /// First connection: one oversized reply. Second: echo which request arrived.
+    fn run(self: *FakeAgent) !void {
+        var buf: [256]u8 = undefined;
+        const c1 = try self.server.accept();
+        defer c1.stream.close();
+        _ = try readLine(c1.stream, &buf);
+        try c1.stream.writeAll("[" ++ "\"x\"," ** 40 ++ "0]\n");
+
+        const c2 = try self.server.accept();
+        defer c2.stream.close();
+        self.second_len = try readLine(c2.stream, &self.second_request);
+        try c2.stream.writeAll("{\"ok\":1}\n");
+    }
+};
+
+test "oversized helper response fails the call and never desyncs the next one" {
+    const allocator = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = FakeAgent{ .server = try addr.listen(.{ .reuse_address = true }) };
+    defer agent.server.deinit();
+    const t = try std.Thread.spawn(.{}, FakeAgent.run, .{&agent});
+
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", agent.server.listen_address.getPort(), null);
+    defer conn.deinit();
+    conn.max_response = 64;
+
+    try std.testing.expectError(error.ResponseTooLarge, conn.call("{\"command\":\"first\"}"));
+    try std.testing.expect(conn.stream == null);
+
+    const resp = try conn.call("{\"command\":\"second\"}");
+    defer allocator.free(resp);
+    t.join();
+
+    try std.testing.expectEqualStrings("{\"ok\":1}", resp);
+    // The oversized call was not retried: the second connection saw only the second request.
+    try std.testing.expectEqualStrings("{\"command\":\"second\"}", agent.second_request[0..agent.second_len]);
 }
