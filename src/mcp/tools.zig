@@ -400,6 +400,13 @@ pub fn handleTool(allocator: std.mem.Allocator, name: []const u8, arguments: ?Js
         return toolBrowserSimple(allocator, arguments, "browser_reset");
     } else if (std.mem.eql(u8, name, "vnc_browser_state")) {
         return toolBrowserSimple(allocator, arguments, "browser_state");
+    } else if (std.mem.eql(u8, name, "vnc_browser_console") or
+        std.mem.eql(u8, name, "vnc_browser_network") or
+        std.mem.eql(u8, name, "vnc_browser_dom") or
+        std.mem.eql(u8, name, "vnc_browser_devtools_eval") or
+        std.mem.eql(u8, name, "vnc_browser_devtools"))
+    {
+        return toolDevtools(allocator, name, arguments);
     } else if (std.mem.eql(u8, name, "vnc_screen_info")) {
         return toolScreenInfo(allocator, arguments);
     } else if (std.mem.eql(u8, name, "vnc_upload_file")) {
@@ -1829,6 +1836,128 @@ fn toolBrowserSimple(allocator: std.mem.Allocator, arguments: ?JsonValue, comman
     return textContent(allocator, response);
 }
 
+// --- Devtools protocol tools (agent rdp_* commands, WinMCP >= 0.9.0) ---
+
+/// How one devtools tool call maps onto an agent rdp_* command: which MCP
+/// arguments are forwarded unchanged, an optional fixed fragment, the
+/// default per-request timeout, and how many sequential devtools requests
+/// the command may make (sizes the transport and R6 deadlines).
+const RdpPlan = struct {
+    command: []const u8,
+    keys: []const []const u8,
+    fixed: ?[]const u8 = null,
+    default_ms: i64 = 15000,
+    requests: u32,
+    required: ?[]const u8 = null,
+};
+
+const rdp_common_keys = [_][]const u8{ "port", "timeout_ms" };
+const rdp_console_keys = rdp_common_keys ++ [_][]const u8{ "since", "limit", "level", "source", "text" };
+const rdp_network_keys = rdp_common_keys ++ [_][]const u8{ "since", "limit", "url", "method", "failed" };
+const rdp_detail_keys = rdp_common_keys ++ [_][]const u8{ "seq", "resource_id", "body", "body_max" };
+const rdp_dom_keys = rdp_common_keys ++ [_][]const u8{ "selector", "all", "limit", "selectors", "html", "html_max" };
+const rdp_eval_keys = rdp_common_keys ++ [_][]const u8{ "expression", "await" };
+const rdp_select_keys = rdp_common_keys ++ [_][]const u8{"browser_id"};
+const rdp_navigate_keys = rdp_common_keys ++ [_][]const u8{ "url", "wait" };
+const rdp_reload_keys = rdp_common_keys ++ [_][]const u8{"bypass_cache"};
+const rdp_profile_keys = rdp_common_keys ++ [_][]const u8{ "profile", "profile_path", "profiles_ini" };
+
+const RdpPlanError = error{ NotDevtools, InvalidAction };
+
+fn rdpPlan(name: []const u8, arguments: ?JsonValue) RdpPlanError!RdpPlan {
+    const args: ?std.json.ObjectMap = if (arguments) |a| (if (a == .object) a.object else null) else null;
+    if (std.mem.eql(u8, name, "vnc_browser_console"))
+        return .{ .command = "rdp_console", .keys = &rdp_console_keys, .requests = 6 };
+    if (std.mem.eql(u8, name, "vnc_browser_network")) {
+        const detail = if (args) |o| (o.get("seq") != null or o.get("resource_id") != null) else false;
+        if (detail) return .{ .command = "rdp_network_detail", .keys = &rdp_detail_keys, .requests = 30 };
+        return .{ .command = "rdp_network", .keys = &rdp_network_keys, .requests = 6 };
+    }
+    if (std.mem.eql(u8, name, "vnc_browser_dom"))
+        return .{ .command = "rdp_dom_query", .keys = &rdp_dom_keys, .requests = 12, .required = "selector" };
+    if (std.mem.eql(u8, name, "vnc_browser_devtools_eval"))
+        return .{ .command = "rdp_eval", .keys = &rdp_eval_keys, .requests = 8, .required = "expression" };
+    if (!std.mem.eql(u8, name, "vnc_browser_devtools")) return error.NotDevtools;
+
+    const action = if (args) |o| (getString(o, "action") orelse "state") else "state";
+    const eq = std.mem.eql;
+    if (eq(u8, action, "state")) return .{ .command = "rdp_state", .keys = &rdp_common_keys, .requests = 6 };
+    if (eq(u8, action, "tabs")) return .{ .command = "rdp_tabs", .keys = &rdp_common_keys, .requests = 3 };
+    if (eq(u8, action, "select_tab")) return .{ .command = "rdp_select_tab", .keys = &rdp_select_keys, .requests = 8, .required = "browser_id" };
+    if (eq(u8, action, "navigate")) return .{ .command = "rdp_navigate", .keys = &rdp_navigate_keys, .default_ms = 30000, .requests = 6, .required = "url" };
+    if (eq(u8, action, "back")) return .{ .command = "rdp_navigate", .keys = &rdp_common_keys, .fixed = "\"history\":\"back\"", .default_ms = 30000, .requests = 6 };
+    if (eq(u8, action, "forward")) return .{ .command = "rdp_navigate", .keys = &rdp_common_keys, .fixed = "\"history\":\"forward\"", .default_ms = 30000, .requests = 6 };
+    if (eq(u8, action, "reload")) return .{ .command = "rdp_reload", .keys = &rdp_reload_keys, .requests = 6 };
+    if (eq(u8, action, "clear")) return .{ .command = "rdp_clear", .keys = &rdp_common_keys, .requests = 1 };
+    if (eq(u8, action, "disconnect")) return .{ .command = "rdp_disconnect", .keys = &rdp_common_keys, .requests = 1 };
+    if (eq(u8, action, "enable_profile")) return .{ .command = "rdp_enable_profile", .keys = &rdp_profile_keys, .requests = 1 };
+    return error.InvalidAction;
+}
+
+fn rdpSocketTimeoutSecs(plan: RdpPlan, arguments: ?JsonValue) u32 {
+    const args: ?std.json.ObjectMap = if (arguments) |a| (if (a == .object) a.object else null) else null;
+    const requested = if (args) |o| getInt(o, "timeout_ms") else null;
+    const ms: u32 = @intCast(@max(1000, @min(requested orelse plan.default_ms, 120000)));
+    return @min(ms / 1000 * plan.requests + 15, 900);
+}
+
+/// Transport timeout (s) for a devtools tool call, or null when `name` is
+/// not a devtools tool. The server's R6 deadline is derived from it.
+pub fn devtoolsTimeoutSecs(name: []const u8, arguments: ?JsonValue) ?u32 {
+    const plan = rdpPlan(name, arguments) catch |err| return switch (err) {
+        error.NotDevtools => null,
+        error.InvalidAction => 15,
+    };
+    return rdpSocketTimeoutSecs(plan, arguments);
+}
+
+/// Forward a devtools tool call to its agent rdp_* command, copying the
+/// planned MCP arguments unchanged.
+fn toolDevtools(allocator: std.mem.Allocator, name: []const u8, arguments: ?JsonValue) !JsonValue {
+    const plan = rdpPlan(name, arguments) catch
+        return textContent(allocator, "Invalid action: use state, tabs, select_tab, navigate, back, forward, reload, clear, disconnect or enable_profile");
+    const args: ?std.json.ObjectMap = if (arguments) |a| (if (a == .object) a.object else null) else null;
+    if (plan.required) |r| {
+        if (args == null or args.?.get(r) == null) {
+            const msg = try std.fmt.allocPrint(allocator, "{s}: missing required argument '{s}'", .{ plan.command, r });
+            return textContent(allocator, msg);
+        }
+    }
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    const w = &aw.writer;
+    var first = true;
+    if (args) |o| {
+        for (plan.keys) |k| {
+            const v = o.get(k) orelse continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            try w.print("{f}:{f}", .{ std.json.fmt(k, .{}), std.json.fmt(v, .{}) });
+        }
+    }
+    if (plan.fixed) |f| {
+        if (!first) try w.writeByte(',');
+        first = false;
+        try w.writeAll(f);
+    }
+    const extra: ?[]const u8 = if (first) null else aw.written();
+    const socket_timeout_secs = rdpSocketTimeoutSecs(plan, arguments);
+
+    const response = callHelperWithTimeout(allocator, arguments, plan.command, extra, socket_timeout_secs) catch |err| {
+        if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
+        if (err == error.ReadTimeout) {
+            const msg = std.fmt.allocPrint(allocator, "{s}: no answer from the agent within {d}s.", .{ plan.command, socket_timeout_secs }) catch return helperNotAvailable(allocator);
+            return textContent(allocator, msg);
+        }
+        if (err == error.ResponseTooLarge) {
+            return textContent(allocator, "Agent response exceeded 32 MB and was discarded; lower limit, body_max or html_max.");
+        }
+        return helperNotAvailable(allocator);
+    };
+    return textContent(allocator, response);
+}
+
 fn toolScreenInfo(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const response = callHelper(allocator, arguments, "screen_info", null) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
@@ -3060,4 +3189,45 @@ test "helper move commits overlay estimate only on status ok" {
     h_pool.deinit();
     rfb_thread.join();
     h_thread.join();
+}
+
+fn testArgs(arena: std.mem.Allocator, json: []const u8) !?JsonValue {
+    return try std.json.parseFromSliceLeaky(JsonValue, arena, json, .{});
+}
+
+test "devtools tools map to agent rdp_* commands" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expectEqualStrings("rdp_console", (try rdpPlan("vnc_browser_console", null)).command);
+    try std.testing.expectEqualStrings("rdp_network", (try rdpPlan("vnc_browser_network", try testArgs(a, "{\"since\":3}"))).command);
+    try std.testing.expectEqualStrings("rdp_network_detail", (try rdpPlan("vnc_browser_network", try testArgs(a, "{\"seq\":3}"))).command);
+    try std.testing.expectEqualStrings("rdp_network_detail", (try rdpPlan("vnc_browser_network", try testArgs(a, "{\"resource_id\":1e10}"))).command);
+    try std.testing.expectEqualStrings("rdp_state", (try rdpPlan("vnc_browser_devtools", null)).command);
+
+    const back = try rdpPlan("vnc_browser_devtools", try testArgs(a, "{\"action\":\"back\"}"));
+    try std.testing.expectEqualStrings("rdp_navigate", back.command);
+    try std.testing.expectEqualStrings("\"history\":\"back\"", back.fixed.?);
+    try std.testing.expectEqualStrings("url", (try rdpPlan("vnc_browser_devtools", try testArgs(a, "{\"action\":\"navigate\"}"))).required.?);
+
+    try std.testing.expectError(error.InvalidAction, rdpPlan("vnc_browser_devtools", try testArgs(a, "{\"action\":\"nope\"}")));
+    try std.testing.expectError(error.NotDevtools, rdpPlan("vnc_browser_eval", null));
+}
+
+test "devtools deadlines scale with timeout_ms and request count" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try std.testing.expect(devtoolsTimeoutSecs("vnc_screenshot", null) == null);
+    // 15 s default x 6 requests + 15 s margin
+    try std.testing.expectEqual(@as(?u32, 105), devtoolsTimeoutSecs("vnc_browser_console", null));
+    // navigate defaults to 30 s per request
+    try std.testing.expectEqual(@as(?u32, 195), devtoolsTimeoutSecs("vnc_browser_devtools", try testArgs(a, "{\"action\":\"navigate\",\"url\":\"x\"}")));
+    // detail: 20 s x 30 requests + 15, under the 900 s cap
+    try std.testing.expectEqual(@as(?u32, 615), devtoolsTimeoutSecs("vnc_browser_network", try testArgs(a, "{\"seq\":1,\"timeout_ms\":20000}")));
+    try std.testing.expectEqual(@as(?u32, 900), devtoolsTimeoutSecs("vnc_browser_network", try testArgs(a, "{\"seq\":1,\"timeout_ms\":120000}")));
+    // timeout_ms is clamped like the agent clamps it
+    try std.testing.expectEqual(@as(?u32, 21), devtoolsTimeoutSecs("vnc_browser_console", try testArgs(a, "{\"timeout_ms\":5}")));
 }

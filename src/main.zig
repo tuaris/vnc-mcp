@@ -15,6 +15,7 @@ pub const helper = @import("helper.zig");
 pub const registry = registry_mod;
 pub const mcp = struct {
     pub const server = mcp_server;
+    pub const tools_module = tools;
 };
 
 test {

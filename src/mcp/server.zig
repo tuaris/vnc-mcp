@@ -276,7 +276,7 @@ pub const McpServer = struct {
         defer self.allocator.free(escaped_instructions);
 
         const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}," ++
-            "\"resources\":{{}}}},\"serverInfo\":{{\"name\":\"vnc-mcp-server\",\"version\":\"0.14.1\"}},\"instructions\":\"{s}\"}}}}", .{ id_str, escaped_instructions });
+            "\"resources\":{{}}}},\"serverInfo\":{{\"name\":\"vnc-mcp-server\",\"version\":\"0.15.0\"}},\"instructions\":\"{s}\"}}}}", .{ id_str, escaped_instructions });
         defer self.allocator.free(response);
 
         try self.writeLine(response);
@@ -481,6 +481,9 @@ pub const McpServer = struct {
             }
             // Default for run_command without explicit timeout: 30s + 10s margin
             return 40 * std.time.ns_per_s;
+        }
+        if (tools_mod.devtoolsTimeoutSecs(name, arguments)) |secs| {
+            return (@as(u64, secs) + 10) * std.time.ns_per_s;
         }
         // All other tools: 60s (allows 30s SO_RCVTIMEO + error handling)
         return 60 * std.time.ns_per_s;
