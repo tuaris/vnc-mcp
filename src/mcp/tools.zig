@@ -2752,14 +2752,17 @@ fn calActionSubmit(allocator: std.mem.Allocator, arguments: ?JsonValue, args: st
         return textContent(allocator, msg);
     }
 
-    const sol = (try cal.solve(allocator, sample_list.items)) orelse {
+    // The solution is stored in pending_cal and outlives this call's arena,
+    // so its residuals must come from the long-lived allocator.
+    const sol = (try cal.solve(global_allocator, sample_list.items)) orelse {
         return textContent(allocator, "ERROR: observations are degenerate (identical positions) — cannot solve a transform. Re-check the marker positions you reported.");
     };
+    var sol_owned = true;
+    errdefer if (sol_owned) global_allocator.free(sol.residuals);
 
     if (sol.rmse > rmse_accept_px and p.rounds < max_rounds) {
-        allocator.free(sol.residuals); // refine round re-solves next submit
-
-        // Place additional markers near the worst residual points
+        // Place additional markers near the worst residual points (reads
+        // sol.residuals — must run before the residuals are freed)
         const worst = worstResidualMarkers(p.markers, sample_list.items, sol, allocator) catch
             return textContent(allocator, "ERROR: internal error building refine round");
         defer allocator.free(worst);
@@ -2799,9 +2802,13 @@ fn calActionSubmit(allocator: std.mem.Allocator, arguments: ?JsonValue, args: st
         if (new_markers.items.len == 0) {
             // No space for refine markers — accept what we have but warn
             p.solution = sol;
+            sol_owned = false;
             const msg = try std.fmt.allocPrint(allocator, "Fit rmse {d:.1}px exceeds the {d:.1}px target, but no room remains to place refine markers. Call action=\"commit\" to accept, or action=\"start\" to retry with fresh screenshots.", .{ sol.rmse, rmse_accept_px });
             return textContent(allocator, msg);
         }
+
+        global_allocator.free(sol.residuals); // refine round re-solves next submit
+        sol_owned = false;
 
         // Merge markers into pending
         const merged_markers = try global_allocator.alloc(CalMarker, p.markers.len + new_markers.items.len);
@@ -2838,11 +2845,13 @@ fn calActionSubmit(allocator: std.mem.Allocator, arguments: ?JsonValue, args: st
     if (sol.rmse > rmse_accept_px) {
         // Max rounds exhausted — offer commit-or-restart
         p.solution = sol;
+        sol_owned = false;
         const msg = try std.fmt.allocPrint(allocator, "Fit rmse {d:.1}px still above {d:.1}px after {d} rounds. The display scaling may be non-uniform (letterboxing or per-region scaling). Call action=\"commit\" to accept this fit, or action=\"start\" to retry. Consider capturing a vnc_grid image and verifying the IDE's rendering scale manually.", .{ sol.rmse, rmse_accept_px, p.rounds });
         return textContent(allocator, msg);
     }
 
     p.solution = sol;
+    sol_owned = false;
 
     // Summarize fit + residuals
     var worst_i: usize = 0;
@@ -2889,9 +2898,7 @@ fn calActionCommit(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
     _ = arguments;
     const p = &(pending_cal orelse
         return textContent(allocator, "ERROR: nothing to commit — call action=\"start\", then submit samples."));
-    _ = p;
-    var pc = pending_cal.?;
-    const sol = pc.solution orelse
+    const sol = p.solution orelse
         return textContent(allocator, "ERROR: no solved transform yet — submit samples first (action=\"submit\").");
 
     const cid_opt = try cal.clientId(allocator);
@@ -2903,22 +2910,22 @@ fn calActionCommit(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
         return textContent(allocator, msg);
     }
 
-    const id = try cal.calibrationId(allocator, cid, pc.endpoint_id, pc.width, pc.height);
+    const id = try cal.calibrationId(allocator, cid, p.endpoint_id, p.width, p.height);
     defer allocator.free(id);
 
     const record = cal.Record{
         .client_id = cid,
         .client_name = cal.clientName(),
         .client_version = cal.clientVersion(),
-        .endpoint_id = pc.endpoint_id,
-        .width = pc.width,
-        .height = pc.height,
+        .endpoint_id = p.endpoint_id,
+        .width = p.width,
+        .height = p.height,
         .x_a = sol.x_a,
         .x_b = sol.x_b,
         .y_a = sol.y_a,
         .y_b = sol.y_b,
         .rmse = sol.rmse,
-        .rounds = pc.rounds,
+        .rounds = p.rounds,
         .created_at = 0,
         .updated_at = 0,
     };
@@ -2926,9 +2933,8 @@ fn calActionCommit(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
 
     const path = try cal.filePath(allocator);
     defer allocator.free(path);
-    const msg = try std.fmt.allocPrint(allocator, "Calibration saved. id={s} endpoint={s} resolution={d}x{d} rmse={d:.1}px rounds={d}\nStored in {s}.\nUsage: pass coordinate_space=\"calibrated\" and coordinates taken directly from returned images. Valid until the target resolution changes or you re-run vnc_calibrate.", .{ id, pc.endpoint_id, pc.width, pc.height, sol.rmse, pc.rounds, path });
-    allocator.free(sol.residuals);
-    pc.solution = null;
+    const msg = try std.fmt.allocPrint(allocator, "Calibration saved. id={s} endpoint={s} resolution={d}x{d} rmse={d:.1}px rounds={d}\nStored in {s}.\nUsage: pass coordinate_space=\"calibrated\" and coordinates taken directly from returned images. Valid until the target resolution changes or you re-run vnc_calibrate.", .{ id, p.endpoint_id, p.width, p.height, sol.rmse, p.rounds, path });
+    // pending_cal solely owns the solution (incl. residuals); reset frees it once.
     calResetPendingP();
     return textContent(allocator, msg);
 }
@@ -3189,6 +3195,127 @@ test "helper move commits overlay estimate only on status ok" {
     h_pool.deinit();
     rfb_thread.join();
     h_thread.join();
+}
+
+// ---- Calibration lifecycle regression tests ----
+// pending_cal outlives individual tool calls, but each call runs in its own
+// arena (server.zig ToolCtx). Everything pending_cal owns must be allocated
+// from global_allocator; a submit-arena-owned solution crashed commit with a
+// use-after-free/double-free once the submit arena was torn down.
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+fn calTestRegistry(a: std.mem.Allocator, tmp: *std.testing.TmpDir) !registry_mod.Registry {
+    try tmp.dir.writeFile(.{ .sub_path = "endpoints.json", .data = 
+        \\{"endpoints":[{"id":"test-ep","host":"127.0.0.1","default":true}]}
+    });
+    const path = try tmp.dir.realpathAlloc(a, "endpoints.json");
+    defer a.free(path);
+    return registry_mod.Registry.load(a, path);
+}
+
+fn calTestPending(a: std.mem.Allocator, defs: []const struct { id: []const u8, fx: u16, fy: u16 }) !void {
+    const markers = try a.alloc(CalMarker, defs.len);
+    for (defs, 0..) |d, i| markers[i] = .{ .id = try a.dupe(u8, d.id), .fb_x = d.fx, .fb_y = d.fy };
+    pending_cal = .{
+        .endpoint_id = try a.dupe(u8, "test-ep"),
+        .width = 1920,
+        .height = 1080,
+        .rounds = 1,
+        .markers = markers,
+    };
+}
+
+fn calTestText(result: JsonValue) []const u8 {
+    return result.object.get("content").?.array.items[0].object.get("text").?.string;
+}
+
+test "calibrate submit+commit survive per-call arena teardown" {
+    const a = std.testing.allocator;
+    global_allocator = a;
+    cal.setClientIdentity("calregress", "1.0");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var reg = try calTestRegistry(a, &tmp);
+    defer reg.deinit();
+    global_registry = &reg;
+    defer global_registry = null;
+
+    // Redirect the calibration store into the test tmp dir
+    try tmp.dir.makeDir("xdg");
+    const tmp_path = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(tmp_path);
+    const xdg = try std.fmt.allocPrintSentinel(a, "{s}/xdg", .{tmp_path}, 0);
+    defer a.free(xdg);
+    try std.testing.expectEqual(@as(c_int, 0), setenv("XDG_CONFIG_HOME", xdg.ptr, 1));
+    defer _ = unsetenv("XDG_CONFIG_HOME");
+
+    try calTestPending(a, &.{
+        .{ .id = "M1", .fx = 100, .fy = 100 },
+        .{ .id = "M2", .fx = 200, .fy = 100 },
+        .{ .id = "M3", .fx = 100, .fy = 200 },
+    });
+    defer calResetPendingP(); // no-op once commit has reset
+
+    // Submit in request arena #1, then tear it down like the server does
+    var arena1 = std.heap.ArenaAllocator.init(a);
+    const submit_args = try testArgs(arena1.allocator(),
+        \\{"action":"submit","samples":[{"id":"M1","x":10,"y":10},{"id":"M2","x":20,"y":10},{"id":"M3","x":10,"y":20}]}
+    );
+    const submit_result = try toolCalibrate(arena1.allocator(), submit_args);
+    try std.testing.expect(std.mem.startsWith(u8, calTestText(submit_result), "Calibration fit OK"));
+    arena1.deinit();
+
+    // The stored solution must still be intact after the submit arena is gone
+    const sol = pending_cal.?.solution.?;
+    try std.testing.expectEqual(@as(usize, 3), sol.residuals.len);
+    for (sol.residuals) |r| try std.testing.expectEqual(@as(f64, 0), r);
+    try std.testing.expectApproxEqAbs(@as(f64, 10), sol.x_a, 1e-9);
+
+    // Commit in request arena #2; reset must free the solution exactly once
+    var arena2 = std.heap.ArenaAllocator.init(a);
+    defer arena2.deinit();
+    const commit_args = try testArgs(arena2.allocator(), "{\"action\":\"commit\"}");
+    const commit_result = try toolCalibrate(arena2.allocator(), commit_args);
+    try std.testing.expect(std.mem.startsWith(u8, calTestText(commit_result), "Calibration saved"));
+    try std.testing.expect(pending_cal == null);
+}
+
+test "calibrate refine round reads residuals before freeing them" {
+    const a = std.testing.allocator;
+    global_allocator = a;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var reg = try calTestRegistry(a, &tmp);
+    defer reg.deinit();
+    global_registry = &reg;
+    defer global_registry = null;
+
+    try calTestPending(a, &.{
+        .{ .id = "M1", .fx = 100, .fy = 100 },
+        .{ .id = "M2", .fx = 200, .fy = 100 },
+        .{ .id = "M3", .fx = 100, .fy = 200 },
+        .{ .id = "M4", .fx = 200, .fy = 200 },
+    });
+    defer calResetPendingP();
+
+    // Poor fit (rmse > 4px) enters the refine branch, which ranks markers by
+    // residual, frees the solution, then fails at getClient (no pool in unit
+    // tests). The error path must not leak or double-free the residuals.
+    var arena = std.heap.ArenaAllocator.init(a);
+    const args = try testArgs(arena.allocator(),
+        \\{"action":"submit","samples":[{"id":"M1","x":10,"y":10},{"id":"M2","x":20,"y":10},{"id":"M3","x":10,"y":20},{"id":"M4","x":25,"y":25}]}
+    );
+    try std.testing.expectError(error.ConnectionFailed, toolCalibrate(arena.allocator(), args));
+    arena.deinit();
+
+    try std.testing.expectEqual(@as(u32, 2), pending_cal.?.rounds);
+    try std.testing.expect(pending_cal.?.markers.len > 4);
+    try std.testing.expect(pending_cal.?.solution == null);
+    calResetPendingP();
 }
 
 fn testArgs(arena: std.mem.Allocator, json: []const u8) !?JsonValue {
