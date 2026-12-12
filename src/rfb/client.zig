@@ -813,6 +813,12 @@ pub const Client = struct {
         self.last_pointer = .{ x, y };
     }
 
+    /// Current pointer position estimate: commanded via PointerEvent or
+    /// recorded from a helper-driven move; null when none exists.
+    pub fn pointerEstimate(self: *const Client) ?[2]u16 {
+        return self.last_pointer;
+    }
+
     /// Get the last clipboard text received from the server (ServerCutText)
     pub fn getClipboard(self: *Client) ?[]const u8 {
         return self.last_clipboard;
