@@ -1156,6 +1156,46 @@ test "cursor pixels stamp byte-exact in RGB565" {
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0xF8 }, comp.data[off - 2 .. off]);
 }
 
+test "cursor pixels stamp byte-exact in RGB332" {
+    const allocator = std.testing.allocator;
+    const pf = protocol.PixelFormat{
+        .bits_per_pixel = 8,
+        .depth = 8,
+        .big_endian = false,
+        .true_colour = true,
+        .red_max = 7,
+        .green_max = 7,
+        .blue_max = 3,
+        .red_shift = 5,
+        .green_shift = 2,
+        .blue_shift = 0,
+    };
+    var conn = try testConnectPf(allocator, 4, 2, pf);
+    defer conn.deinit();
+
+    // Background: rgb332 0x00, black.
+    var bg_pixels: [8]u8 = [_]u8{0} ** 8;
+    try writeUpdateMsg(conn.server, 0, 0, 4, 2, &bg_pixels);
+    _ = try conn.client.receiveUpdate();
+
+    // Cursor pixel 0x6D: r=3/7, g=3/7, b=1/3, mid-range components. A
+    // decode and floor re-encode round trip would quantize it to 0x49;
+    // the byte-exact copy must preserve the original pixel byte.
+    try conn.client.sendPointerEvent(1, 1, 0);
+    const cur_pixels = [_]u8{0x6D};
+    // Hotspot (0,0): the 1x1 shape is placed at the pointer position (1,1).
+    try writeCursorMsg(conn.server, 0, 0, 1, 1, &cur_pixels);
+    _ = try conn.client.receiveUpdate();
+
+    var comp = try conn.client.compositedFramebuffer(allocator);
+    defer comp.deinit();
+    const off = 1 * @as(usize, conn.client.width) + 1; // pixel (1,1), 1 byte each
+    try std.testing.expectEqualSlices(u8, &[_]u8{0x6D}, comp.data[off .. off + 1]);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 109, 109, 85 }, &comp.getPixelRgb(1, 1));
+    // Neighbouring pixel untouched.
+    try std.testing.expectEqualSlices(u8, &[_]u8{0x00}, comp.data[off - 1 .. off]);
+}
+
 test "cursor rect beyond the payload budget drops the connection" {
     const allocator = std.testing.allocator;
     var conn = try testConnect(allocator, 4, 2);

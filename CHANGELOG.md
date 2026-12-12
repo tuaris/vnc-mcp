@@ -7,7 +7,7 @@
   - Field survey (2026-12-11, all registered endpoints): win11-dev's TightVNC-class server sends no cursor updates even when requested (that target needs agent-side compositing, tracked separately); the three endpoints that do send shapes (krfb, freebsd-desktop, Haiku) report hotspot metadata, which under the corrected reading is anchored to the commanded pointer position instead of being treated as a fabricated screen position.
 
 ### Tests
-- Loopback fake-server tests: the handshake asserts `SetEncodings` carries Raw and Cursor; cursor tests cover hotspot-anchored stamping at the commanded pointer position (including a shape arriving with no commanded position not being painted), right/bottom and left/top edge clipping, mask-gated stamping into the composited copy, wholesale shape replacement, the pristine live framebuffer, hide-on-zero-size, byte-exact RGB565 stamping, and the payload-budget disconnect.
+- Loopback fake-server tests: the handshake asserts `SetEncodings` carries Raw and Cursor; cursor tests cover hotspot-anchored stamping at the commanded pointer position (including a shape arriving with no commanded position not being painted), right/bottom and left/top edge clipping, mask-gated stamping into the composited copy, wholesale shape replacement, the pristine live framebuffer, hide-on-zero-size, byte-exact RGB565 and RGB332 stamping, and the payload-budget disconnect.
 
 ## [0.14.1] - 2026-09-27
 
