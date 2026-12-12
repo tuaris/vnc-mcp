@@ -2,21 +2,35 @@ const std = @import("std");
 const protocol = @import("protocol.zig");
 const client_mod = @import("client.zig");
 
+const log = std.log.scoped(.rfb);
+
 const Client = client_mod.Client;
 const Framebuffer = client_mod.Framebuffer;
 const ClientError = client_mod.ClientError;
 
 /// Decode a Cursor pseudo-encoding (-239) rectangle: cursor pixels
 /// first, then a per-pixel validity bitmask (rfbproto: pixels, mask).
-/// The rect x,y is the cursor top-left; a zero-sized rect hides the
-/// cursor and carries no payload.
+/// The rect x,y is the cursor hotspot (pointer position); the encoding
+/// carries no hotspot offset, so the shape is anchored top-left there.
+/// A zero-sized rect hides the cursor and carries no payload.
 pub fn decodeCursor(client: *Client, fb: *Framebuffer, rect: protocol.RectHeader) ClientError!void {
     if (rect.width == 0 or rect.height == 0) {
         if (client.cursor) |*c| c.visible = false;
         return;
     }
-    const alloc = client.allocator;
+    // Cursor dimensions arrive on the wire; bound the payload before
+    // allocating. A rect beyond the budget would desync the stream, so
+    // drop the connection instead of parsing from inside its payload.
+    const max_dim: usize = 512;
     const bpp: usize = fb.pixel_format.bytesPerPixel();
+    const payload: usize = (@as(usize, rect.width) * rect.height * bpp) +
+        ((@as(usize, rect.width) + 7) / 8) * rect.height;
+    if (rect.width > max_dim or rect.height > max_dim or payload > 1 << 20) {
+        log.warn("cursor rect {d}x{d} exceeds budget, dropping connection", .{ rect.width, rect.height });
+        client.disconnect();
+        return error.ProtocolError;
+    }
+    const alloc = client.allocator;
 
     const pixels = try alloc.alloc(u8, @as(usize, rect.width) * rect.height * bpp);
     errdefer alloc.free(pixels);
