@@ -2996,9 +2996,14 @@ test "helper move commits overlay estimate only on status ok" {
     const rfb_thread = try std.Thread.spawn(.{}, fakeRfbThread, .{rfb_listener});
     const h_thread = try std.Thread.spawn(.{}, fakeHelperThread, .{h_listener});
 
-    const cfg_path = "/home/admin/tmp/vncmcp-test-endpoints.json";
+    // Unique per-run directory under .zig-cache/tmp with cleanup scoped to
+    // it: no shared filename between concurrent runs, no host-specific path
+    // dependency. Registry.load needs an absolute path, so resolve the one
+    // relative path from the same cwd tmpDir used.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
     {
-        const f = try std.fs.createFileAbsolute(cfg_path, .{});
+        const f = try tmp.dir.createFile("endpoints.json", .{});
         defer f.close();
         const cfg = try std.fmt.allocPrint(
             allocator,
@@ -3008,9 +3013,16 @@ test "helper move commits overlay estimate only on status ok" {
         defer allocator.free(cfg);
         try f.writeAll(cfg);
     }
-    defer std.fs.deleteFileAbsolute(cfg_path) catch {};
+    const cfg_rel = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/endpoints.json",
+        .{tmp.sub_path},
+    );
+    defer allocator.free(cfg_rel);
+    const cfg_abs = try std.fs.realpathAlloc(allocator, cfg_rel);
+    defer allocator.free(cfg_abs);
 
-    var reg = try registry_mod.Registry.load(allocator, cfg_path);
+    var reg = try registry_mod.Registry.load(allocator, cfg_abs);
     defer reg.deinit();
 
     var pool = ConnectionPool.init(allocator);
