@@ -10,9 +10,10 @@ const ClientError = client_mod.ClientError;
 
 /// Decode a Cursor pseudo-encoding (-239) rectangle: cursor pixels
 /// first, then a per-pixel validity bitmask (rfbproto: pixels, mask).
-/// The rect x,y is the cursor hotspot (pointer position); the encoding
-/// carries no hotspot offset, so the shape is anchored top-left there.
-/// A zero-sized rect hides the cursor and carries no payload.
+/// The rect x,y is the cursor hotspot (xhot/yhot): the offset within the
+/// shape that sits on the pointer. Screen position is not part of this
+/// encoding; servers report it separately via PointerPos. A zero-sized
+/// rect hides the cursor and carries no payload.
 pub fn decodeCursor(client: *Client, fb: *Framebuffer, rect: protocol.RectHeader) ClientError!void {
     if (rect.width == 0 or rect.height == 0) {
         if (client.cursor) |*c| c.visible = false;
@@ -43,8 +44,8 @@ pub fn decodeCursor(client: *Client, fb: *Framebuffer, rect: protocol.RectHeader
 
     if (client.cursor) |*old| old.deinit();
     client.cursor = client_mod.Cursor{
-        .x = rect.x,
-        .y = rect.y,
+        .hotspot_x = rect.x,
+        .hotspot_y = rect.y,
         .width = rect.width,
         .height = rect.height,
         .visible = true,

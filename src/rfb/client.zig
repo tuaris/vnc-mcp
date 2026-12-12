@@ -132,12 +132,11 @@ fn pixelRgbAt(data: []const u8, pf: protocol.PixelFormat) [3]u8 {
 /// moved cursor replaces it wholesale, so stale copies cannot linger in
 /// captured screen content.
 pub const Cursor = struct {
-    /// Per rfbproto the -239 rect x,y is the cursor hotspot, i.e. the
-    /// pointer position on screen. The wire format carries no hotspot
-    /// offset within the shape, so the shape is anchored top-left at
-    /// (x, y): equivalent to a hotspot offset of (0, 0).
-    x: u16,
-    y: u16,
+    /// Hotspot offset within the shape (the -239 rect x,y per rfbproto):
+    /// the point on the cursor that sits on the pointer, e.g. an arrow's
+    /// tip. stampInto places the shape so this lands on the pointer.
+    hotspot_x: u16,
+    hotspot_y: u16,
     width: u16,
     height: u16,
     visible: bool,
@@ -152,25 +151,36 @@ pub const Cursor = struct {
         self.allocator.free(self.mask);
     }
 
-    /// Paint the valid cursor pixels over a framebuffer copy. The cursor
-    /// payload already carries the framebuffer's pixel format, so masked-in
-    /// pixels are copied byte-for-byte: any decode/re-encode round trip
-    /// would quantize colors in low-depth formats (e.g. RGB565).
-    fn stampInto(self: *const Cursor, fb: *Framebuffer) void {
+    /// Paint the valid cursor pixels over a framebuffer copy so the hotspot
+    /// lands on (pointer_x, pointer_y): the shape's top-left is therefore
+    /// (pointer - hotspot), which can hang off the top/left edge and is
+    /// clipped there. The cursor payload already carries the framebuffer's
+    /// pixel format, so masked-in pixels are copied byte-for-byte: any
+    /// decode/re-encode round trip would quantize colors in low-depth
+    /// formats (e.g. RGB565).
+    fn stampInto(self: *const Cursor, fb: *Framebuffer, pointer_x: u16, pointer_y: u16) void {
         const row_bytes: usize = (@as(usize, self.width) + 7) / 8;
         const bpp: usize = fb.pixel_format.bytesPerPixel();
+        // Signed origin: pointer minus hotspot can be negative when the
+        // pointer sits within hotspot distance of the top/left edge.
+        const ox: i32 = @as(i32, pointer_x) - @as(i32, self.hotspot_x);
+        const oy: i32 = @as(i32, pointer_y) - @as(i32, self.hotspot_y);
+        const fb_w: i32 = @intCast(fb.width);
+        const fb_h: i32 = @intCast(fb.height);
         var row: usize = 0;
         while (row < self.height) : (row += 1) {
-            const y = @as(usize, self.y) + row;
-            if (y >= fb.height) break;
+            const y: i32 = oy + @as(i32, @intCast(row));
+            if (y < 0) continue;
+            if (y >= fb_h) break;
             var col: usize = 0;
             while (col < self.width) : (col += 1) {
-                const x = @as(usize, self.x) + col;
-                if (x >= fb.width) break;
+                const x: i32 = ox + @as(i32, @intCast(col));
+                if (x < 0) continue;
+                if (x >= fb_w) break;
                 const byte = self.mask[row * row_bytes + col / 8];
                 if ((byte >> @intCast(7 - (col % 8))) & 1 == 0) continue;
                 const src = (row * @as(usize, self.width) + col) * bpp;
-                const dst = (y * @as(usize, fb.width) + x) * bpp;
+                const dst = (@as(usize, @intCast(y)) * @as(usize, fb.width) + @as(usize, @intCast(x))) * bpp;
                 @memcpy(fb.data[dst .. dst + bpp], self.pixels[src .. src + bpp]);
             }
         }
@@ -195,8 +205,9 @@ pub const Client = struct {
     last_clipboard: ?[]u8 = null,
     /// Last cursor pseudo-encoding update; null until the server sends one.
     cursor: ?Cursor = null,
-    /// Pointer position this client last commanded via PointerEvent, used
-    /// to corroborate server-reported cursor positions before painting.
+    /// Pointer position this client last commanded via PointerEvent. The
+    /// -239 encoding carries no screen position, so this is where the
+    /// cursor shape is drawn, hotspot aligned to it.
     last_pointer: ?[2]u16 = null,
     /// FIFO of outstanding FramebufferUpdateRequests (value = incremental
     /// flag). RFB has no request/response correlation, but servers reply in
@@ -727,24 +738,16 @@ pub const Client = struct {
         var out = try Framebuffer.init(allocator, fb.width, fb.height, fb.pixel_format);
         errdefer out.deinit();
         @memcpy(out.data, fb.data);
+        // The -239 encoding carries the shape and its hotspot, not the
+        // screen position; the pointer position this client last commanded
+        // is the only place to draw it from. Without a commanded position
+        // there is nothing to anchor the shape to, so it is not painted.
         if (self.cursor) |*c| {
-            if (c.visible and self.cursorCorroborated()) c.stampInto(&out);
+            if (c.visible) {
+                if (self.last_pointer) |lp| c.stampInto(&out, lp[0], lp[1]);
+            }
         }
         return out;
-    }
-
-    /// Per rfbproto the -239 rect x,y is the cursor hotspot, i.e. the
-    /// pointer position on screen. Servers differ in how faithfully they
-    /// report it (some pin it to a corner and never track pointer events),
-    /// so a shape is only painted when its reported position matches the
-    /// pointer position this client last commanded. That keeps a stale or
-    /// fabricated position out of captures; the cost is that a cursor moved
-    /// by a human at the console is not painted either.
-    fn cursorCorroborated(self: *const Client) bool {
-        if (self.cursor) |c| {
-            if (self.last_pointer) |lp| return lp[0] == c.x and lp[1] == c.y;
-        }
-        return false;
     }
 
     /// screenshot() plus the cursor composite, for image output.
@@ -1018,94 +1021,99 @@ test "handshake negotiates Raw and Cursor encodings" {
     res.client.disconnect();
 }
 
-test "cursor pseudo-encoding composites corroborated shapes into captured frames" {
+test "cursor pseudo-encoding stamps shapes at the commanded pointer position" {
     const allocator = std.testing.allocator;
-    var conn = try testConnect(allocator, 4, 2);
+    var conn = try testConnect(allocator, 8, 8);
     defer conn.deinit();
 
     // Background frame: rgb888 pixel 0x00000080 = RGB(0,0,128).
-    var bg_pixels: [32]u8 = [_]u8{0} ** 32;
-    for (0..8) |i| bg_pixels[i * 4] = 0x80;
-    try writeUpdateMsg(conn.server, 0, 0, 4, 2, &bg_pixels);
+    var bg_pixels: [256]u8 = [_]u8{0} ** 256;
+    for (0..64) |i| bg_pixels[i * 4] = 0x80;
+    try writeUpdateMsg(conn.server, 0, 0, 8, 8, &bg_pixels);
     _ = try conn.client.receiveUpdate();
 
-    // Command the pointer to (2,1).
-    try conn.client.sendPointerEvent(2, 1, 0);
+    const white9 = [_]u8{ 0xFF, 0xFF, 0xFF, 0x00 } ** 9; // little-endian rgb888
+    const white4 = [_]u8{ 0xFF, 0xFF, 0xFF, 0x00 } ** 4;
 
-    // Uncorroborated shape: the server pins the reported hotspot at (0,0)
-    // and never tracks pointer events (krfb-style). The position does not
-    // match the commanded pointer, so the shape is stored but not painted.
-    const white4 = [_]u8{ 0xFF, 0xFF, 0xFF, 0x00 } ** 4; // little-endian rgb888
-    try writeCursorMsg(conn.server, 0, 0, 2, 2, &white4);
+    // A shape arrives before any pointer is commanded: it is stored but not
+    // painted, because there is no position to anchor the hotspot to.
+    try writeCursorMsg(conn.server, 1, 1, 3, 3, &white9);
     _ = try conn.client.receiveUpdate();
-
-    try std.testing.expect(conn.client.cursor != null);
-    const c0 = &conn.client.cursor.?;
-    try std.testing.expect(c0.visible);
-    try std.testing.expectEqual(@as(u16, 0), c0.x);
-    try std.testing.expectEqual(@as(u16, 0), c0.y);
-    try std.testing.expectEqual(@as(u16, 2), c0.width);
-    try std.testing.expectEqual(@as(u16, 2), c0.height);
-
+    try std.testing.expect(conn.client.cursorVisible());
     var comp = try conn.client.compositedFramebuffer(allocator);
     defer comp.deinit();
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(0, 0));
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(1, 1));
+    try std.testing.expectEqualSlices(u8, conn.client.framebuffer.?.data, comp.data);
 
-    // Corroborated shape: reported hotspot (2,1) matches the commanded
-    // pointer. 3x2 runs past the right and bottom framebuffer edges; the
-    // overflow is clipped, not written.
-    const white6 = [_]u8{ 0xFF, 0xFF, 0xFF, 0x00 } ** 6;
-    try writeCursorMsg(conn.server, 2, 1, 3, 2, &white6);
-    _ = try conn.client.receiveUpdate();
-
+    // Command the pointer to (4,4). The 3x3 shape's hotspot is (1,1), so it
+    // is placed with top-left at (4,4)-(1,1) = (3,3).
+    try conn.client.sendPointerEvent(4, 4, 0);
     comp.deinit();
     comp = try conn.client.compositedFramebuffer(allocator);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(2, 1));
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(3, 1));
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(2, 0));
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(0, 1));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(3, 3));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(4, 4));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(5, 5));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(2, 2));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(6, 6));
     // The live framebuffer stays pure server state.
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &conn.client.framebuffer.?.getPixelRgb(2, 1));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &conn.client.framebuffer.?.getPixelRgb(4, 4));
 
-    // Mask gating: a new shape at (1,0) replaces the old one wholesale;
-    // only the top row is valid in the mask.
-    try conn.client.sendPointerEvent(1, 0, 0);
+    // Same shape, pointer moved to (7,7): top-left (6,6). The 3x3 span would
+    // reach (8,8); the part past the 8x8 frame is clipped, not written.
+    try conn.client.sendPointerEvent(7, 7, 0);
+    comp.deinit();
+    comp = try conn.client.compositedFramebuffer(allocator);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(6, 6));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(7, 7));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(5, 5));
+
+    // A new shape replaces the old wholesale. Hotspot (2,2), pointer (1,1):
+    // top-left (-1,-1), so the top/left rows and columns hang off-frame and
+    // are clipped; the visible quarter lands on (0,0)..(1,1).
+    try conn.client.sendPointerEvent(1, 1, 0);
+    try writeCursorMsg(conn.server, 2, 2, 3, 3, &white9);
+    _ = try conn.client.receiveUpdate();
+    comp.deinit();
+    comp = try conn.client.compositedFramebuffer(allocator);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(0, 0));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(1, 1));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(2, 2));
+    // The previous shape's pixels are gone.
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(6, 6));
+
+    // Mask gating: 2x2 shape, hotspot (0,0), pointer (2,2) -> top-left (2,2).
+    // Only the top mask row is set, so only that pixel row is painted.
+    try conn.client.sendPointerEvent(2, 2, 0);
     var mask_msg = [_]u8{0} ** 16;
     mask_msg[0] = 0;
     std.mem.writeInt(u16, mask_msg[2..4], 1, .big);
-    std.mem.writeInt(u16, mask_msg[4..6], 1, .big);
-    std.mem.writeInt(u16, mask_msg[6..8], 0, .big);
-    std.mem.writeInt(u16, mask_msg[8..10], 2, .big);
-    std.mem.writeInt(u16, mask_msg[10..12], 2, .big);
+    std.mem.writeInt(u16, mask_msg[4..6], 0, .big); // hotspot x
+    std.mem.writeInt(u16, mask_msg[6..8], 0, .big); // hotspot y
+    std.mem.writeInt(u16, mask_msg[8..10], 2, .big); // width
+    std.mem.writeInt(u16, mask_msg[10..12], 2, .big); // height
     std.mem.writeInt(i32, mask_msg[12..16], -239, .big);
     try writeServer(conn.server, &mask_msg);
     try writeServer(conn.server, &white4);
-    try writeServer(conn.server, &[_]u8{ 0xC0, 0x00 }); // row0: 2 valid, row1: none
+    try writeServer(conn.server, &[_]u8{ 0xC0, 0x00 }); // row0: both valid, row1: none
     _ = try conn.client.receiveUpdate();
-
     comp.deinit();
     comp = try conn.client.compositedFramebuffer(allocator);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(1, 0));
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(2, 0));
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(1, 1));
-    // The replaced shape's pixels are gone: (2,1) was white before.
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(2, 1));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(2, 2));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(3, 2));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(2, 3));
 
-    // A zero-sized cursor rect hides the pointer, no payload follows.
+    // A zero-sized cursor rect hides the pointer; no payload follows.
     var hide_msg = [_]u8{0} ** 16;
     hide_msg[0] = 0;
     std.mem.writeInt(u16, hide_msg[2..4], 1, .big);
-    std.mem.writeInt(u16, hide_msg[8..10], 0, .big);
-    std.mem.writeInt(u16, hide_msg[10..12], 0, .big);
+    std.mem.writeInt(u16, hide_msg[8..10], 0, .big); // width 0
+    std.mem.writeInt(u16, hide_msg[10..12], 0, .big); // height 0
     std.mem.writeInt(i32, hide_msg[12..16], -239, .big);
     try writeServer(conn.server, &hide_msg);
     _ = try conn.client.receiveUpdate();
-
     try std.testing.expect(!conn.client.cursorVisible());
     comp.deinit();
     comp = try conn.client.compositedFramebuffer(allocator);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(1, 0));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(2, 2));
 }
 
 test "cursor pixels stamp byte-exact in RGB565" {
@@ -1135,7 +1143,8 @@ test "cursor pixels stamp byte-exact in RGB565" {
     // the original pixel bytes.
     try conn.client.sendPointerEvent(1, 1, 0);
     const cur_pixels = [_]u8{ 0x00, 0x08 };
-    try writeCursorMsg(conn.server, 1, 1, 1, 1, &cur_pixels);
+    // Hotspot (0,0): the 1x1 shape is placed at the pointer position (1,1).
+    try writeCursorMsg(conn.server, 0, 0, 1, 1, &cur_pixels);
     _ = try conn.client.receiveUpdate();
 
     var comp = try conn.client.compositedFramebuffer(allocator);
