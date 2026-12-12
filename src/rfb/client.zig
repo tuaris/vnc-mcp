@@ -205,10 +205,15 @@ pub const Client = struct {
     last_clipboard: ?[]u8 = null,
     /// Last cursor pseudo-encoding update; null until the server sends one.
     cursor: ?Cursor = null,
-    /// Pointer position this client last commanded via PointerEvent. The
-    /// -239 encoding carries no screen position, so this is where the
-    /// cursor shape is drawn, hotspot aligned to it.
+    /// Pointer position estimate: the last position commanded via
+    /// PointerEvent, or recorded from a successful helper-driven move in
+    /// the same coordinate space. The -239 encoding carries no screen
+    /// position, so this is where the cursor shape is drawn, hotspot
+    /// aligned to it. A best-effort estimate, not server-confirmed.
     last_pointer: ?[2]u16 = null,
+    /// Cursor pseudo-encoding requested on this connection. Enabled lazily
+    /// once a position estimate exists; see enableCursorEncoding.
+    cursor_encoding_on: bool = false,
     /// FIFO of outstanding FramebufferUpdateRequests (value = incremental
     /// flag). RFB has no request/response correlation, but servers reply in
     /// request order over the ordered TCP stream, so each received
@@ -419,9 +424,13 @@ pub const Client = struct {
         // SetPixelFormat to confirm (TightVNC requires explicit confirmation)
         try self.setPixelFormat(server_pf);
 
-        // Raw for screen content; cursor pseudo-encoding so the mouse
-        // pointer appears in captures on servers that send it.
-        try self.setEncodings(&[_]protocol.EncodingType{ .raw, .cursor });
+        // Raw for screen content. The cursor pseudo-encoding is enabled
+        // lazily by enableCursorEncoding: servers such as LibVNCServer stop
+        // drawing the cursor into Raw pixels once they see -239, so
+        // requesting it before any position estimate exists would lose the
+        // server-rendered pointer from captures (read-only sessions and the
+        // first frames after a connect or reconnect).
+        try self.setEncodings(&[_]protocol.EncodingType{.raw});
 
         // Allocate framebuffer
         self.framebuffer = try Framebuffer.init(self.allocator, self.width, self.height, self.pixel_format);
@@ -769,13 +778,39 @@ pub const Client = struct {
 
     /// Send a pointer (mouse) event
     pub fn sendPointerEvent(self: *Client, x: u16, y: u16, button_mask: u8) ClientError!void {
-        self.last_pointer = .{ x, y };
         var msg: [6]u8 = undefined;
         msg[0] = @intFromEnum(protocol.ClientMessageType.pointer_event);
         msg[1] = button_mask;
         std.mem.writeInt(u16, msg[2..4], x, .big);
         std.mem.writeInt(u16, msg[4..6], y, .big);
         try self.writeAll(&msg);
+        // The estimate is recorded only after the command reached the
+        // server; a failed write must not leave a position behind. With a
+        // position in hand, local placement is available and the cursor
+        // pseudo-encoding can be enabled.
+        self.last_pointer = .{ x, y };
+        try self.enableCursorEncoding();
+    }
+
+    /// Request the cursor pseudo-encoding. Servers such as LibVNCServer stop
+    /// drawing the cursor into Raw pixels once they see -239, so this is only
+    /// called once a position estimate exists (sendPointerEvent); before
+    /// that the server-rendered cursor stays in the Raw pixels and captures
+    /// keep showing it. Idempotent per connection.
+    pub fn enableCursorEncoding(self: *Client) ClientError!void {
+        if (self.cursor_encoding_on) return;
+        self.cursor_encoding_on = true;
+        try self.setEncodings(&[_]protocol.EncodingType{ .raw, .cursor });
+    }
+
+    /// Record a pointer position established outside RFB, e.g. a successful
+    /// helper-driven move in the same coordinate space. The RFB overlay is
+    /// only an estimate; an external move supersedes it so captures do not
+    /// keep drawing the shape at a stale position. Does not enable the
+    /// cursor encoding: while it is off the server keeps rendering the
+    /// pointer into Raw pixels at the true position.
+    pub fn setPointerEstimate(self: *Client, x: u16, y: u16) void {
+        self.last_pointer = .{ x, y };
     }
 
     /// Get the last clipboard text received from the server (ServerCutText)
@@ -969,7 +1004,7 @@ fn hsConnectThread(r: *HsResult, allocator: std.mem.Allocator, port: u16) void {
     }
 }
 
-test "handshake negotiates Raw and Cursor encodings" {
+test "handshake negotiates Raw only, cursor encoding stays lazy" {
     const allocator = std.testing.allocator;
     const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
     var listener = try addr.listen(.{});
@@ -1008,17 +1043,73 @@ test "handshake negotiates Raw and Cursor encodings" {
     try readExactStream(accepted.stream, &enc_hdr);
     try std.testing.expectEqual(@as(u8, 2), enc_hdr[0]); // set_encodings
     const n_enc = std.mem.readInt(u16, enc_hdr[2..4], .big);
-    try std.testing.expectEqual(@as(u16, 2), n_enc);
+    // Raw only: requesting -239 up front would make LibVNCServer-class
+    // servers stop drawing the cursor into Raw pixels before the client has
+    // a position to draw it at.
+    try std.testing.expectEqual(@as(u16, 1), n_enc);
     var enc_body = try allocator.alloc(u8, n_enc * 4);
     defer allocator.free(enc_body);
     try readExactStream(accepted.stream, enc_body);
     try std.testing.expectEqual(@as(i32, 0), std.mem.readInt(i32, enc_body[0..4], .big));
-    try std.testing.expectEqual(@as(i32, -239), std.mem.readInt(i32, enc_body[4..8], .big));
 
     accepted.stream.close();
     thread.join();
     if (res.err) |e| return e;
     res.client.disconnect();
+}
+
+test "cursor encoding enabled lazily, first capture keeps the server-rendered cursor" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 8, 8);
+    defer conn.deinit();
+
+    // A server that embeds the cursor into Raw pixels by default: the first
+    // frame carries the pointer at (3,3). No input has been commanded, so
+    // the client must not have requested -239 (a LibVNCServer-class server
+    // stops drawing the cursor once it sees the encoding) and the first
+    // capture must show the baked pixel.
+    var bg_pixels: [256]u8 = [_]u8{0} ** 256;
+    for (0..64) |i| bg_pixels[i * 4] = 0x80;
+    const baked = (3 * 8 + 3) * 4;
+    bg_pixels[baked] = 0xFF;
+    bg_pixels[baked + 1] = 0xFF;
+    bg_pixels[baked + 2] = 0xFF;
+    try writeUpdateMsg(conn.server, 0, 0, 8, 8, &bg_pixels);
+    _ = try conn.client.receiveUpdate();
+
+    try std.testing.expect(conn.client.cursor == null);
+    var comp = try conn.client.compositedFramebuffer(allocator);
+    defer comp.deinit();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(3, 3));
+
+    // Commanding the pointer records the estimate and enables -239. The
+    // Raw-only initial negotiation is asserted by the handshake test;
+    // testConnect bypasses Client.connect, so the first client message on
+    // this socket is the pointer event followed by SetEncodings.
+    try conn.client.sendPointerEvent(5, 5, 0);
+    var pe_msg: [6]u8 = undefined;
+    try readExactStream(conn.server, &pe_msg);
+    try std.testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, pe_msg[2..4], .big));
+    try std.testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, pe_msg[4..6], .big));
+    var enc_hdr: [4]u8 = undefined;
+    try readExactStream(conn.server, &enc_hdr);
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, enc_hdr[2..4], .big));
+    var enc_body: [8]u8 = undefined;
+    try readExactStream(conn.server, &enc_body);
+    try std.testing.expectEqual(@as(i32, 0), std.mem.readInt(i32, enc_body[0..4], .big));
+    try std.testing.expectEqual(@as(i32, -239), std.mem.readInt(i32, enc_body[4..8], .big));
+
+    // The shape now arrives and is stamped at the commanded position.
+    const white4 = [_]u8{ 0xFF, 0xFF, 0xFF, 0x00 } ** 4;
+    try writeCursorMsg(conn.server, 0, 0, 2, 2, &white4);
+    _ = try conn.client.receiveUpdate();
+    comp.deinit();
+    comp = try conn.client.compositedFramebuffer(allocator);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(5, 5));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(6, 6));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 128 }, &comp.getPixelRgb(4, 4));
+    // The server-rendered pixel is still in the frame underneath.
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(3, 3));
 }
 
 test "cursor pseudo-encoding stamps shapes at the commanded pointer position" {

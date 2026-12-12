@@ -34,6 +34,16 @@ pub const ConnectionPool = struct {
         self.entries.deinit();
     }
 
+    /// Return an already-connected client without connecting. Used to keep
+    /// pointer estimates in sync after helper-driven input without forcing
+    /// an RFB connection no tool path needs.
+    pub fn peek(self: *ConnectionPool, ep: *const registry_mod.Endpoint) ?*rfb_client.Client {
+        if (self.entries.getPtr(ep.id)) |client| {
+            if (client.connected) return client;
+        }
+        return null;
+    }
+
     pub fn getOrConnect(self: *ConnectionPool, ep: *const registry_mod.Endpoint) !*rfb_client.Client {
         if (self.entries.getPtr(ep.id)) |client| {
             if (client.connected) return client;
@@ -133,6 +143,16 @@ fn getClient(arguments: ?JsonValue) !*rfb_client.Client {
     const pool = connections orelse return error.ConnectionFailed;
     const ep = try getEndpoint(arguments);
     return pool.getOrConnect(ep);
+}
+
+/// Record a pointer position established outside RFB (a successful
+/// helper-driven move, click or drag in framebuffer coordinates) so the
+/// RFB overlay estimate does not keep pointing at a stale position. No-op
+/// when no client is connected for the endpoint.
+fn noteExternalPointerMove(arguments: ?JsonValue, x: u16, y: u16) void {
+    const pool = connections orelse return;
+    const ep = getEndpoint(arguments) catch return;
+    if (pool.peek(ep)) |c| c.setPointerEstimate(x, y);
 }
 
 fn getInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
@@ -827,7 +847,11 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         break :blk true;
     };
 
-    if (!agent_click) {
+    if (agent_click) {
+        // The helper clicked at (x,y) in framebuffer coordinates; if an RFB
+        // client exists, its overlay estimate must follow.
+        noteExternalPointerMove(arguments, x, y);
+    } else {
         // Fall back to VNC RFB pointer events
         const button_mask: u8 = if (std.mem.eql(u8, button_str, "right"))
             4
@@ -1045,7 +1069,11 @@ fn toolMoveMouse(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue
         break :blk true;
     };
 
-    if (!agent_moved) {
+    if (agent_moved) {
+        // The helper moved the OS cursor in framebuffer coordinates; if an
+        // RFB client exists, its overlay estimate must follow.
+        noteExternalPointerMove(arguments, x, y);
+    } else {
         // Fall back to VNC pointer event
         const client = try getClient(arguments);
         try client.sendPointerEvent(x, y, 0);
@@ -1082,7 +1110,11 @@ fn toolDrag(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         break :blk true;
     };
 
-    if (!agent_dragged) {
+    if (agent_dragged) {
+        // The helper dragged the OS cursor in framebuffer coordinates; if an
+        // RFB client exists, its overlay estimate must follow.
+        noteExternalPointerMove(arguments, x2, y2);
+    } else {
         // Fall back to VNC pointer events
         const client = try getClient(arguments);
 
