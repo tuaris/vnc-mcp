@@ -1,5 +1,6 @@
 const std = @import("std");
 const rfb_client = @import("../rfb/client.zig");
+const protocol_mod = @import("../rfb/protocol.zig");
 const keysym = @import("../rfb/keysym.zig");
 const registry_mod = @import("../registry.zig");
 const image = @import("../image.zig");
@@ -32,6 +33,16 @@ pub const ConnectionPool = struct {
             entry.value_ptr.disconnect();
         }
         self.entries.deinit();
+    }
+
+    /// Return an already-connected client without connecting. Used to keep
+    /// pointer estimates in sync after helper-driven input without forcing
+    /// an RFB connection no tool path needs.
+    pub fn peek(self: *ConnectionPool, ep: *const registry_mod.Endpoint) ?*rfb_client.Client {
+        if (self.entries.getPtr(ep.id)) |client| {
+            if (client.connected) return client;
+        }
+        return null;
     }
 
     pub fn getOrConnect(self: *ConnectionPool, ep: *const registry_mod.Endpoint) !*rfb_client.Client {
@@ -135,6 +146,32 @@ fn getClient(arguments: ?JsonValue) !*rfb_client.Client {
     return pool.getOrConnect(ep);
 }
 
+/// Record a pointer position established outside RFB (a successful
+/// helper-driven move, click or drag in framebuffer coordinates) so the
+/// RFB overlay estimate does not keep pointing at a stale position. No-op
+/// when no client is connected for the endpoint. The helper reply only
+/// echoes the requested coordinates, so this remains an estimate, never a
+/// measured position.
+fn noteExternalPointerMove(arguments: ?JsonValue, x: u16, y: u16) void {
+    const pool = connections orelse return;
+    const ep = getEndpoint(arguments) catch return;
+    if (pool.peek(ep)) |c| c.setPointerEstimate(x, y);
+}
+
+/// True when a WinMCP reply reports command success. WinMCP answers
+/// {"status":"ok",...} on success and {"status":"error",...} on the same
+/// connection when it rejects a command; a reply that does not parse or
+/// lacks status="ok" is unusable and must not count as success.
+fn helperStatusOk(allocator: std.mem.Allocator, resp: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp, .{
+        .ignore_unknown_fields = true,
+    }) catch return false;
+    defer parsed.deinit();
+    const root = if (parsed.value == .object) parsed.value.object else return false;
+    const status = if (root.get("status")) |s| (if (s == .string) s.string else null) else null;
+    return status != null and std.mem.eql(u8, status.?, "ok");
+}
+
 fn getInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
     if (obj.get(key)) |val| {
         return switch (val) {
@@ -176,7 +213,9 @@ pub fn readResource(allocator: std.mem.Allocator, uri: []const u8) !ResourceCont
             return agent_res;
         }
         const client = try getClient(null); // default endpoint
-        const fb = try client.screenshot();
+        var frame = try client.screenshotComposited(allocator);
+        defer frame.deinit();
+        const fb = &frame;
         const jpeg = try image.encodeJpeg(allocator, fb, 90);
         defer allocator.free(jpeg);
 
@@ -426,7 +465,9 @@ fn toolScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
 
     // VNC framebuffer capture (fallback and non-agent endpoints)
     const client = try getClient(arguments);
-    const fb = try client.screenshot();
+    var frame = try client.screenshotComposited(allocator);
+    defer frame.deinit();
+    const fb = &frame;
     const jpeg = try image.encodeJpeg(allocator, fb, quality);
     defer allocator.free(jpeg);
 
@@ -513,7 +554,13 @@ fn toolCaptureBurst(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
                 }
             }
         }
-        const fbp = &(client.framebuffer orelse return error.FramebufferNotReady);
+        var comp: ?rfb_client.Framebuffer = null;
+        defer if (comp) |*c| c.deinit();
+        var fbp: *rfb_client.Framebuffer = &(client.framebuffer orelse return error.FramebufferNotReady);
+        if (client.cursorVisible()) {
+            comp = try client.compositedFramebuffer(allocator);
+            fbp = &comp.?;
+        }
         try snaps.append(allocator, try image.snapshotRegionRgb(allocator, fbp, rect[0], rect[1], rect[2], rect[3], scale, &snap_w, &snap_h));
         try stamps.append(allocator, @intCast(timer.read() / std.time.ns_per_ms));
     }
@@ -702,7 +749,9 @@ fn toolProbe(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const y = resolved.y;
 
     const client = try getClient(arguments);
-    const fb = try client.screenshot();
+    var frame = try client.screenshotComposited(allocator);
+    defer frame.deinit();
+    const fb = &frame;
 
     const jpeg = try image.encodeJpegWithProbe(allocator, fb, 75, x, y);
     defer allocator.free(jpeg);
@@ -733,7 +782,9 @@ fn toolGrid(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     }
 
     const client = try getClient(arguments);
-    const fb = try client.screenshot();
+    var frame = try client.screenshotComposited(allocator);
+    defer frame.deinit();
+    const fb = &frame;
 
     const jpeg = try image.encodeJpegWithGrid(allocator, fb, 75, cols, rows);
     defer allocator.free(jpeg);
@@ -806,15 +857,37 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     _ = getBool(args, "coordinates_confirmed");
 
     // Try agent-based click (SendInput) first — prefer native input over VNC
+    // Only an explicit status="ok" reply counts: a rejected command must not
+    // commit the overlay estimate for a position the pointer never reached.
+    var rejection: ?[]u8 = null;
     const agent_click = blk: {
         const click_params = std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"button\":\"{s}\",\"double\":{s}", .{ x, y, button_str, if (double_click) @as([]const u8, "1") else @as([]const u8, "0") }) catch break :blk false;
         defer allocator.free(click_params);
-        _ = callHelper(allocator, arguments, "mouse_click", click_params) catch break :blk false;
-        break :blk true;
+        const resp = callHelper(allocator, arguments, "mouse_click", click_params) catch break :blk false;
+        if (helperStatusOk(allocator, resp)) {
+            allocator.free(resp);
+            break :blk true;
+        }
+        rejection = resp;
+        break :blk false;
     };
 
-    if (!agent_click) {
-        // Fall back to VNC RFB pointer events
+    if (agent_click) {
+        // The helper confirmed the click at (x,y) in framebuffer
+        // coordinates; refresh the overlay estimate on any connected RFB
+        // client.
+        noteExternalPointerMove(arguments, x, y);
+    } else if (rejection) |r| {
+        // Explicit rejection: the pointer never moved, so neither fall back
+        // to RFB nor touch the overlay estimate.
+        defer allocator.free(r);
+        return textContent(allocator, try std.fmt.allocPrint(
+            allocator,
+            "Helper rejected click: {s}",
+            .{r},
+        ));
+    } else {
+        // Helper unreachable: fall back to VNC RFB pointer events
         const button_mask: u8 = if (std.mem.eql(u8, button_str, "right"))
             4
         else if (std.mem.eql(u8, button_str, "middle"))
@@ -845,10 +918,12 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     // Wait for marker to render + screen to settle after click
     std.Thread.sleep(300 * std.time.ns_per_ms);
 
-    // Capture confirmation screenshot
+    // Capture confirmation screenshot, cursor composited in
     const fb = (getClient(arguments) catch null);
-    const screenshot_data = if (fb) |c| (c.screenshot() catch null) else null;
-    const jpeg = if (screenshot_data) |sd| (image.encodeJpeg(allocator, sd, 65) catch null) else null;
+    var frame: ?rfb_client.Framebuffer = null;
+    if (fb) |c| frame = (c.screenshotComposited(allocator) catch null);
+    defer if (frame) |*f| f.deinit();
+    const jpeg = if (frame) |*sd| (image.encodeJpeg(allocator, sd, 65) catch null) else null;
 
     if (jpeg) |j| {
         defer allocator.free(j);
@@ -1021,16 +1096,41 @@ fn toolMoveMouse(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue
     const x: u16 = resolved.x;
     const y: u16 = resolved.y;
 
-    // Try agent-based mouse move (SetCursorPos) first
+    // Try agent-based mouse move (SetCursorPos) first. Only an explicit
+    // status="ok" reply counts as a move: WinMCP sends {"status":"error",
+    // ...} on the same connection when it rejects the command, and the
+    // overlay estimate must not follow a position the OS cursor never
+    // reached.
+    var rejection: ?[]u8 = null;
     const agent_moved = blk: {
         const params = std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d}", .{ x, y }) catch break :blk false;
         defer allocator.free(params);
-        _ = callHelper(allocator, arguments, "mouse_move", params) catch break :blk false;
-        break :blk true;
+        const resp = callHelper(allocator, arguments, "mouse_move", params) catch break :blk false;
+        if (helperStatusOk(allocator, resp)) {
+            allocator.free(resp);
+            break :blk true;
+        }
+        rejection = resp;
+        break :blk false;
     };
 
-    if (!agent_moved) {
-        // Fall back to VNC pointer event
+    if (agent_moved) {
+        // The helper confirmed the move in framebuffer coordinates; refresh
+        // the overlay estimate on any connected RFB client.
+        noteExternalPointerMove(arguments, x, y);
+    } else if (rejection) |r| {
+        // Explicit rejection: the pointer never moved, so neither fall back
+        // to RFB (that would commit the same unreachable coordinates) nor
+        // touch the overlay estimate.
+        defer allocator.free(r);
+        return textContent(allocator, try std.fmt.allocPrint(
+            allocator,
+            "Helper rejected mouse move: {s}",
+            .{r},
+        ));
+    } else {
+        // Helper unreachable: fall back to a VNC pointer event, whose
+        // estimate commits only after the write succeeds.
         const client = try getClient(arguments);
         try client.sendPointerEvent(x, y, 0);
     }
@@ -1058,16 +1158,38 @@ fn toolDrag(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const x2: u16 = to.x;
     const y2: u16 = to.y;
 
-    // Try agent-based drag (SendInput) first
+    // Try agent-based drag (SendInput) first. Only an explicit
+    // status="ok" reply counts: a rejected command must not commit the
+    // overlay estimate for a position the pointer never reached.
+    var rejection: ?[]u8 = null;
     const agent_dragged = blk: {
         const params = std.fmt.allocPrint(allocator, "\"x1\":{d},\"y1\":{d},\"x2\":{d},\"y2\":{d}", .{ x1, y1, x2, y2 }) catch break :blk false;
         defer allocator.free(params);
-        _ = callHelper(allocator, arguments, "mouse_drag", params) catch break :blk false;
-        break :blk true;
+        const resp = callHelper(allocator, arguments, "mouse_drag", params) catch break :blk false;
+        if (helperStatusOk(allocator, resp)) {
+            allocator.free(resp);
+            break :blk true;
+        }
+        rejection = resp;
+        break :blk false;
     };
 
-    if (!agent_dragged) {
-        // Fall back to VNC pointer events
+    if (agent_dragged) {
+        // The helper confirmed the drag ending at (x2,y2) in framebuffer
+        // coordinates; refresh the overlay estimate on any connected RFB
+        // client.
+        noteExternalPointerMove(arguments, x2, y2);
+    } else if (rejection) |r| {
+        // Explicit rejection: the pointer never moved, so neither fall back
+        // to RFB nor touch the overlay estimate.
+        defer allocator.free(r);
+        return textContent(allocator, try std.fmt.allocPrint(
+            allocator,
+            "Helper rejected drag: {s}",
+            .{r},
+        ));
+    } else {
+        // Helper unreachable: fall back to VNC pointer events
         const client = try getClient(arguments);
 
         try client.sendPointerEvent(x1, y1, 0);
@@ -2443,6 +2565,8 @@ fn calActionStart(allocator: std.mem.Allocator, arguments: ?JsonValue, args: std
         .markers = markers,
     };
 
+    // No cursor composite here: the pointer would pollute marker
+    // measurement, which must see only the drawn markers.
     const fb = try client.screenshot();
     const jpeg = try image.encodeJpegWithLabeledMarkers(allocator, fb, 75, labeled);
     defer allocator.free(jpeg);
@@ -2572,6 +2696,7 @@ fn calActionSubmit(allocator: std.mem.Allocator, arguments: ?JsonValue, args: st
         }
 
         const client = try getClient(arguments);
+        // No cursor composite: markers only, see round-1 calibration.
         const fb = try client.screenshot();
         const jpeg = try image.encodeJpegWithLabeledMarkers(allocator, fb, 75, lbl.items);
         defer allocator.free(jpeg);
@@ -2747,4 +2872,191 @@ fn calActionClear(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
         try std.fmt.allocPrint(allocator, "No calibration record existed for ({s}, {s}, {d}x{d}).", .{ cid, ep.id, dims.w, dims.h });
     calResetPendingP();
     return textContent(allocator, msg);
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn readExactStreamT(stream: std.net.Stream, buf: []u8) !void {
+    var n: usize = 0;
+    while (n < buf.len) {
+        const k = try stream.read(buf[n..]);
+        if (k == 0) return error.EndOfStream;
+        n += k;
+    }
+}
+
+/// Minimal RFB server: completes an 8x8 handshake, then drains client
+/// messages until the client disconnects.
+fn fakeRfbThread(listener: std.net.Server) void {
+    var lst = listener;
+    const accepted = lst.accept() catch return;
+    defer accepted.stream.close();
+    const s = accepted.stream;
+    s.writeAll("RFB 003.008\n") catch return;
+    var ver: [12]u8 = undefined;
+    readExactStreamT(s, &ver) catch return;
+    s.writeAll(&[_]u8{ 1, 1 }) catch return; // one security type: None
+    var chosen: [1]u8 = undefined;
+    readExactStreamT(s, &chosen) catch return;
+    s.writeAll(&[_]u8{ 0, 0, 0, 0 }) catch return; // security ok
+    var client_init: [1]u8 = undefined;
+    readExactStreamT(s, &client_init) catch return;
+    var init: [24]u8 = [_]u8{0} ** 24;
+    std.mem.writeInt(u16, init[0..2], 8, .big);
+    std.mem.writeInt(u16, init[2..4], 8, .big);
+    @memcpy(init[4..20], &protocol_mod.PixelFormat.default_rgb888.encode());
+    s.writeAll(&init) catch return;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = s.read(&buf) catch break;
+        if (n == 0) break;
+    }
+}
+
+/// Fake WinMCP helper: replies status ok, except requests targeting
+/// x=40 or x1=40, which are explicitly rejected on the same connection.
+/// Accumulates newline-delimited requests so one request always yields
+/// exactly one reply.
+fn fakeHelperThread(listener: std.net.Server) void {
+    var lst = listener;
+    const accepted = lst.accept() catch return;
+    defer accepted.stream.close();
+    const s = accepted.stream;
+    var buf: [8192]u8 = undefined;
+    var plen: usize = 0;
+    while (true) {
+        const n = s.read(buf[plen..]) catch break;
+        if (n == 0) break;
+        var start: usize = 0;
+        var i: usize = plen;
+        plen += n;
+        while (i < plen) : (i += 1) {
+            if (buf[i] != '\n') continue;
+            const req = buf[start..i];
+            const rejected = std.mem.indexOf(u8, req, "\"x\":40") != null or
+                std.mem.indexOf(u8, req, "\"x1\":40") != null;
+            const resp = if (rejected)
+                "{\"status\":\"error\",\"message\":\"test rejection\"}\n"
+            else
+                "{\"status\":\"ok\"}\n";
+            s.writeAll(resp) catch return;
+            start = i + 1;
+        }
+        if (start > 0) {
+            std.mem.copyForwards(u8, buf[0 .. plen - start], buf[start..plen]);
+            plen -= start;
+        }
+    }
+}
+
+fn resultText(v: JsonValue) []const u8 {
+    if (v != .object) return "";
+    const c = v.object.get("content") orelse return "";
+    if (c != .array or c.array.items.len == 0) return "";
+    const item = c.array.items[0];
+    if (item != .object) return "";
+    const t = item.object.get("text") orelse return "";
+    if (t != .string) return "";
+    return t.string;
+}
+
+fn freeTextResult(allocator: std.mem.Allocator, v: JsonValue) void {
+    if (v != .object) return;
+    var outer = v.object;
+    if (outer.get("content")) |c| {
+        if (c == .array) {
+            var arr = c.array;
+            for (arr.items) |item| {
+                if (item == .object) {
+                    var m = item.object;
+                    if (m.get("text")) |t| {
+                        if (t == .string) allocator.free(t.string);
+                    }
+                    m.deinit();
+                }
+            }
+            arr.deinit();
+        }
+    }
+    outer.deinit();
+}
+
+test "helper move commits overlay estimate only on status ok" {
+    const allocator = std.testing.allocator;
+
+    var rfb_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var rfb_listener = try rfb_addr.listen(.{});
+    defer rfb_listener.deinit();
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var h_listener = try h_addr.listen(.{});
+    defer h_listener.deinit();
+
+    const rfb_thread = try std.Thread.spawn(.{}, fakeRfbThread, .{rfb_listener});
+    const h_thread = try std.Thread.spawn(.{}, fakeHelperThread, .{h_listener});
+
+    // Unique per-run directory under .zig-cache/tmp with cleanup scoped to
+    // it: no shared filename between concurrent runs, no host-specific path
+    // dependency. Registry.load needs an absolute path, so resolve the one
+    // relative path from the same cwd tmpDir used.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("endpoints.json", .{});
+        defer f.close();
+        const cfg = try std.fmt.allocPrint(
+            allocator,
+            "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"helper_port\":{d},\"default\":true}}]}}",
+            .{ rfb_listener.listen_address.getPort(), h_listener.listen_address.getPort() },
+        );
+        defer allocator.free(cfg);
+        try f.writeAll(cfg);
+    }
+    const cfg_rel = try std.fmt.allocPrint(
+        allocator,
+        ".zig-cache/tmp/{s}/endpoints.json",
+        .{tmp.sub_path},
+    );
+    defer allocator.free(cfg_rel);
+    const cfg_abs = try std.fs.realpathAlloc(allocator, cfg_rel);
+    defer allocator.free(cfg_abs);
+
+    var reg = try registry_mod.Registry.load(allocator, cfg_abs);
+    defer reg.deinit();
+
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    errdefer pool.deinit();
+    errdefer h_pool.deinit();
+    setup(allocator, &reg, &pool, &h_pool);
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    const client = try pool.getOrConnect(ep);
+    try client.sendPointerEvent(10, 10, 0);
+    try std.testing.expectEqual(@as(?[2]u16, .{ 10, 10 }), client.pointerEstimate());
+
+    // status ok: the estimate follows the confirmed move.
+    {
+        const parsed = try std.json.parseFromSlice(JsonValue, allocator, "{\"x\":20,\"y\":30,\"endpoint\":\"t\"}", .{});
+        defer parsed.deinit();
+        const r = try toolMoveMouse(allocator, parsed.value);
+        freeTextResult(allocator, r);
+    }
+    try std.testing.expectEqual(@as(?[2]u16, .{ 20, 30 }), client.pointerEstimate());
+
+    // Explicit rejection: the estimate stays put and the reply is surfaced.
+    {
+        const parsed = try std.json.parseFromSlice(JsonValue, allocator, "{\"x\":40,\"y\":50,\"endpoint\":\"t\"}", .{});
+        defer parsed.deinit();
+        const r = try toolMoveMouse(allocator, parsed.value);
+        try std.testing.expect(std.mem.indexOf(u8, resultText(r), "rejected") != null);
+        freeTextResult(allocator, r);
+    }
+    try std.testing.expectEqual(@as(?[2]u16, .{ 20, 30 }), client.pointerEstimate());
+
+    pool.deinit();
+    h_pool.deinit();
+    rfb_thread.join();
+    h_thread.join();
 }
