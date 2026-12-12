@@ -176,7 +176,9 @@ pub fn readResource(allocator: std.mem.Allocator, uri: []const u8) !ResourceCont
             return agent_res;
         }
         const client = try getClient(null); // default endpoint
-        const fb = try client.screenshot();
+        var frame = try client.screenshotComposited(allocator);
+        defer frame.deinit();
+        const fb = &frame;
         const jpeg = try image.encodeJpeg(allocator, fb, 90);
         defer allocator.free(jpeg);
 
@@ -426,7 +428,9 @@ fn toolScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
 
     // VNC framebuffer capture (fallback and non-agent endpoints)
     const client = try getClient(arguments);
-    const fb = try client.screenshot();
+    var frame = try client.screenshotComposited(allocator);
+    defer frame.deinit();
+    const fb = &frame;
     const jpeg = try image.encodeJpeg(allocator, fb, quality);
     defer allocator.free(jpeg);
 
@@ -513,7 +517,13 @@ fn toolCaptureBurst(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
                 }
             }
         }
-        const fbp = &(client.framebuffer orelse return error.FramebufferNotReady);
+        var comp: ?rfb_client.Framebuffer = null;
+        defer if (comp) |*c| c.deinit();
+        var fbp: *rfb_client.Framebuffer = &(client.framebuffer orelse return error.FramebufferNotReady);
+        if (client.cursorVisible()) {
+            comp = try client.compositedFramebuffer(allocator);
+            fbp = &comp.?;
+        }
         try snaps.append(allocator, try image.snapshotRegionRgb(allocator, fbp, rect[0], rect[1], rect[2], rect[3], scale, &snap_w, &snap_h));
         try stamps.append(allocator, @intCast(timer.read() / std.time.ns_per_ms));
     }
@@ -702,7 +712,9 @@ fn toolProbe(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const y = resolved.y;
 
     const client = try getClient(arguments);
-    const fb = try client.screenshot();
+    var frame = try client.screenshotComposited(allocator);
+    defer frame.deinit();
+    const fb = &frame;
 
     const jpeg = try image.encodeJpegWithProbe(allocator, fb, 75, x, y);
     defer allocator.free(jpeg);
@@ -733,7 +745,9 @@ fn toolGrid(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     }
 
     const client = try getClient(arguments);
-    const fb = try client.screenshot();
+    var frame = try client.screenshotComposited(allocator);
+    defer frame.deinit();
+    const fb = &frame;
 
     const jpeg = try image.encodeJpegWithGrid(allocator, fb, 75, cols, rows);
     defer allocator.free(jpeg);
@@ -845,10 +859,12 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     // Wait for marker to render + screen to settle after click
     std.Thread.sleep(300 * std.time.ns_per_ms);
 
-    // Capture confirmation screenshot
+    // Capture confirmation screenshot, cursor composited in
     const fb = (getClient(arguments) catch null);
-    const screenshot_data = if (fb) |c| (c.screenshot() catch null) else null;
-    const jpeg = if (screenshot_data) |sd| (image.encodeJpeg(allocator, sd, 65) catch null) else null;
+    var frame: ?rfb_client.Framebuffer = null;
+    if (fb) |c| frame = (c.screenshotComposited(allocator) catch null);
+    defer if (frame) |*f| f.deinit();
+    const jpeg = if (frame) |*sd| (image.encodeJpeg(allocator, sd, 65) catch null) else null;
 
     if (jpeg) |j| {
         defer allocator.free(j);
@@ -2443,6 +2459,8 @@ fn calActionStart(allocator: std.mem.Allocator, arguments: ?JsonValue, args: std
         .markers = markers,
     };
 
+    // No cursor composite here: the pointer would pollute marker
+    // measurement, which must see only the drawn markers.
     const fb = try client.screenshot();
     const jpeg = try image.encodeJpegWithLabeledMarkers(allocator, fb, 75, labeled);
     defer allocator.free(jpeg);
@@ -2572,6 +2590,7 @@ fn calActionSubmit(allocator: std.mem.Allocator, arguments: ?JsonValue, args: st
         }
 
         const client = try getClient(arguments);
+        // No cursor composite: markers only, see round-1 calibration.
         const fb = try client.screenshot();
         const jpeg = try image.encodeJpegWithLabeledMarkers(allocator, fb, 75, lbl.items);
         defer allocator.free(jpeg);

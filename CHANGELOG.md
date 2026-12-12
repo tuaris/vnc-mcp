@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Mouse cursor rendering via the cursor pseudo-encoding** — the RFB client now negotiates the cursor pseudo-encoding (-239) during the handshake and decodes `CursorPseudoEncodingUpdate` rectangles (cursor pixels followed by a validity bitmask, per rfbproto; a zero-sized rect hides the pointer). The pointer is composited into observation output (`vnc_screenshot`, the screenshot resource, `vnc_probe`, `vnc_grid`, `vnc_capture_burst`, click confirmation) on a per-call copy of the framebuffer, so the live framebuffer stays pure server state and composited pixels never leak into screen content or incremental-update coverage. Calibration captures stay cursor-free on purpose: the pointer would pollute marker measurement.
+  - Field survey (2026-12-11, all registered endpoints): win11-dev's TightVNC-class server sends no cursor updates even when requested (that target needs agent-side compositing, tracked separately); krfb on ubuntu-desktop sends a real 19x19 shape but pins the reported position to (0,0) and does not track synthetic pointer events; freebsd-desktop and the Haiku server send real shapes with corner-pinned/stale positions. The client renders exactly what the server reports.
+
+### Tests
+- Loopback fake-server tests: the handshake now asserts `SetEncodings` carries Raw and Cursor; a cursor test verifies mask-gated stamping into the composited copy, the pristine live framebuffer, and hide-on-zero-size.
+
 ## [0.14.1] - 2026-09-27
 
 ### Changed

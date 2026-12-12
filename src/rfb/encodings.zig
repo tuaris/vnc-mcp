@@ -6,6 +6,40 @@ const Client = client_mod.Client;
 const Framebuffer = client_mod.Framebuffer;
 const ClientError = client_mod.ClientError;
 
+/// Decode a Cursor pseudo-encoding (-239) rectangle: cursor pixels
+/// first, then a per-pixel validity bitmask (rfbproto: pixels, mask).
+/// The rect x,y is the cursor top-left; a zero-sized rect hides the
+/// cursor and carries no payload.
+pub fn decodeCursor(client: *Client, fb: *Framebuffer, rect: protocol.RectHeader) ClientError!void {
+    if (rect.width == 0 or rect.height == 0) {
+        if (client.cursor) |*c| c.visible = false;
+        return;
+    }
+    const alloc = client.allocator;
+    const bpp: usize = fb.pixel_format.bytesPerPixel();
+
+    const pixels = try alloc.alloc(u8, @as(usize, rect.width) * rect.height * bpp);
+    errdefer alloc.free(pixels);
+    try client.readExact(pixels);
+
+    const mask_len = ((@as(usize, rect.width) + 7) / 8) * rect.height;
+    const mask = try alloc.alloc(u8, mask_len);
+    errdefer alloc.free(mask);
+    try client.readExact(mask);
+
+    if (client.cursor) |*old| old.deinit();
+    client.cursor = client_mod.Cursor{
+        .x = rect.x,
+        .y = rect.y,
+        .width = rect.width,
+        .height = rect.height,
+        .visible = true,
+        .pixels = pixels,
+        .mask = mask,
+        .allocator = alloc,
+    };
+}
+
 /// Decode a Raw encoding rectangle into the framebuffer
 pub fn decodeRaw(client: *Client, fb: *Framebuffer, rect: protocol.RectHeader) ClientError!void {
     const bpp: usize = fb.pixel_format.bytesPerPixel();
