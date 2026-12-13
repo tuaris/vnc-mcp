@@ -404,6 +404,14 @@ pub const ConnectionPool = struct {
                 // A cancellation that fired during the read owns the outcome.
                 return if (recordCancelled(cancel)) error.CallCancelled else error.AuthFailed;
             };
+            // The credential read can block (slow storage, a named-pipe
+            // fixture): recheck the latch before the blocking connect so a
+            // cancelled call never opens a TCP connection after its timeout
+            // result.
+            if (recordCancelled(cancel)) {
+                self.retireReservation(reserved);
+                return error.CallCancelled;
+            }
         }
 
         const pw_slice: ?[]const u8 = if (password) |pw| pw else null;
@@ -4517,6 +4525,9 @@ test "cancelled-before-connect acquisition never opens a socket" {
     defer {
         counter.stop.store(true, .release);
         tc.join();
+        // Close the listener only after its thread is gone: the loop reads
+        // the listener fd, and the descriptor must not leak on a pass.
+        listener.deinit();
     }
 
     var tmp = std.testing.tmpDir(.{});
@@ -4552,6 +4563,150 @@ test "cancelled-before-connect acquisition never opens a socket" {
     global_registry = null;
 }
 
+test "cancellation during a delayed credential read never connects" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    // A counting listener: every connect the pool makes shows up here.
+    var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{});
+    const Counter = struct {
+        server: std.net.Server,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        accepts: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.server.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch break;
+                if (rc == 0) continue;
+                const conn = self.server.accept() catch break;
+                _ = self.accepts.fetchAdd(1, .acq_rel);
+                conn.stream.close();
+            }
+        }
+    };
+    var counter = Counter{ .server = listener };
+    const tc = try std.Thread.spawn(.{}, Counter.run, .{&counter});
+    defer {
+        counter.stop.store(true, .release);
+        tc.join();
+        listener.deinit();
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A FIFO password file: readPassword blocks in open until a writer
+    // shows up, so the test controls exactly when the credential read
+    // completes - a slow or blocked credential read must not let a
+    // cancelled call start a connect after its timeout.
+    const tmp_real = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_real);
+    const fifo_path = try std.fs.path.joinZ(allocator, &.{ tmp_real, "pw.fifo" });
+    defer allocator.free(fifo_path);
+    const mkfifo = struct {
+        extern "c" fn mkfifo(pathname: [*:0]const u8, mode: std.posix.mode_t) i32;
+    }.mkfifo;
+    try std.testing.expectEqual(@as(i32, 0), mkfifo(fifo_path, 0o600));
+
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"password_file\":\"{s}\",\"default\":true}}]}}",
+        .{ listener.listen_address.getPort(), fifo_path },
+    );
+    defer allocator.free(cfg);
+    try tmp.dir.writeFile(.{ .sub_path = "endpoints.json", .data = cfg });
+    const cfg_path = try tmp.dir.realpathAlloc(allocator, "endpoints.json");
+    defer allocator.free(cfg_path);
+    var reg = try registry_mod.Registry.load(allocator, cfg_path);
+    defer reg.deinit();
+
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    errdefer pool.deinit();
+    errdefer h_pool.deinit();
+    setup(allocator, &reg, &pool, &h_pool);
+    errdefer {
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    // The writer rendezvouses with the blocked reader, then waits for the
+    // go signal before delivering the credential and closing the FIFO.
+    const Writer = struct {
+        path: [:0]const u8,
+        rendezvous: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        go: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(self: *@This()) void {
+            const fd = std.posix.open(self.path, .{ .ACCMODE = .WRONLY }, 0) catch return;
+            self.rendezvous.store(true, .release);
+            while (!self.go.load(.acquire)) {
+                std.Thread.sleep(1 * std.time.ns_per_ms);
+            }
+            _ = std.posix.write(fd, "secret\n") catch {};
+            std.posix.close(fd);
+        }
+    };
+    var writer = Writer{ .path = fifo_path };
+    const twr = try std.Thread.spawn(.{}, Writer.run, .{&writer});
+
+    // The worker's acquire blocks inside the credential read, past the
+    // pre-connect cancellation check.
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    var cancel = CallCancel{};
+    const worker = struct {
+        fn run(p: *ConnectionPool, e: *const registry_mod.Endpoint, c: *CallCancel, out: *std.atomic.Value(i32)) void {
+            if (p.acquire(e, c)) |_| {
+                out.store(999, .release); // acquired: the test fails below
+            } else |err| {
+                out.store(@intFromError(err), .release);
+            }
+        }
+    }.run;
+    var result = std.atomic.Value(i32).init(-1);
+    const twk = try std.Thread.spawn(.{}, worker, .{ &pool, ep, &cancel, &result });
+
+    // Wait for the rendezvous: the worker is now blocked in the credential
+    // read, past the pre-connect check.
+    var rendez_ok = true;
+    const rd_deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 10_000;
+    while (!writer.rendezvous.load(.acquire)) {
+        if (@as(i64, @intCast(std.time.milliTimestamp())) >= rd_deadline) {
+            rendez_ok = false;
+            break;
+        }
+        std.Thread.sleep(2 * std.time.ns_per_ms);
+    }
+
+    // Cancel while the read is pending, then release the credential read:
+    // the post-read recheck must fail the call before any connect.
+    cancel.shutdownAll();
+    writer.go.store(true, .release);
+    twk.join();
+    twr.join();
+    cancel.deinit();
+
+    try std.testing.expect(rendez_ok);
+    try std.testing.expectEqual(@intFromError(error.CallCancelled), result.load(.acquire));
+    // The recheck stopped the connect: the listener saw nothing.
+    try std.testing.expectEqual(@as(usize, 0), counter.accepts.load(.acquire));
+
+    pool.deinit();
+    h_pool.deinit();
+    connections = null;
+    helper_connections = null;
+    global_registry = null;
+}
+
 test "cancellation during the RFB handshake retires the reservation" {
     tool_globals_mutex.lock();
     defer tool_globals_mutex.unlock();
@@ -4568,21 +4723,31 @@ test "cancellation during the RFB handshake retires the reservation" {
         client_version_read: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
         fn run(self: *@This()) void {
-            const conn = self.listener.accept() catch return;
-            conn.stream.writeAll("RFB 003.008\n") catch {
-                conn.stream.close();
-                return;
-            };
+            // Bounded accept: observe stop between attempts so cleanup can
+            // always join, even when no client ever connects.
+            var conn: ?std.net.Server.Connection = null;
+            while (conn == null and !self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.listener.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch break;
+                if (rc == 0) continue;
+                conn = self.listener.accept() catch null;
+            }
+            const c = conn orelse return;
+            defer c.stream.close();
+            // Bound the peer read: the version exchange cannot wedge cleanup.
+            const tv = std.posix.timeval{ .sec = 5, .usec = 0 };
+            std.posix.setsockopt(c.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+            c.stream.writeAll("RFB 003.008\n") catch return;
             var ver: [12]u8 = undefined;
-            readExactStreamT(conn.stream, &ver) catch {
-                conn.stream.close();
-                return;
-            };
+            readExactStreamT(c.stream, &ver) catch return;
             self.client_version_read.store(true, .release);
             while (!self.stop.load(.acquire)) {
                 std.Thread.sleep(5 * std.time.ns_per_ms);
             }
-            conn.stream.close();
         }
     };
     var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
@@ -4674,20 +4839,35 @@ test "helper publication recheck rejects a cancellation armed during connect" {
         eof: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
         fn run(self: *@This()) void {
-            const conn = self.server.accept() catch return;
+            // Bounded accept: observe stop between attempts so cleanup can
+            // always join, even when no client ever connects.
+            var conn: ?std.net.Server.Connection = null;
+            while (conn == null and !self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.server.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch break;
+                if (rc == 0) continue;
+                conn = self.server.accept() catch null;
+            }
+            const c = conn orelse return;
+            // The accepted stream closes on every exit path, the expected
+            // EOF included: the descriptor must not leak on a pass.
+            defer c.stream.close();
             // Bounded reads: a client that never closes cannot wedge the
             // test's join on stop.
             const tv = std.posix.timeval{ .sec = 1, .usec = 0 };
-            std.posix.setsockopt(conn.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+            std.posix.setsockopt(c.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
             var buf: [64]u8 = undefined;
             while (!self.stop.load(.acquire)) {
-                const n = conn.stream.read(&buf) catch continue;
+                const n = c.stream.read(&buf) catch continue;
                 if (n == 0) {
                     self.eof.store(true, .release);
                     return;
                 }
             }
-            conn.stream.close();
         }
     };
     var agent = Agent{ .server = l };
