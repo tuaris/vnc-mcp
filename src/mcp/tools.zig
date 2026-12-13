@@ -4595,9 +4595,10 @@ test "cancellation during a delayed credential read never connects" {
     };
     var counter = Counter{ .server = listener };
     const tc = try std.Thread.spawn(.{}, Counter.run, .{&counter});
+    var tc_joined = false;
     defer {
         counter.stop.store(true, .release);
-        tc.join();
+        if (!tc_joined) tc.join();
         listener.deinit();
     }
 
@@ -4647,8 +4648,30 @@ test "cancellation during a delayed credential read never connects" {
         go: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
         fn run(self: *@This()) void {
-            const fd = std.posix.open(self.path, .{ .ACCMODE = .WRONLY }, 0) catch return;
+            // Retry a non-blocking open: a WRONLY open of a FIFO succeeds
+            // while a reader is present (or pending on it), and a failed
+            // open returns at once, keeping the loop observable to go on
+            // every path. A worker that never reaches the credential read
+            // must not be able to wedge the join. The raw std.c.open keeps
+            // the ENXIO/ENOENT retries quiet: std.posix.open maps unmapped
+            // errnos through unexpected-errno tracing.
+            const open_deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 12_000;
+            var fd: std.posix.fd_t = undefined;
+            var opened = false;
+            while (!self.go.load(.acquire)) {
+                const rc = std.c.open(self.path, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(std.c.mode_t, 0));
+                if (rc >= 0) {
+                    fd = @intCast(rc);
+                    opened = true;
+                    break;
+                }
+                if (@as(i64, @intCast(std.time.milliTimestamp())) >= open_deadline) return;
+                std.Thread.sleep(1 * std.time.ns_per_ms);
+            }
+            if (!opened) return;
             self.rendezvous.store(true, .release);
+            // Hold the open until go so the reader stays blocked on the
+            // credential until the test releases it.
             while (!self.go.load(.acquire)) {
                 std.Thread.sleep(1 * std.time.ns_per_ms);
             }
@@ -4656,13 +4679,20 @@ test "cancellation during a delayed credential read never connects" {
             std.posix.close(fd);
         }
     };
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
     var writer = Writer{ .path = fifo_path };
     const twr = try std.Thread.spawn(.{}, Writer.run, .{&writer});
+    var writer_joined = false;
+    defer {
+        writer.go.store(true, .release);
+        if (!writer_joined) twr.join();
+    }
 
     // The worker's acquire blocks inside the credential read, past the
     // pre-connect cancellation check.
-    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
     var cancel = CallCancel{};
+    var cancel_live = true;
+    defer if (cancel_live) cancel.deinit();
     const worker = struct {
         fn run(p: *ConnectionPool, e: *const registry_mod.Endpoint, c: *CallCancel, out: *std.atomic.Value(i32)) void {
             if (p.acquire(e, c)) |_| {
@@ -4693,12 +4723,35 @@ test "cancellation during a delayed credential read never connects" {
     writer.go.store(true, .release);
     twk.join();
     twr.join();
+    writer_joined = true;
     cancel.deinit();
+    cancel_live = false;
+
+    // Stop the counting thread, then drain the listener backlog directly:
+    // a connect that raced the thread's counter must not slip past the
+    // zero assertion.
+    counter.stop.store(true, .release);
+    tc.join();
+    tc_joined = true;
+    var stragglers: usize = 0;
+    while (true) {
+        var pfd = [_]std.posix.pollfd{.{
+            .fd = listener.stream.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const rc = std.posix.poll(&pfd, 50) catch break;
+        if (rc == 0) break;
+        const conn = listener.accept() catch break;
+        conn.stream.close();
+        stragglers += 1;
+    }
 
     try std.testing.expect(rendez_ok);
     try std.testing.expectEqual(@intFromError(error.CallCancelled), result.load(.acquire));
-    // The recheck stopped the connect: the listener saw nothing.
-    try std.testing.expectEqual(@as(usize, 0), counter.accepts.load(.acquire));
+    // The recheck stopped the connect: the listener saw nothing, whether
+    // the counting thread caught it or it was still queued in the backlog.
+    try std.testing.expectEqual(@as(usize, 0), counter.accepts.load(.acquire) + stragglers);
 
     pool.deinit();
     h_pool.deinit();
