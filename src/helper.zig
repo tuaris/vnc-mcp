@@ -89,6 +89,21 @@ pub const HelperConnection = struct {
     /// Serializes socket close/replace against cancellation shutdowns so a
     /// shutdown can never target a descriptor that was closed and reused.
     stream_mutex: std.Thread.Mutex = .{},
+    /// The cancellation record of the call currently inside callAbort on
+    /// this connection (null when no transaction is in flight). Helper
+    /// connections are pooled and shared between calls, so a cancellation
+    /// shutdown fires only for the record that owns the active transaction
+    /// (shutdownForCall): one call's timeout can never tear down the shared
+    /// socket under another call's in-flight request. Written under mutex by
+    /// callAbort, read under stream_mutex by shutdownForCall.
+    active_owner: std.atomic.Value(?*anyopaque) = std.atomic.Value(?*anyopaque).init(null),
+    /// Stream generation, bumped on every stream publication (guarded by
+    /// stream_mutex). tx_generation is the generation the active
+    /// transaction's stream was published as; a bound shutdown only fires
+    /// while both match, so it always targets the live stream of the
+    /// transaction it belongs to and never a stale or later generation.
+    stream_generation: u32 = 0,
+    tx_generation: u32 = 0,
     /// Largest accepted response line. A longer one fails the call and drops
     /// the connection, since its unread tail would desync the next response.
     max_response: usize = 32 * 1024 * 1024,
@@ -221,8 +236,13 @@ pub const HelperConnection = struct {
 
         // Publish the stream before authenticating: a cancellation shutdown
         // arriving mid-handshake must still be able to reach this socket.
+        // The generation bump keeps a transaction-bound shutdown (see
+        // shutdownForCall) targeting the stream this transaction now runs
+        // on, never a stale generation.
         self.stream_mutex.lock();
         self.stream = stream;
+        self.stream_generation += 1;
+        if (self.active_owner.load(.acquire) != null) self.tx_generation = self.stream_generation;
         self.stream_mutex.unlock();
 
         if (self.password != null and self.password.?.len > 0) {
@@ -256,16 +276,38 @@ pub const HelperConnection = struct {
         }
     }
 
-    /// Shutdown the read side of the socket without closing it.
-    /// This unblocks any thread blocked in recv(): it will see EOF (read returns 0).
-    /// The socket is NOT closed here; the worker thread's error path will call disconnect().
+    /// Shut the socket down in both directions without closing it. This
+    /// unblocks any thread blocked in recv() or a pending send(): it will
+    /// see EOF (read returns 0) or a write error. The socket is NOT closed
+    /// here; the worker thread's error path will call disconnect().
     /// Serialized against disconnect's close under stream_mutex so the
     /// shutdown can never target a descriptor that was closed and reused.
     pub fn shutdown(self: *HelperConnection) void {
         self.stream_mutex.lock();
         defer self.stream_mutex.unlock();
         if (self.stream) |s| {
-            std.posix.shutdown(s.handle, .recv) catch {};
+            std.posix.shutdown(s.handle, .both) catch {};
+        }
+    }
+
+    /// Cancellation shutdown bound to one call's transaction record: shuts
+    /// the live stream down in both directions only when `owner` is the call
+    /// that currently holds this connection's request mutex and the stream
+    /// is still the generation that transaction runs on. A cancelled call
+    /// that has not started a transaction (queued behind another request,
+    /// or still connecting) has nothing to interrupt here; its latch checks
+    /// fail the call before any send. This keeps one call's timeout from
+    /// tearing down the shared socket under another call's in-flight
+    /// request, and keeps a shutdown meant for an old stream generation
+    /// from hitting a fresh one.
+    pub fn shutdownForCall(self: *HelperConnection, owner: ?*anyopaque) void {
+        if (owner == null) return;
+        self.stream_mutex.lock();
+        defer self.stream_mutex.unlock();
+        if (self.active_owner.load(.acquire) != owner) return;
+        if (self.stream_generation != self.tx_generation) return;
+        if (self.stream) |s| {
+            std.posix.shutdown(s.handle, .both) catch {};
         }
     }
 
@@ -332,6 +374,23 @@ pub const HelperConnection = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
+        // The wait for ownership above may have taken long enough for this
+        // call to be cancelled: observe the latch before taking the
+        // connection, so a cancelled call never sends after its timeout
+        // result.
+        if (abort) |f| {
+            if (f(abort_ctx)) return error.CallCancelled;
+        }
+
+        // Bind cancellation to this transaction: shutdownForCall reaches
+        // this connection only while abort_ctx owns it and the stream is
+        // still the generation the transaction runs on.
+        self.active_owner.store(abort_ctx, .release);
+        defer self.active_owner.store(null, .release);
+        self.stream_mutex.lock();
+        self.tx_generation = self.stream_generation;
+        self.stream_mutex.unlock();
+
         const first_result = self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx);
         if (first_result) |resp| return resp else |err| {
             switch (err) {
@@ -339,6 +398,11 @@ pub const HelperConnection = struct {
                 // fresh connection.
                 error.ConnectionFailed => {
                     self.disconnect();
+                    // A cancelled call must not reconnect just to fail the
+                    // abort check after connecting.
+                    if (abort) |f| {
+                        if (f(abort_ctx)) return error.CallCancelled;
+                    }
                     return self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx);
                 },
                 // The helper is busy processing the command we sent: a retry
@@ -361,6 +425,13 @@ pub const HelperConnection = struct {
     }
 
     fn sendAndReceive(self: *HelperConnection, request_json: []const u8, timeout_secs: u32, abort: ?AbortCheck, abort_ctx: ?*anyopaque) ![]u8 {
+        // The call may have been cancelled before the connection attempt:
+        // fail without connecting, so a cancelled call never establishes a
+        // socket just to discard it.
+        if (abort) |f| {
+            if (f(abort_ctx)) return error.CallCancelled;
+        }
+
         const stream = try self.ensureConnected();
 
         // Always apply the effective read timeout for this request: a

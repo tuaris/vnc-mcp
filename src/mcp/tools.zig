@@ -41,12 +41,16 @@ pub const CallCancel = struct {
     /// call while the worker is still using the connections: shutdown only
     /// unblocks their I/O; closing happens on the worker's error path.
     /// Latches cancellation first: anything this call acquires afterwards
-    /// fails closed instead of delivering input late.
+    /// fails closed instead of delivering input late. Helper connections are
+    /// pooled and shared between calls, so their shutdown is bound to this
+    /// call's transaction (shutdownForCall): a socket another call is
+    /// mid-request on is left alone. RFB clients are lease-exclusive, so a
+    /// tracked one belongs to this call and is shut down directly.
     pub fn shutdownAll(self: *CallCancel) void {
         self.cancelled.store(true, .release);
         self.mutex.lock();
         defer self.mutex.unlock();
-        for (self.helpers.items) |c| c.shutdown();
+        for (self.helpers.items) |c| c.shutdownForCall(@ptrCast(self));
         for (self.rfbs.items) |c| c.shutdown();
     }
 
@@ -76,6 +80,14 @@ fn callCancelled() bool {
     return c.isCancelled();
 }
 
+/// True when the given cancellation record (if any) has latched. Pool code
+/// takes the record explicitly so it can check a call's latch without
+/// thread-local state.
+fn recordCancelled(cancel: ?*CallCancel) bool {
+    const c = cancel orelse return false;
+    return c.isCancelled();
+}
+
 /// Pre-send abort check handed to the helper transport (see
 /// helper.AbortCheck): a call cancelled while the connection was being
 /// established must not deliver its request.
@@ -84,8 +96,11 @@ fn helperAbortCheck(ctx: ?*anyopaque) bool {
     return callCancelled();
 }
 
-fn isTrackedRfb(client: *rfb_client.Client) bool {
-    const c = tls_cancel orelse return false;
+/// True when the given cancellation record tracks this client. The record
+/// is passed explicitly (not read from thread-local state) so pool code and
+/// its tests can name the call whose ownership is being checked.
+fn isTrackedBy(cancel: ?*CallCancel, client: *rfb_client.Client) bool {
+    const c = cancel orelse return false;
     c.mutex.lock();
     defer c.mutex.unlock();
     for (c.rfbs.items) |t| {
@@ -94,21 +109,29 @@ fn isTrackedRfb(client: *rfb_client.Client) bool {
     return false;
 }
 
-fn trackHelperConn(conn: *helper.HelperConnection) void {
-    const c = tls_cancel orelse return;
-    c.mutex.lock();
-    c.helpers.append(global_allocator, conn) catch {};
-    c.mutex.unlock();
-}
-
-fn trackRfbClient(client: *rfb_client.Client) void {
+/// Register a helper connection in the calling call's cancellation list.
+/// Fail closed: a pooled connection the record does not track cannot be
+/// cancelled, so the caller must fail the call instead of serving it on a
+/// connection a timeout would leave running.
+fn trackHelperConn(conn: *helper.HelperConnection) !void {
     const c = tls_cancel orelse return;
     c.mutex.lock();
     defer c.mutex.unlock();
+    c.helpers.append(global_allocator, conn) catch return error.OutOfMemory;
+}
+
+/// Register a client in a call's cancellation list (one entry per client
+/// per call). Used by ConnectionPool.acquire under the pool mutex: the
+/// cancellation mutex nests inside the pool mutex there, the order
+/// isTrackedBy already established.
+fn trackRfbClientIn(cancel: ?*CallCancel, client: *rfb_client.Client) !void {
+    const c = cancel orelse return;
+    c.mutex.lock();
+    defer c.mutex.unlock();
     for (c.rfbs.items) |t| {
-        if (t == client) return; // one entry per client per call
+        if (t == client) return;
     }
-    c.rfbs.append(global_allocator, client) catch {};
+    c.rfbs.append(global_allocator, client) catch return error.OutOfMemory;
 }
 
 // ---- Detached-worker accounting ----
@@ -173,17 +196,9 @@ pub const ConnectionPool = struct {
         self.entries.deinit();
     }
 
-    /// Take a lease on a client this pool handed to an active request. A
-    /// leased client is never handed to a second request and never destroyed
-    /// while the lease (and therefore the borrower's pointer) is held.
-    pub fn lease(self: *ConnectionPool, client: *rfb_client.Client) void {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        client.pool_refs += 1;
-    }
-
-    /// Drop the lease an active request took on a client. When the last
-    /// reference goes away (the map slot was already replaced while the
+    /// Drop the lease an active request took on a client (acquire took it;
+    /// the call's cancellation record releases it at teardown). When the
+    /// last reference goes away (the map slot was already replaced while the
     /// request held the client), the client is destroyed here.
     pub fn release(self: *ConnectionPool, client: *rfb_client.Client) void {
         self.mutex.lock();
@@ -208,64 +223,173 @@ pub const ConnectionPool = struct {
     pub fn isConnected(self: *ConnectionPool, ep_id: []const u8) bool {
         self.mutex.lock();
         defer self.mutex.unlock();
-        if (self.entries.get(ep_id)) |c| return c.connected;
+        if (self.entries.get(ep_id)) |c| return c.connected.load(.acquire);
         return false;
     }
 
-    /// Return an already-connected client without connecting. Used to keep
-    /// pointer estimates in sync after helper-driven input without forcing
-    /// an RFB connection no tool path needs.
-    pub fn peek(self: *ConnectionPool, ep: *const registry_mod.Endpoint) ?*rfb_client.Client {
+    /// Record a pointer estimate on the endpoint's live client, under the
+    /// pool mutex: the client pointer never escapes the lock, so a
+    /// concurrent cancellation shutdown and slot replacement can never free
+    /// it mid-update. No-op when no healthy client is connected for the
+    /// endpoint. Used to keep pointer estimates in sync after
+    /// helper-driven input without forcing an RFB connection no tool path
+    /// needs, and without exposing an unleased pointer to callers. The
+    /// estimate itself is atomic on the client, so a lease holder
+    /// compositing a capture concurrently reads a consistent position.
+    pub fn notePointerEstimate(self: *ConnectionPool, ep: *const registry_mod.Endpoint, x: u16, y: u16) void {
         self.mutex.lock();
         defer self.mutex.unlock();
         if (self.entries.getPtr(ep.id)) |slot| {
             const client = slot.*;
-            if (client.connected) return client;
+            if (client.connected.load(.acquire)) client.setPointerEstimate(x, y);
         }
-        return null;
     }
 
-    pub fn getOrConnect(self: *ConnectionPool, ep: *const registry_mod.Endpoint) !*rfb_client.Client {
+    /// Look up the endpoint's client, connect if needed, and lease it for
+    /// the calling call — atomically, so two calls can never acquire the
+    /// same client and a tracked client can never escape unleased. DNS, TCP
+    /// connect and the RFB handshake run outside the pool mutex: the slot is
+    /// reserved with the handshaking flag for the duration, so a concurrent
+    /// caller gets Busy instead of connecting a second client, and a slow
+    /// endpoint cannot block acquisitions for unrelated ones.
+    ///
+    /// `cancel` is the calling call's cancellation record (null for callers
+    /// that do not track cancellations). A tracked client is leased and
+    /// registered for cancellation shutdown before the handshake runs, so a
+    /// timeout arriving mid-handshake reaches the socket. Registration and
+    /// acquisition are transactional: a tracking allocation failure rolls
+    /// the lease back instead of stranding it.
+    pub fn acquire(self: *ConnectionPool, ep: *const registry_mod.Endpoint, cancel: ?*CallCancel) !*rfb_client.Client {
         self.mutex.lock();
-        defer self.mutex.unlock();
         if (self.entries.getPtr(ep.id)) |slot| {
             const client = slot.*;
-            if (client.connected) {
+            if (client.handshaking.load(.acquire)) {
+                // A connect is in flight for this endpoint.
+                self.mutex.unlock();
+                return error.Busy;
+            }
+            if (client.connected.load(.acquire)) {
                 // Exclusive request ownership: a client leased by another
                 // (possibly detached) request is not handed out again. A call
                 // may reacquire its own client without tripping this.
-                if (client.pool_refs > 1 and !isTrackedRfb(client)) {
+                if (client.pool_refs > 1 and !isTrackedBy(cancel, client)) {
+                    self.mutex.unlock();
                     return error.Busy;
                 }
+                // Lease atomically with the lookup: a caller paused between
+                // lookup and lease cannot let a second call acquire the same
+                // client. One lease per client per call; callers without a
+                // cancellation record take no lease (the map slot is the
+                // only reference).
+                if (cancel != null and !isTrackedBy(cancel, client)) client.pool_refs += 1;
+                // Register for cancellation shutdown in the same critical
+                // section. A tracking failure must not strand the lease
+                // (Busy forever, never released by teardown), so roll it
+                // back and fail the call.
+                trackRfbClientIn(cancel, client) catch {
+                    if (client.pool_refs > 0) client.pool_refs -= 1;
+                    self.mutex.unlock();
+                    return error.OutOfMemory;
+                };
+                self.mutex.unlock();
                 return client;
             }
             // Dead socket.
             if (client.pool_refs > 1) {
                 // Leased by a request that may still hold the pointer: it can
-                // be neither destroyed nor handed out. Give the map slot to a
-                // fresh client; the old one is destroyed by the last lease
-                // release. Connect first so a failed connect leaves the old
-                // client's reference count untouched; the map-slot reference
-                // drops only once the replacement exists.
-                const fresh = try self.connectLocked(ep);
-                client.pool_refs -= 1;
-                fresh.pool_refs = 1; // the map slot holds the first reference
-                slot.* = fresh;
-                return fresh;
+                // be neither destroyed nor handed out. The reservation takes
+                // the map slot (dropping the dead client's map reference);
+                // the old client is destroyed by the last lease release. A
+                // failed connect leaves its refcount untouched.
+                const reserved = self.reserveSlot(ep, client) catch |err| {
+                    self.mutex.unlock();
+                    return err;
+                };
+                return self.finishReservation(ep, reserved, cancel);
             }
             client.disconnect();
             self.allocator.destroy(client);
             _ = self.entries.remove(ep.id);
         }
 
-        const client = try self.connectLocked(ep);
+        const reserved = self.reserveSlot(ep, null) catch |err| {
+            self.mutex.unlock();
+            return err;
+        };
+        return self.finishReservation(ep, reserved, cancel);
+    }
+
+    /// Lease and track a fresh reservation for the calling call (caller
+    /// holds self.mutex), then unlock and connect. Tracking happens before
+    /// the handshake so a cancellation arriving mid-handshake reaches the
+    /// reservation's socket; a tracking allocation failure rolls the lease
+    /// back instead of stranding it.
+    fn finishReservation(self: *ConnectionPool, ep: *const registry_mod.Endpoint, reserved: *rfb_client.Client, cancel: ?*CallCancel) !*rfb_client.Client {
+        if (cancel != null) {
+            reserved.pool_refs += 1;
+            trackRfbClientIn(cancel, reserved) catch {
+                reserved.pool_refs -= 1;
+                self.retireReservationLocked(reserved);
+                self.mutex.unlock();
+                return error.OutOfMemory;
+            };
+        }
+        self.mutex.unlock();
+        return self.connectReserved(ep, reserved, cancel);
+    }
+
+    /// Connect-and-acquire without a cancellation record (callers that do
+    /// not track cancellations; tests).
+    pub fn getOrConnect(self: *ConnectionPool, ep: *const registry_mod.Endpoint) !*rfb_client.Client {
+        return self.acquire(ep, null);
+    }
+
+    /// Reserve the endpoint's slot with a fresh handshaking client. Caller
+    /// holds self.mutex. `old` is a dead client being replaced: its map
+    /// reference drops here and it is destroyed by the last lease release.
+    /// Run connectReserved to fill the reservation.
+    fn reserveSlot(self: *ConnectionPool, ep: *const registry_mod.Endpoint, old: ?*rfb_client.Client) !*rfb_client.Client {
+        const client = try self.allocator.create(rfb_client.Client);
+        errdefer self.allocator.destroy(client);
+        // The -1 sentinel keeps shutdown and disconnect harmless (EBADF,
+        // ignored) until connectReserved publishes the real socket.
+        client.* = .{ .stream = .{ .handle = -1 }, .allocator = self.allocator };
+        client.handshaking.store(true, .release);
         client.pool_refs = 1; // the map slot holds the first reference
         try self.entries.put(ep.id, client);
+        // Drop the replaced dead client's map reference only once the
+        // reservation is actually in the slot: a failed put must leave the
+        // old client's accounting untouched.
+        if (old) |o| o.pool_refs -= 1;
         return client;
     }
 
-    /// TCP connect + handshake. Caller holds self.mutex.
-    fn connectLocked(self: *ConnectionPool, ep: *const registry_mod.Endpoint) !*rfb_client.Client {
+    /// Retire a reservation that failed to connect: leave it in the slot as
+    /// a dead entry (cancellation records still tracking it stay valid) and
+    /// clear the handshaking flag so the next caller replaces it.
+    fn retireReservation(self: *ConnectionPool, reserved: *rfb_client.Client) void {
+        self.mutex.lock();
+        self.retireReservationLocked(reserved);
+        self.mutex.unlock();
+    }
+
+    /// retireReservation without the lock; caller holds self.mutex.
+    fn retireReservationLocked(self: *ConnectionPool, reserved: *rfb_client.Client) void {
+        _ = self;
+        reserved.handshaking.store(false, .release);
+        reserved.connected.store(false, .release);
+    }
+
+    /// Connect and handshake a reserved client, outside the pool mutex. On
+    /// success the reservation is live (connected, handshaking cleared) and
+    /// returned. On failure the reservation is retired as a dead entry.
+    fn connectReserved(self: *ConnectionPool, ep: *const registry_mod.Endpoint, reserved: *rfb_client.Client, cancel: ?*CallCancel) !*rfb_client.Client {
+        // A call cancelled before connecting must not connect.
+        if (recordCancelled(cancel)) {
+            self.retireReservation(reserved);
+            return error.CallCancelled;
+        }
+
         // Read password if configured
         var password: ?[]u8 = null;
         defer if (password) |pw| self.allocator.free(pw);
@@ -273,6 +397,7 @@ pub const ConnectionPool = struct {
         if (ep.password_file.len > 0) {
             password = registry_mod.Registry.readPassword(self.allocator, ep.password_file) catch |err| {
                 log.err("failed to read password for {s}: {}", .{ ep.id, err });
+                self.retireReservation(reserved);
                 return error.AuthFailed;
             };
         }
@@ -280,14 +405,40 @@ pub const ConnectionPool = struct {
         const pw_slice: ?[]const u8 = if (password) |pw| pw else null;
 
         log.info("connecting to {s} ({s}:{d})", .{ ep.id, ep.host, ep.port });
-        const client = try self.allocator.create(rfb_client.Client);
-        errdefer self.allocator.destroy(client);
 
-        client.* = rfb_client.Client.connect(self.allocator, ep.host, ep.port, pw_slice) catch |err| {
+        // TCP connect outside the shared mutex: a blocked host must not
+        // wedge acquisitions for every other endpoint.
+        const fresh = rfb_client.Client.connect_socket(self.allocator, ep.host, ep.port) catch |err| {
             log.err("connection failed for {s}: {}", .{ ep.id, err });
+            self.retireReservation(reserved);
             return err;
         };
-        return client;
+
+        // Publish the live socket into the reservation before the handshake:
+        // a cancellation shutdown arriving mid-handshake reaches it. The
+        // reservation is already leased and tracked by the caller, so the
+        // shutdown lands on this call's client.
+        self.mutex.lock();
+        reserved.stream = fresh.stream;
+        self.mutex.unlock();
+
+        // A cancellation that fired while the socket was being established
+        // may have shut down the sentinel fd instead of this one: close the
+        // live socket here so it does not linger, then fail the call.
+        if (recordCancelled(cancel)) {
+            reserved.disconnect();
+            self.retireReservation(reserved);
+            return error.CallCancelled;
+        }
+
+        // Handshake outside the mutex.
+        reserved.start_handshake(pw_slice) catch |err| {
+            log.err("handshake failed for {s}: {}", .{ ep.id, err });
+            // start_handshake already tore the client down (socket closed).
+            self.retireReservation(reserved);
+            return err;
+        };
+        return reserved;
     }
 };
 
@@ -359,13 +510,11 @@ fn getClient(arguments: ?JsonValue) !*rfb_client.Client {
     const ep = try getEndpoint(arguments);
     // A call cancelled before it acquired anything must not acquire now.
     if (callCancelled()) return error.CallCancelled;
-    const client = try pool.getOrConnect(ep);
-    // One lease per client per call: a second acquisition in the same call
-    // (resolveCoords, then the tool's own use) must not double-count.
-    if (tls_cancel != null and !isTrackedRfb(client)) {
-        pool.lease(client);
-        trackRfbClient(client);
-    }
+    // Lookup, lease and cancellation tracking happen atomically inside
+    // acquire: a caller paused between lookup and lease cannot let a second
+    // call acquire the same client, and a tracked client can never escape
+    // unleased.
+    const client = try pool.acquire(ep, tls_cancel);
     // Cancellation may have latched while connecting: fail before the caller
     // sends anything. The lease is released when the call's context is
     // destroyed.
@@ -378,11 +527,12 @@ fn getClient(arguments: ?JsonValue) !*rfb_client.Client {
 /// RFB overlay estimate does not keep pointing at a stale position. No-op
 /// when no client is connected for the endpoint. The helper reply only
 /// echoes the requested coordinates, so this remains an estimate, never a
-/// measured position.
+/// measured position. The update goes through the pool so the client
+/// pointer never escapes the pool mutex.
 fn noteExternalPointerMove(arguments: ?JsonValue, x: u16, y: u16) void {
     const pool = connections orelse return;
     const ep = getEndpoint(arguments) catch return;
-    if (pool.peek(ep)) |c| c.setPointerEstimate(x, y);
+    pool.notePointerEstimate(ep, x, y);
 }
 
 /// True when a WinMCP reply reports command success. WinMCP answers
@@ -1609,7 +1759,9 @@ fn callHelperWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, co
     const pw_slice: ?[]const u8 = if (password) |pw| pw else null;
 
     const conn = try h_pool.getOrCreate(ep, pw_slice);
-    trackHelperConn(conn);
+    // Fail closed: an untracked pooled connection cannot be cancelled, so
+    // a tracking failure must not serve the call on it.
+    try trackHelperConn(conn);
     if (callCancelled()) return error.CallCancelled;
 
     var request: []u8 = undefined;
@@ -1622,8 +1774,11 @@ fn callHelperWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, co
 
     // The connection allocates replies from the pool allocator; hand the
     // caller a copy in its own (per-call) allocator. The abort check fails a
-    // call cancelled mid-handshake before the request is written.
-    const reply = try conn.callAbort(request, timeout_secs, helperAbortCheck, null);
+    // call cancelled mid-handshake before the request is written, and the
+    // call's record is the transaction owner a timeout shutdown is allowed
+    // to interrupt (see HelperConnection.shutdownForCall).
+    const owner: ?*anyopaque = if (tls_cancel) |c| @ptrCast(c) else null;
+    const reply = try conn.callAbort(request, timeout_secs, helperAbortCheck, owner);
     defer conn.allocator.free(reply);
     return allocator.dupe(u8, reply);
 }
@@ -3470,24 +3625,99 @@ fn fakeRfbThread(listener: std.net.Server) void {
     rfbDrainT(accepted.stream);
 }
 
-/// Fake RFB peer that handshakes `count` connections and leaves their
-/// sockets open (it never closes them). Used where a test opens more than
-/// one connection to the same endpoint and the clients only perform the
-/// small post-handshake writes (SetPixelFormat, SetEncodings) that fit the
-/// kernel receive buffer unread. The descriptors stay open until the process
-/// exits; closing them here would reset the live connections.
-fn fakeRfbHoldThread(listener: std.net.Server, count: usize) void {
-    var lst = listener;
-    var n: usize = 0;
-    while (n < count) {
-        const accepted = lst.accept() catch break;
-        rfbHandshakeT(accepted.stream) catch {
-            accepted.stream.close();
-            continue;
-        };
-        n += 1;
+/// Fake RFB peer that completes the handshake for up to `count`
+/// connections and retains the peer streams while the test uses its pool;
+/// close() releases them. Used where a test opens more than one connection
+/// to the same endpoint and the clients only perform the small
+/// post-handshake writes (SetPixelFormat, SetEncodings) that fit the kernel
+/// receive buffer unread. The accept loop polls the listener with a short
+/// timeout (accept() does not time out on its own on FreeBSD), so the stop
+/// flag is observed even while idle, and close() is bounded: it stops the
+/// loop, waits for it to exit, then closes the listener. A test that fails
+/// early tears the fixture down without hanging on a join.
+const RfbHoldFixture = struct {
+    listener: std.net.Server,
+    count: usize,
+    thread: ?std.Thread = null,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn init(count: usize) !RfbHoldFixture {
+        var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+        var listener = try addr.listen(.{});
+        errdefer listener.deinit();
+        var self = RfbHoldFixture{ .listener = listener, .count = count };
+        errdefer self.stop.store(true, .release);
+        // The thread is spawned by start() once the fixture sits at its
+        // final home: the loop captures the fixture by pointer.
+        return self;
     }
-}
+
+    fn start(self: *RfbHoldFixture) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn run(self: *RfbHoldFixture) void {
+        var peers: [16]std.net.Stream = undefined;
+        var held: usize = 0;
+        var n: usize = 0;
+        while (n < self.count and !self.stop.load(.acquire)) {
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = self.listener.stream.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch break;
+            if (rc == 0) continue; // idle timeout: re-check stop and retry
+            const accepted = self.listener.accept() catch break;
+            // Bound the handshake so a peer that connects and hangs cannot
+            // wedge the loop past close()'s join deadline.
+            const tv = std.posix.timeval{ .sec = 5, .usec = 0 };
+            std.posix.setsockopt(accepted.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+            rfbHandshakeT(accepted.stream) catch {
+                accepted.stream.close();
+                continue;
+            };
+            if (held < peers.len) {
+                peers[held] = accepted.stream;
+                held += 1;
+            } else {
+                accepted.stream.close();
+            }
+            n += 1;
+        }
+        // Hold the peers open until the test is done with its pool (close()
+        // sets stop), then release them so the fixture leaves no
+        // descriptors behind.
+        while (!self.stop.load(.acquire)) {
+            std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+        var i: usize = 0;
+        while (i < held) : (i += 1) peers[i].close();
+        self.done.store(true, .release);
+    }
+
+    /// Stop the accept loop, wait for it to exit (bounded), then close the
+    /// listener. Call after the test's pool is torn down. If the loop never
+    /// started, just close the listener; if it somehow outlives the wait
+    /// deadline, leave the thread rather than hang the suite (the loop's
+    /// own stages are bounded: poll interval plus the peer handshake's
+    /// RCVTIMEO).
+    fn close(self: *RfbHoldFixture) void {
+        self.stop.store(true, .release);
+        if (self.thread == null) {
+            self.listener.deinit();
+            return;
+        }
+        const deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 10_000;
+        while (!self.done.load(.acquire)) {
+            if (@as(i64, @intCast(std.time.milliTimestamp())) >= deadline) return;
+            std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+        if (self.thread) |t| t.join();
+        self.listener.deinit();
+    }
+};
 
 /// Fake WinMCP helper that accepts one request, writes a partial reply (no
 /// newline) and hangs up: the client sees EOF mid-reply, so the command was
@@ -3696,6 +3926,56 @@ const CancelAgent = struct {
     }
 };
 
+/// Agent that reads one request and never replies: a client's response
+/// read blocks until the socket is shut down or closed. got_request marks
+/// the moment the request landed, so a test can wait for the client to be
+/// blocked in its read.
+const HangAgent = struct {
+    server: std.net.Server,
+    got_request: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn run(self: *HangAgent) void {
+        var buf: [512]u8 = undefined;
+        const c = self.server.accept() catch return;
+        defer c.stream.close();
+        // Read the request up to its newline, then hold the connection open
+        // without replying.
+        var total: usize = 0;
+        while (total < buf.len) {
+            const n = c.stream.read(buf[total..]) catch return;
+            if (n == 0) return;
+            total += n;
+            if (std.mem.indexOfScalar(u8, buf[0..total], '\n') != null) break;
+        }
+        self.got_request.store(true, .release);
+        // Stay connected until the client closes or shuts the socket down.
+        var b: [1]u8 = undefined;
+        while (true) {
+            const n = c.stream.read(&b) catch return;
+            if (n == 0) return;
+        }
+    }
+};
+
+/// Agent that accepts and drains the request one byte at a time: a large
+/// client request blocks mid-write against the slow drain, and the request
+/// line never completes within the test window. stop ends the drain early.
+const SlowDrainAgent = struct {
+    server: std.net.Server,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn run(self: *SlowDrainAgent) void {
+        const c = self.server.accept() catch return;
+        defer c.stream.close();
+        var b: [1]u8 = undefined;
+        while (!self.stop.load(.acquire)) {
+            const n = c.stream.read(&b) catch return;
+            if (n == 0) return;
+            std.Thread.sleep(10 * std.time.ns_per_ms);
+        }
+    }
+};
+
 /// Reader outcome codes for the cancellation test.
 const ReadOutcome = struct {
     const blocked: u8 = 0;
@@ -3734,58 +4014,185 @@ test "R6 cancellation shuts down only the tracked call's connections" {
     var l2 = try a2.listen(.{ .reuse_address = true });
     defer l2.deinit();
 
-    var agent1 = CancelAgent{ .server = l1 };
+    // Agent1 takes the request and never replies: a call on conn1 blocks in
+    // its response read. Agent2 answers one request and holds.
+    var agent1 = HangAgent{ .server = l1 };
     var agent2 = CancelAgent{ .server = l2 };
-    const t1 = try std.Thread.spawn(.{}, CancelAgent.run, .{&agent1});
+    const t1 = try std.Thread.spawn(.{}, HangAgent.run, .{&agent1});
     const t2 = try std.Thread.spawn(.{}, CancelAgent.run, .{&agent2});
 
+    // conn1 is the pooled connection both calls share; conn2 belongs to a
+    // third call and is in nobody's cancellation list.
     var conn1 = try helper.HelperConnection.init(allocator, "127.0.0.1", l1.listen_address.getPort(), null);
     defer conn1.deinit();
     var conn2 = try helper.HelperConnection.init(allocator, "127.0.0.1", l2.listen_address.getPort(), null);
     defer conn2.deinit();
 
-    var cancel = CallCancel{};
-    defer cancel.deinit();
-    beginCallTracking(&cancel);
-    defer beginCallTracking(null);
+    var cancel_a = CallCancel{};
+    defer cancel_a.deinit();
+    var cancel_b = CallCancel{};
+    defer cancel_b.deinit();
 
-    // Establish the first connection, then track it as this call's.
-    const r1 = try conn1.call("{\"command\":\"one\"}");
-    allocator.free(r1);
-    trackHelperConn(&conn1);
+    // Call A acquired conn1 earlier and then timed out and detached; its
+    // record still tracks the pooled connection.
+    beginCallTracking(&cancel_a);
+    try trackHelperConn(&conn1);
+    beginCallTracking(null);
 
-    // The untracked connection belongs to another call; establish it too so
-    // its reader has a live socket to block on.
+    // Call B now runs a real transaction on the same pooled connection: it
+    // tracks the connection too and blocks in the response read because
+    // agent1 never replies. B's record is the transaction owner.
+    const WorkerOutcome = struct {
+        const pending: u8 = 0;
+        const ok: u8 = 1;
+        const err: u8 = 2;
+    };
+    var worker_result = std.atomic.Value(u8).init(WorkerOutcome.pending);
+    const worker = struct {
+        fn run(conn: *helper.HelperConnection, cancel_rec: *CallCancel, result: *std.atomic.Value(u8)) void {
+            beginCallTracking(cancel_rec);
+            defer beginCallTracking(null);
+            trackHelperConn(conn) catch {
+                result.store(WorkerOutcome.err, .release);
+                return;
+            };
+            const r = conn.callAbort("{\"command\":\"one\"}", 30, helperAbortCheck, @ptrCast(cancel_rec));
+            if (r) |resp| {
+                conn.allocator.free(resp);
+                result.store(WorkerOutcome.ok, .release);
+            } else |_| {
+                result.store(WorkerOutcome.err, .release);
+            }
+        }
+    }.run;
+    const tw = try std.Thread.spawn(.{}, worker, .{ &conn1, &cancel_b, &worker_result });
+
+    // Wait until agent1 has the request: call B is now blocked in its
+    // response read, owning the connection's transaction.
+    const got_deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 5_000;
+    while (!agent1.got_request.load(.acquire)) {
+        if (@as(i64, @intCast(std.time.milliTimestamp())) >= got_deadline) return error.TestUnexpectedResult;
+        std.Thread.sleep(5 * std.time.ns_per_ms);
+    }
+
+    // A third call's connection: establish it, then block a reader on it
+    // (standing in for that call's worker mid-request).
     const r2 = try conn2.call("{\"command\":\"two\"}");
     allocator.free(r2);
-
-    // Readers on both connections stand in for workers stuck mid-request.
-    var reader1_outcome = std.atomic.Value(u8).init(ReadOutcome.blocked);
     var reader2_outcome = std.atomic.Value(u8).init(ReadOutcome.blocked);
-    const tr1 = try std.Thread.spawn(.{}, blockedReader, .{ &conn1, &reader1_outcome });
     const tr2 = try std.Thread.spawn(.{}, blockedReader, .{ &conn2, &reader2_outcome });
 
-    // The R6 timeout cancels the call: its tracked socket is shut down and
-    // the reader blocked on it unblocks with EOF.
-    cancel.shutdownAll();
-    tr1.join();
-    try std.testing.expectEqual(@as(u8, ReadOutcome.eof), reader1_outcome.load(.acquire));
-
-    // The untracked connection (another call's) is untouched: its reader
-    // is still blocked.
+    // Call A's late timeout fires. Its shutdown is bound to A's transaction:
+    // conn1's active transaction belongs to call B, so the shared socket
+    // must not be touched, and conn2 (in no list) is untouched either.
+    cancel_a.shutdownAll();
     std.Thread.sleep(200 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u8, WorkerOutcome.pending), worker_result.load(.acquire));
     try std.testing.expectEqual(@as(u8, ReadOutcome.blocked), reader2_outcome.load(.acquire));
 
-    // Release everything: shut the readers' sockets down (their reads wake
+    // Call B's own timeout now fires: the shutdown matches B's transaction,
+    // so B's blocked response read ends with an error instead of the command
+    // completing after the timeout result.
+    cancel_b.shutdownAll();
+    const unwind_deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 5_000;
+    while (worker_result.load(.acquire) == WorkerOutcome.pending) {
+        if (@as(i64, @intCast(std.time.milliTimestamp())) >= unwind_deadline) break;
+        std.Thread.sleep(5 * std.time.ns_per_ms);
+    }
+    const unwound_by_cancel = worker_result.load(.acquire) != WorkerOutcome.pending;
+    // Escape hatch: if the shutdown somehow did not interrupt the read,
+    // release it so the test can finish; the assertion below still fails.
+    conn1.shutdown();
+    tw.join();
+    try std.testing.expect(unwound_by_cancel);
+
+    // Release everything: shut the reader's socket down (its read wakes
     // with EOF), join the reader, then close the sockets so the agents see
     // EOF and finish.
-    conn1.shutdown();
     conn2.shutdown();
     tr2.join();
-    conn1.disconnect();
     conn2.disconnect();
     t1.join();
     t2.join();
+}
+
+test "cancellation interrupts a helper send blocked on a slow reader" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    global_allocator = allocator;
+
+    var a = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var l = try a.listen(.{ .reuse_address = true });
+    defer l.deinit();
+
+    // The agent drains the request one byte at a time: a large client
+    // request blocks mid-write, and the request line never completes.
+    var agent = SlowDrainAgent{ .server = l };
+    const t = try std.Thread.spawn(.{}, SlowDrainAgent.run, .{&agent});
+
+    var conn = try helper.HelperConnection.init(allocator, "127.0.0.1", l.listen_address.getPort(), null);
+    defer conn.deinit();
+
+    var cancel = CallCancel{};
+    defer cancel.deinit();
+
+    // A big request: the kernel buffers fill and the write blocks while the
+    // agent barely drains. The worker tracks the connection like a real
+    // call does, then blocks in the send.
+    const big_request = try allocator.alloc(u8, 1024 * 1024);
+    defer allocator.free(big_request);
+    @memset(big_request, 'x');
+
+    const WorkerOutcome = struct {
+        const pending: u8 = 0;
+        const ok: u8 = 1;
+        const err: u8 = 2;
+    };
+    var worker_result = std.atomic.Value(u8).init(WorkerOutcome.pending);
+    const worker = struct {
+        fn run(c: *helper.HelperConnection, cancel_rec: *CallCancel, req: []const u8, result: *std.atomic.Value(u8)) void {
+            beginCallTracking(cancel_rec);
+            defer beginCallTracking(null);
+            trackHelperConn(c) catch {
+                result.store(WorkerOutcome.err, .release);
+                return;
+            };
+            const r = c.callAbort(req, 30, helperAbortCheck, @ptrCast(cancel_rec));
+            if (r) |resp| {
+                c.allocator.free(resp);
+                result.store(WorkerOutcome.ok, .release);
+            } else |_| {
+                result.store(WorkerOutcome.err, .release);
+            }
+        }
+    }.run;
+    const tw = try std.Thread.spawn(.{}, worker, .{ &conn, &cancel, big_request, &worker_result });
+
+    // Let the write block (the agent drains ~100 bytes/s), then cancel.
+    std.Thread.sleep(300 * std.time.ns_per_ms);
+    cancel.shutdownAll();
+
+    // The shutdown interrupts the pending send (both directions): the
+    // blocked write fails and the worker unwinds instead of delivering the
+    // command after the timeout result. A receive-side-only shutdown would
+    // leave the send open and the worker blocked.
+    const unwind_deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 5_000;
+    while (worker_result.load(.acquire) == WorkerOutcome.pending) {
+        if (@as(i64, @intCast(std.time.milliTimestamp())) >= unwind_deadline) break;
+        std.Thread.sleep(5 * std.time.ns_per_ms);
+    }
+    const unwound_by_cancel = worker_result.load(.acquire) != WorkerOutcome.pending;
+    // Escape hatch: if the send somehow survived the shutdown, release it so
+    // the test can finish; the assertion below still fails.
+    conn.shutdown();
+    tw.join();
+    try std.testing.expect(unwound_by_cancel);
+
+    // Release the agent: closing the socket ends its slow drain.
+    conn.disconnect();
+    agent.stop.store(true, .release);
+    t.join();
 }
 
 test "quiesce waits out a detached worker's destroy phase" {
@@ -3885,6 +4292,114 @@ test "pool lease grants exclusive ownership to one call at a time" {
     global_registry = null;
 }
 
+test "concurrent acquisition hands an endpoint to exactly one call" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var fx = try RfbHoldFixture.init(1);
+    defer fx.close();
+    try fx.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var reg = try poolTestRegistry(allocator, &tmp, fx.listener.listen_address.getPort());
+    defer reg.deinit();
+
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    errdefer pool.deinit();
+    errdefer h_pool.deinit();
+    setup(allocator, &reg, &pool, &h_pool);
+    errdefer {
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    // Four calls race for the endpoint with real threads. Exactly one wins
+    // the lease (or the connecting reservation); the rest must see Busy,
+    // never share the client. Two rounds: the second runs after the winner
+    // released, so the healthy client changes hands again under concurrency.
+    const NumCallers = 4;
+    const Outcome = struct {
+        const pending: u8 = 0;
+        const acquired: u8 = 1;
+        const busy: u8 = 2;
+        const other: u8 = 3;
+    };
+    var outcomes: [NumCallers]std.atomic.Value(u8) = undefined;
+    for (&outcomes) |*o| o.* = std.atomic.Value(u8).init(Outcome.pending);
+    var gate = std.atomic.Value(bool).init(false);
+
+    const Caller = struct {
+        fn run(slot: *std.atomic.Value(u8), gate_ptr: *std.atomic.Value(bool)) void {
+            var cancel = CallCancel{};
+            defer cancel.deinit();
+            beginCallTracking(&cancel);
+            defer beginCallTracking(null);
+            const client = getClient(null) catch |err| {
+                slot.store(switch (err) {
+                    error.Busy => Outcome.busy,
+                    else => Outcome.other,
+                }, .release);
+                return;
+            };
+            _ = client;
+            slot.store(Outcome.acquired, .release);
+            // Hold the lease until every caller finished the round, so the
+            // winner cannot release mid-race and let a loser in.
+            while (!gate_ptr.load(.acquire)) {
+                std.Thread.sleep(2 * std.time.ns_per_ms);
+            }
+        }
+    }.run;
+
+    var round: usize = 0;
+    while (round < 2) : (round += 1) {
+        gate.store(false, .release);
+        var threads: [NumCallers]std.Thread = undefined;
+        for (&threads, &outcomes) |*t, *o| {
+            t.* = try std.Thread.spawn(.{}, Caller, .{ o, &gate });
+        }
+        // Wait for every caller to publish its outcome (the winner holds
+        // its lease on the gate), then release it and join.
+        const deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 10_000;
+        var still_pending = true;
+        while (still_pending) {
+            still_pending = false;
+            for (outcomes) |o| {
+                if (o.load(.acquire) == Outcome.pending) still_pending = true;
+            }
+            if (@as(i64, @intCast(std.time.milliTimestamp())) >= deadline) return error.TestUnexpectedResult;
+            std.Thread.sleep(2 * std.time.ns_per_ms);
+        }
+        gate.store(true, .release);
+        for (threads) |t| t.join();
+
+        var acquired: usize = 0;
+        var busy: usize = 0;
+        for (outcomes) |o| {
+            switch (o.load(.acquire)) {
+                Outcome.acquired => acquired += 1,
+                Outcome.busy => busy += 1,
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), acquired);
+        try std.testing.expectEqual(@as(usize, NumCallers - 1), busy);
+    }
+
+    pool.deinit();
+    h_pool.deinit();
+    connections = null;
+    helper_connections = null;
+    global_registry = null;
+    // fx.close() (deferred, runs last) closes the retained peer.
+}
+
 test "dead leased client is replaced and freed by its last release" {
     tool_globals_mutex.lock();
     defer tool_globals_mutex.unlock();
@@ -3892,15 +4407,16 @@ test "dead leased client is replaced and freed by its last release" {
     beginCallTracking(null);
     defer beginCallTracking(null);
 
-    var rfb_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
-    var rfb_listener = try rfb_addr.listen(.{});
-    defer rfb_listener.deinit();
     // Two connections: call A's client and the replacement call B gets.
-    const rfb_thread = try std.Thread.spawn(.{}, fakeRfbHoldThread, .{ rfb_listener, 2 });
+    // The fixture retains the handshaken peers and closes them after the
+    // pool is torn down.
+    var fx = try RfbHoldFixture.init(2);
+    defer fx.close();
+    try fx.start();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var reg = try poolTestRegistry(allocator, &tmp, rfb_listener.listen_address.getPort());
+    var reg = try poolTestRegistry(allocator, &tmp, fx.listener.listen_address.getPort());
     defer reg.deinit();
 
     var pool = ConnectionPool.init(allocator);
@@ -3924,14 +4440,14 @@ test "dead leased client is replaced and freed by its last release" {
 
     // The connection dies; call A still holds the pointer (it is leased).
     client_a.disconnect();
-    try std.testing.expect(!client_a.connected);
+    try std.testing.expect(!client_a.connected.load(.acquire));
 
     // Call B must not be handed the dead leased client: the pool replaces the
     // map slot with a fresh client and leaves the old one to call A.
     beginCallTracking(&cancel_b);
     const client_b = try getClient(null);
     try std.testing.expect(client_b != client_a);
-    try std.testing.expect(client_b.connected);
+    try std.testing.expect(client_b.connected.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), client_a.pool_refs); // A's lease only
     try std.testing.expectEqual(@as(u32, 2), client_b.pool_refs); // map + B's lease
 
@@ -3944,27 +4460,29 @@ test "dead leased client is replaced and freed by its last release" {
     cancel_b.deinit();
     pool.deinit();
     h_pool.deinit();
-    rfb_thread.join();
     connections = null;
     helper_connections = null;
     global_registry = null;
+    // fx.close() (deferred, runs last) closes the retained peers after the
+    // pool teardown.
 }
 
-test "latched cancellation blocks acquisition until the call ends" {
+test "latched cancellation retires the generation and a fresh call exchanges data" {
     tool_globals_mutex.lock();
     defer tool_globals_mutex.unlock();
     const allocator = std.testing.allocator;
     beginCallTracking(null);
     defer beginCallTracking(null);
 
-    var rfb_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
-    var rfb_listener = try rfb_addr.listen(.{});
-    defer rfb_listener.deinit();
-    const rfb_thread = try std.Thread.spawn(.{}, fakeRfbThread, .{rfb_listener});
+    // Two connections: call A's client and the fresh client call B gets
+    // after the cancellation retired the first generation.
+    var fx = try RfbHoldFixture.init(2);
+    defer fx.close();
+    try fx.start();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var reg = try poolTestRegistry(allocator, &tmp, rfb_listener.listen_address.getPort());
+    var reg = try poolTestRegistry(allocator, &tmp, fx.listener.listen_address.getPort());
     defer reg.deinit();
 
     var pool = ConnectionPool.init(allocator);
@@ -3985,28 +4503,39 @@ test "latched cancellation blocks acquisition until the call ends" {
     beginCallTracking(&cancel_a);
     const client_a = try getClient(null);
 
-    // The R6 timeout latches cancellation and shuts down the sockets.
+    // The R6 timeout latches cancellation and shuts down the sockets. The
+    // shutdown retires the client's generation: it is marked disconnected,
+    // so the pool replaces it instead of handing the dead socket out.
     cancel_a.shutdownAll();
     try std.testing.expect(cancel_a.isCancelled());
+    try std.testing.expect(!client_a.connected.load(.acquire));
 
     // A latched call can no longer acquire, even though the endpoint is up.
     try std.testing.expectError(error.CallCancelled, getClient(null));
 
     // The latch is per call: once call A's record is released, a fresh call
-    // can acquire the same endpoint again.
+    // can acquire the same endpoint again — and gets a live client, not the
+    // retired generation.
     cancel_a.deinit();
     beginCallTracking(&cancel_b);
     const fresh = try getClient(null);
-    try std.testing.expect(fresh == client_a);
+    try std.testing.expect(fresh != client_a);
+    try std.testing.expect(fresh.connected.load(.acquire));
+    // Real I/O on the fresh client: the handshake received the server's
+    // geometry, and a pointer event writes to the live socket.
+    try std.testing.expectEqual(@as(u16, 8), fresh.width);
+    try std.testing.expectEqual(@as(u16, 8), fresh.height);
+    try fresh.sendPointerEvent(3, 4, 0);
 
     beginCallTracking(null);
     cancel_b.deinit();
     pool.deinit();
     h_pool.deinit();
-    rfb_thread.join();
     connections = null;
     helper_connections = null;
     global_registry = null;
+    // fx.close() (deferred, runs last) closes the retained peers after the
+    // pool teardown.
 }
 
 // ---- Input-replay regression tests ----

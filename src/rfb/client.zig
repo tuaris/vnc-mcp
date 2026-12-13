@@ -196,7 +196,15 @@ pub const Client = struct {
     width: u16 = 0,
     height: u16 = 0,
     allocator: std.mem.Allocator,
-    connected: bool = false,
+    /// Connection health, atomic: the pool reads it under its mutex while
+    /// the owning call's I/O path (or a cancellation shutdown) writes it,
+    /// and a plain bool would be a data race.
+    connected: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// True from the moment a fresh client is published for an RFB handshake
+    /// until the handshake finishes. A client in this state is neither
+    /// healthy nor dead: the pool must not replace or hand it out while the
+    /// handshake runs (it is cancellable — shutdown reaches its socket).
+    handshaking: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set by disconnect(); makes it idempotent. Callers can reach
     /// disconnect more than once (pool eviction of a client that dropped
     /// mid-stream, error paths, test teardown) and the stream close is not
@@ -215,12 +223,16 @@ pub const Client = struct {
     last_clipboard: ?[]u8 = null,
     /// Last cursor pseudo-encoding update; null until the server sends one.
     cursor: ?Cursor = null,
-    /// Pointer position estimate: the last position commanded via
-    /// PointerEvent, or recorded from a successful helper-driven move in
-    /// the same coordinate space. The -239 encoding carries no screen
-    /// position, so this is where the cursor shape is drawn, hotspot
-    /// aligned to it. A best-effort estimate, not server-confirmed.
-    last_pointer: ?[2]u16 = null,
+    /// Pointer position estimate, packed (x << 16) | y: the last position
+    /// commanded via PointerEvent, or recorded from a successful
+    /// helper-driven move in the same coordinate space. The -239 encoding
+    /// carries no screen position, so this is where the cursor shape is
+    /// drawn, hotspot aligned to it. A best-effort estimate, not
+    /// server-confirmed. Atomic: helper input threads record estimates
+    /// through the pool while the lease holder composites captures.
+    last_pointer: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// True once a pointer estimate exists (see last_pointer).
+    has_pointer: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Cursor pseudo-encoding requested on this connection. Enabled lazily
     /// once a position estimate exists; see enableCursorEncoding.
     cursor_encoding_on: bool = false,
@@ -234,8 +246,15 @@ pub const Client = struct {
     /// fresh baseline.
     pending_updates: std.ArrayList(bool) = .{},
 
-    pub fn connect(allocator: std.mem.Allocator, host: []const u8, port: u16, password: ?[]const u8) ClientError!Client {
+    /// Establish the TCP connection and prepare the socket for RFB, without
+    /// running the protocol handshake. The client is not usable yet: run
+    /// start_handshake to finish connecting. Splitting the two lets a pool
+    /// publish the socket (and therefore make it cancellable via shutdown)
+    /// before the handshake blocks, and lets the handshake run outside any
+    /// shared lock. On error the socket is closed.
+    pub fn connect_socket(allocator: std.mem.Allocator, host: []const u8, port: u16) ClientError!Client {
         const stream = std.net.tcpConnectToHost(allocator, host, port) catch return error.ConnectionFailed;
+        errdefer stream.close();
 
         // Set socket read timeout to prevent indefinite hangs.
         // Without this, any tool call that reads from the VNC server
@@ -250,10 +269,23 @@ pub const Client = struct {
             .stream = stream,
             .allocator = allocator,
         };
-        errdefer self.disconnect();
+        self.handshaking.store(true, .release);
+        return self;
+    }
 
+    /// Run the RFB handshake on a client from connect_socket and mark it
+    /// connected. On any failure the client is torn down (socket closed)
+    /// and the error returned; the handshaking flag is cleared either way.
+    pub fn start_handshake(self: *Client, password: ?[]const u8) ClientError!void {
+        errdefer self.disconnect();
         try self.handshake(password);
-        self.connected = true;
+        self.handshaking.store(false, .release);
+        self.connected.store(true, .release);
+    }
+
+    pub fn connect(allocator: std.mem.Allocator, host: []const u8, port: u16, password: ?[]const u8) ClientError!Client {
+        var self = try connect_socket(allocator, host, port);
+        try self.start_handshake(password);
         return self;
     }
 
@@ -282,19 +314,21 @@ pub const Client = struct {
             self.cursor = null;
         }
         self.pending_updates.deinit(self.allocator);
-        self.connected = false;
+        self.connected.store(false, .release);
     }
 
     /// Shut the socket down in both directions without tearing down client
-    /// state. This unblocks a thread stuck in a stream read so a cancelled
-    /// call can unwind; the connection stays marked connected and the next
-    /// use detects the dead socket and reconnects. Serialized against
-    /// disconnect's close under stream_mutex.
+    /// state. This unblocks a thread stuck in a stream read (and a pending
+    /// send) so a cancelled call can unwind; the connection is marked
+    /// disconnected so the pool replaces it on the next call instead of
+    /// handing out the dead socket. Serialized against disconnect's close
+    /// under stream_mutex.
     pub fn shutdown(self: *Client) void {
         self.stream_mutex.lock();
         defer self.stream_mutex.unlock();
         if (self.torn_down) return;
         std.posix.shutdown(self.stream.handle, .both) catch {};
+        self.connected.store(false, .release);
     }
 
     pub fn readExact(self: *Client, buf: []u8) ClientError!void {
@@ -302,11 +336,11 @@ pub const Client = struct {
         while (total < buf.len) {
             const n = self.stream.read(buf[total..]) catch |err| {
                 log.err("read error: {}", .{err});
-                self.connected = false;
+                self.connected.store(false, .release);
                 return error.Disconnected;
             };
             if (n == 0) {
-                self.connected = false;
+                self.connected.store(false, .release);
                 return error.Disconnected;
             }
             total += n;
@@ -315,7 +349,7 @@ pub const Client = struct {
 
     fn writeAll(self: *Client, data: []const u8) ClientError!void {
         self.stream.writeAll(data) catch {
-            self.connected = false;
+            self.connected.store(false, .release);
             return error.Disconnected;
         };
     }
@@ -783,7 +817,7 @@ pub const Client = struct {
         // there is nothing to anchor the shape to, so it is not painted.
         if (self.cursor) |*c| {
             if (c.visible) {
-                if (self.last_pointer) |lp| c.stampInto(&out, lp[0], lp[1]);
+                if (self.pointerEstimate()) |lp| c.stampInto(&out, lp[0], lp[1]);
             }
         }
         return out;
@@ -818,7 +852,7 @@ pub const Client = struct {
         // server; a failed write must not leave a position behind. With a
         // position in hand, local placement is available and the cursor
         // pseudo-encoding can be enabled.
-        self.last_pointer = .{ x, y };
+        self.setPointerEstimate(x, y);
         try self.enableCursorEncoding();
     }
 
@@ -840,13 +874,16 @@ pub const Client = struct {
     /// cursor encoding: while it is off the server keeps rendering the
     /// pointer into Raw pixels at the true position.
     pub fn setPointerEstimate(self: *Client, x: u16, y: u16) void {
-        self.last_pointer = .{ x, y };
+        self.last_pointer.store((@as(u32, x) << 16) | y, .release);
+        self.has_pointer.store(true, .release);
     }
 
     /// Current pointer position estimate: commanded via PointerEvent or
     /// recorded from a helper-driven move; null when none exists.
     pub fn pointerEstimate(self: *const Client) ?[2]u16 {
-        return self.last_pointer;
+        if (!self.has_pointer.load(.acquire)) return null;
+        const packed_xy = self.last_pointer.load(.acquire);
+        return .{ @intCast(packed_xy >> 16), @intCast(packed_xy & 0xffff) };
     }
 
     /// Get the last clipboard text received from the server (ServerCutText)
@@ -1341,5 +1378,5 @@ test "cursor rect beyond the payload budget drops the connection" {
     try writeServer(conn.server, &msg);
 
     try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
-    try std.testing.expect(!conn.client.connected);
+    try std.testing.expect(!conn.client.connected.load(.acquire));
 }
