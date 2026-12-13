@@ -85,14 +85,11 @@ pub fn main() !void {
         log.err("failed to load config from {s}: {}", .{ config_path, err });
         std.process.exit(1);
     };
-    defer reg.deinit();
 
-    // Connection pools
+    // Connection pools. Teardown happens after the server loop returns and
+    // is gated on detached-worker quiescence below, so no defer here.
     var pool = tools.ConnectionPool.init(allocator);
-    defer pool.deinit();
-
     var helper_pool = tools.HelperPool.init(allocator);
-    defer helper_pool.deinit();
 
     // Wire up tools
     tools.setup(allocator, &reg, &pool, &helper_pool);
@@ -111,4 +108,16 @@ pub fn main() !void {
     };
 
     log.info("vnc-mcp-server shutting down", .{});
+
+    // A worker detached after the R6 timeout may still be running and using
+    // the registry and the pools. Wait briefly for those workers; if one
+    // refuses to stop, leak the shared state instead of freeing it under the
+    // worker (a leaked process beats a use-after-free).
+    if (!tools.quiesceDetachedWorkers(10 * std.time.ns_per_s)) {
+        log.warn("detached worker still running at shutdown; leaking connection state to avoid use-after-free", .{});
+        return;
+    }
+    reg.deinit();
+    pool.deinit();
+    helper_pool.deinit();
 }

@@ -267,6 +267,15 @@ pub const Client = struct {
         self.connected = false;
     }
 
+    /// Shut the socket down in both directions without tearing down client
+    /// state. This unblocks a thread stuck in a stream read so a cancelled
+    /// call can unwind; the connection stays marked connected and the next
+    /// use detects the dead socket and reconnects.
+    pub fn shutdown(self: *Client) void {
+        if (self.torn_down) return;
+        std.posix.shutdown(self.stream.handle, .both) catch {};
+    }
+
     pub fn readExact(self: *Client, buf: []u8) ClientError!void {
         var total: usize = 0;
         while (total < buf.len) {

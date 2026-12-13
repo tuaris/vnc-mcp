@@ -20,21 +20,109 @@ var global_allocator: std.mem.Allocator = undefined;
 /// above hold this mutex for their whole body and leave them clean.
 var tool_globals_mutex = std.Thread.Mutex{};
 
+/// Per-call cancellation record: the connections a tool call acquired. The
+/// R6 timeout handler shuts down exactly these sockets, so the worker's
+/// blocked I/O ends without touching other sessions' connections.
+pub const CallCancel = struct {
+    mutex: std.Thread.Mutex = .{},
+    helpers: std.ArrayList(*helper.HelperConnection) = .{},
+    rfbs: std.ArrayList(*rfb_client.Client) = .{},
+
+    /// Shut down every tracked socket (best effort, idempotent). Safe to
+    /// call while the worker is still using the connections: shutdown only
+    /// unblocks their I/O; closing happens on the worker's error path.
+    pub fn shutdownAll(self: *CallCancel) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.helpers.items) |c| c.shutdown();
+        for (self.rfbs.items) |c| c.shutdown();
+    }
+
+    pub fn deinit(self: *CallCancel) void {
+        self.helpers.deinit(global_allocator);
+        self.rfbs.deinit(global_allocator);
+    }
+};
+
+/// The cancellation record of the tool call running on this thread, set by
+/// the server worker before it dispatches the handler.
+threadlocal var tls_cancel: ?*CallCancel = null;
+
+pub fn beginCallTracking(cancel: ?*CallCancel) void {
+    tls_cancel = cancel;
+}
+
+fn trackHelperConn(conn: *helper.HelperConnection) void {
+    const c = tls_cancel orelse return;
+    c.mutex.lock();
+    c.helpers.append(global_allocator, conn) catch {};
+    c.mutex.unlock();
+}
+
+fn trackRfbClient(client: *rfb_client.Client) void {
+    const c = tls_cancel orelse return;
+    c.mutex.lock();
+    c.rfbs.append(global_allocator, client) catch {};
+    c.mutex.unlock();
+}
+
+// ---- Detached-worker accounting ----
+// A worker detached after the R6 timeout keeps running (and using the
+// registry and the pools) until it unwinds. Shutdown waits for those
+// workers; if one refuses to stop, the caller leaks the shared state
+// instead of freeing it under the worker.
+var detached_mutex = std.Thread.Mutex{};
+var detached_count: u32 = 0;
+
+pub fn detachedWorkerStarted() void {
+    detached_mutex.lock();
+    detached_count += 1;
+    detached_mutex.unlock();
+}
+
+pub fn detachedWorkerFinished() void {
+    detached_mutex.lock();
+    if (detached_count > 0) detached_count -= 1;
+    detached_mutex.unlock();
+}
+
+/// Wait until every detached worker finished. Returns false when
+/// `timeout_ns` elapsed with workers still running.
+pub fn quiesceDetachedWorkers(timeout_ns: u64) bool {
+    const deadline = @as(u64, @intCast(std.time.nanoTimestamp())) + timeout_ns;
+    while (true) {
+        detached_mutex.lock();
+        const count = detached_count;
+        detached_mutex.unlock();
+        if (count == 0) return true;
+        if (@as(u64, @intCast(std.time.nanoTimestamp())) >= deadline) return false;
+        std.Thread.sleep(5 * std.time.ns_per_ms);
+    }
+}
+
 pub const ConnectionPool = struct {
-    entries: std.StringHashMap(rfb_client.Client),
+    /// Heap-allocated clients: pointers handed to workers stay valid even
+    /// when a later connect rehashes the map.
+    entries: std.StringHashMap(*rfb_client.Client),
     allocator: std.mem.Allocator,
+    /// Guards the map. Tool calls are normally serialized by the dispatcher,
+    /// but a worker detached after the R6 timeout can overlap the next call.
+    mutex: std.Thread.Mutex = .{},
 
     pub fn init(allocator: std.mem.Allocator) ConnectionPool {
         return ConnectionPool{
-            .entries = std.StringHashMap(rfb_client.Client).init(allocator),
+            .entries = std.StringHashMap(*rfb_client.Client).init(allocator),
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *ConnectionPool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         var it = self.entries.iterator();
         while (it.next()) |entry| {
-            entry.value_ptr.disconnect();
+            entry.value_ptr.*.disconnect();
+            self.allocator.destroy(entry.value_ptr.*);
         }
         self.entries.deinit();
     }
@@ -43,18 +131,25 @@ pub const ConnectionPool = struct {
     /// pointer estimates in sync after helper-driven input without forcing
     /// an RFB connection no tool path needs.
     pub fn peek(self: *ConnectionPool, ep: *const registry_mod.Endpoint) ?*rfb_client.Client {
-        if (self.entries.getPtr(ep.id)) |client| {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.entries.getPtr(ep.id)) |slot| {
+            const client = slot.*;
             if (client.connected) return client;
         }
         return null;
     }
 
     pub fn getOrConnect(self: *ConnectionPool, ep: *const registry_mod.Endpoint) !*rfb_client.Client {
-        if (self.entries.getPtr(ep.id)) |client| {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.entries.getPtr(ep.id)) |slot| {
+            const client = slot.*;
             if (client.connected) return client;
             // Reconnect
             client.disconnect();
             _ = self.entries.remove(ep.id);
+            self.allocator.destroy(client);
         }
 
         // Read password if configured
@@ -71,52 +166,55 @@ pub const ConnectionPool = struct {
         const pw_slice: ?[]const u8 = if (password) |pw| pw else null;
 
         log.info("connecting to {s} ({s}:{d})", .{ ep.id, ep.host, ep.port });
-        var client = rfb_client.Client.connect(self.allocator, ep.host, ep.port, pw_slice) catch |err| {
+        const client = try self.allocator.create(rfb_client.Client);
+        errdefer self.allocator.destroy(client);
+
+        client.* = rfb_client.Client.connect(self.allocator, ep.host, ep.port, pw_slice) catch |err| {
             log.err("connection failed for {s}: {}", .{ ep.id, err });
             return err;
         };
-        _ = &client;
 
         try self.entries.put(ep.id, client);
-        return self.entries.getPtr(ep.id).?;
+        return client;
     }
 };
 
 pub const HelperPool = struct {
-    entries: std.StringHashMap(helper.HelperConnection),
+    /// Heap-allocated connections: pointers handed to workers stay valid
+    /// even when a later create rehashes the map.
+    entries: std.StringHashMap(*helper.HelperConnection),
     allocator: std.mem.Allocator,
+    /// Guards the map (see ConnectionPool).
+    mutex: std.Thread.Mutex = .{},
 
     pub fn init(allocator: std.mem.Allocator) HelperPool {
         return HelperPool{
-            .entries = std.StringHashMap(helper.HelperConnection).init(allocator),
+            .entries = std.StringHashMap(*helper.HelperConnection).init(allocator),
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *HelperPool) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
         var it = self.entries.iterator();
         while (it.next()) |entry| {
-            entry.value_ptr.deinit();
+            entry.value_ptr.*.deinit();
+            self.allocator.destroy(entry.value_ptr.*);
         }
         self.entries.deinit();
     }
 
     pub fn getOrCreate(self: *HelperPool, ep: *const registry_mod.Endpoint, password: ?[]const u8) !*helper.HelperConnection {
-        if (self.entries.getPtr(ep.id)) |conn| return conn;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.entries.getPtr(ep.id)) |slot| return slot.*;
 
-        const conn = try helper.HelperConnection.init(self.allocator, ep.host, ep.helper_port, password);
+        const conn = try self.allocator.create(helper.HelperConnection);
+        errdefer self.allocator.destroy(conn);
+        conn.* = try helper.HelperConnection.init(self.allocator, ep.host, ep.helper_port, password);
         try self.entries.put(ep.id, conn);
-        return self.entries.getPtr(ep.id).?;
-    }
-
-    /// Shutdown the read side of all active helper sockets.
-    /// This unblocks any worker thread stuck in recv(), causing it to
-    /// see EOF and exit cleanly. Used by the R6 timeout handler.
-    pub fn shutdownAll(self: *HelperPool) void {
-        var it = self.entries.iterator();
-        while (it.next()) |entry| {
-            entry.value_ptr.shutdown();
-        }
+        return conn;
     }
 };
 
@@ -147,7 +245,9 @@ fn getEndpoint(arguments: ?JsonValue) !*const registry_mod.Endpoint {
 fn getClient(arguments: ?JsonValue) !*rfb_client.Client {
     const pool = connections orelse return error.ConnectionFailed;
     const ep = try getEndpoint(arguments);
-    return pool.getOrConnect(ep);
+    const client = try pool.getOrConnect(ep);
+    trackRfbClient(client);
+    return client;
 }
 
 /// Record a pointer position established outside RFB (a successful
@@ -174,6 +274,13 @@ fn helperStatusOk(allocator: std.mem.Allocator, resp: []const u8) bool {
     const root = if (parsed.value == .object) parsed.value.object else return false;
     const status = if (root.get("status")) |s| (if (s == .string) s.string else null) else null;
     return status != null and std.mem.eql(u8, status.?, "ok");
+}
+
+fn getBoolFlag(obj: std.json.ObjectMap, key: []const u8, default: bool) bool {
+    if (obj.get(key)) |v| {
+        if (v == .bool) return v.bool;
+    }
+    return default;
 }
 
 fn getInt(obj: std.json.ObjectMap, key: []const u8) ?i64 {
@@ -1328,6 +1435,7 @@ fn callHelperWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, co
     const pw_slice: ?[]const u8 = if (password) |pw| pw else null;
 
     const conn = try h_pool.getOrCreate(ep, pw_slice);
+    trackHelperConn(conn);
 
     var request: []u8 = undefined;
     if (extra_params) |params| {
@@ -1352,10 +1460,22 @@ fn helperNotAvailable(allocator: std.mem.Allocator) !JsonValue {
     return textContent(allocator, "Helper agent not available. Ensure winmcp.exe is running on the target machine.");
 }
 
+/// Map a helper-call failure to a user-facing result. An ambiguous failure
+/// (the request was delivered, the reply was lost) gets its own message:
+/// the command may have run, so a blind retry would run it twice.
+fn helperErr(allocator: std.mem.Allocator, err: anyerror) !JsonValue {
+    return switch (err) {
+        error.AmbiguousSend, error.AmbiguousReply => textContent(allocator,
+            \\ERROR: the request reached the agent but the reply was lost. The command may have run on the target; verify its effect before retrying.
+        ),
+        else => helperNotAvailable(allocator),
+    };
+}
+
 fn toolCursorPosition(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const response = callHelper(allocator, arguments, "cursor_position", null) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1363,7 +1483,7 @@ fn toolCursorPosition(allocator: std.mem.Allocator, arguments: ?JsonValue) !Json
 fn toolWindowList(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const response = callHelper(allocator, arguments, "window_list", null) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, injectScreenDims(allocator, arguments, response));
 }
@@ -1371,7 +1491,7 @@ fn toolWindowList(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
 fn toolActiveWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const response = callHelper(allocator, arguments, "active_window", null) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, injectScreenDims(allocator, arguments, response));
 }
@@ -1439,7 +1559,7 @@ fn toolSetActiveWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !Jso
     const response = callHelper(allocator, arguments, "set_active_window", extra) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         if (err == error.ReadTimeout) return textContent(allocator, "No window found for the given criteria (helper timed out). The process may not have a visible top-level window.");
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1487,7 +1607,7 @@ fn toolManageWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
 
     const response = callHelper(allocator, arguments, "manage_window", extra) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1495,7 +1615,7 @@ fn toolManageWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
 fn toolHelperClipboardGet(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const response = callHelper(allocator, arguments, "clipboard_get", null) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1512,7 +1632,7 @@ fn toolHelperClipboardSet(allocator: std.mem.Allocator, arguments: ?JsonValue) !
 
     const response = callHelper(allocator, arguments, "clipboard_set", extra) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1550,7 +1670,7 @@ fn toolRunCommand(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
                 return helperNotAvailable(allocator);
             return textContent(allocator, msg);
         }
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1610,7 +1730,7 @@ fn toolShell(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
                 return helperNotAvailable(allocator);
             return textContent(allocator, msg);
         }
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1623,7 +1743,7 @@ fn toolShellState(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
     const response = callHelperWithTimeout(allocator, arguments, "powershell_state", "{}", 15) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         if (err == error.ReadTimeout) return textContent(allocator, "powershell_state timed out — agent not responding.");
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1656,7 +1776,7 @@ fn toolBrowserEval(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
 
     const response = callHelperWithTimeout(allocator, arguments, "browser_eval", extra, socket_timeout_secs) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1686,7 +1806,7 @@ fn toolBrowserNavigate(allocator: std.mem.Allocator, arguments: ?JsonValue) !Jso
 
     const response = callHelperWithTimeout(allocator, arguments, "browser_navigate", extra, socket_timeout_secs) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1715,7 +1835,7 @@ fn toolBrowserFind(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
 
     const response = callHelperWithTimeout(allocator, arguments, "browser_find", extra, socket_timeout_secs) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1735,7 +1855,7 @@ fn toolBrowserElemOp(allocator: std.mem.Allocator, arguments: ?JsonValue, comman
 
     const response = callHelperWithTimeout(allocator, arguments, command, extra, socket_timeout_secs) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1759,7 +1879,7 @@ fn toolBrowserType(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
 
     const response = callHelperWithTimeout(allocator, arguments, "browser_type", extra, socket_timeout_secs) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1784,7 +1904,7 @@ fn toolBrowserScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !J
 
     const response = callHelperWithTimeout(allocator, arguments, "browser_screenshot", extra, socket_timeout_secs) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
 
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{ .ignore_unknown_fields = true }) catch {
@@ -1835,7 +1955,7 @@ fn toolBrowserScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !J
 fn toolBrowserSimple(allocator: std.mem.Allocator, arguments: ?JsonValue, command: []const u8) !JsonValue {
     const response = callHelper(allocator, arguments, command, null) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1877,8 +1997,23 @@ fn rdpPlan(name: []const u8, arguments: ?JsonValue) RdpPlanError!RdpPlan {
         if (detail) return .{ .command = "rdp_network_detail", .keys = &rdp_detail_keys, .requests = 30 };
         return .{ .command = "rdp_network", .keys = &rdp_network_keys, .requests = 6 };
     }
-    if (std.mem.eql(u8, name, "vnc_browser_dom"))
-        return .{ .command = "rdp_dom_query", .keys = &rdp_dom_keys, .requests = 12, .required = "selector" };
+    if (std.mem.eql(u8, name, "vnc_browser_dom")) {
+        // The agent issues one selector request per matched node when
+        // selectors are on (getUniqueSelector + getXPath), so the budget
+        // must scale with the node count, not a flat 12. A single query
+        // matches at most one node; all=true up to the schema limit.
+        var requests: u32 = 6;
+        if (args) |o| {
+            const limit: u32 = @intCast(@max(1, @min(getInt(o, "limit") orelse 20, 200)));
+            const all = getBoolFlag(o, "all", false);
+            const selectors = getBoolFlag(o, "selectors", true);
+            const html = getBoolFlag(o, "html", false);
+            if (all) requests += 1; // items fetch
+            if (selectors) requests += if (all) 2 * limit else 2;
+            if (html) requests += 2; // outerHTML + one longString chunk
+        } else requests += 2; // no args: single query, selectors default on
+        return .{ .command = "rdp_dom_query", .keys = &rdp_dom_keys, .requests = requests, .required = "selector" };
+    }
     if (std.mem.eql(u8, name, "vnc_browser_devtools_eval"))
         return .{ .command = "rdp_eval", .keys = &rdp_eval_keys, .requests = 8, .required = "expression" };
     if (!std.mem.eql(u8, name, "vnc_browser_devtools")) return error.NotDevtools;
@@ -1957,7 +2092,7 @@ fn toolDevtools(allocator: std.mem.Allocator, name: []const u8, arguments: ?Json
         if (err == error.ResponseTooLarge) {
             return textContent(allocator, "Agent response exceeded 32 MB and was discarded; lower limit, body_max or html_max.");
         }
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -1965,7 +2100,7 @@ fn toolDevtools(allocator: std.mem.Allocator, name: []const u8, arguments: ?Json
 fn toolScreenInfo(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const response = callHelper(allocator, arguments, "screen_info", null) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -2005,7 +2140,7 @@ fn toolUploadFile(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
 
     const response = callHelper(allocator, arguments, "file_upload", extra) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
 
     // Don't trust "status":"ok" blindly — historically the agent silently
@@ -2056,7 +2191,7 @@ fn toolDownloadFile(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
 
     const response = callHelper(allocator, arguments, "file_download", extra) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
 
     // Parse response to extract base64 content and save to local file
@@ -2182,7 +2317,7 @@ fn toolOcrRegion(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue
 
     const response = callHelper(allocator, arguments, "ocr_region", extra) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -2208,7 +2343,7 @@ fn toolUiTree(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
 
     const response = callHelper(allocator, arguments, "ui_tree", extra) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -2282,7 +2417,7 @@ fn toolUiElementText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonV
 
     const response = callHelper(allocator, arguments, "ui_element_text", extra orelse "") catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -2300,7 +2435,7 @@ fn toolUiClickElement(allocator: std.mem.Allocator, arguments: ?JsonValue) !Json
 
     const response = callHelper(allocator, arguments, "ui_click_element", extra orelse "") catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -2324,7 +2459,7 @@ fn toolRegistryRead(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
 
     const response = callHelper(allocator, arguments, "registry_read", extra) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -2376,7 +2511,7 @@ fn toolRegistryWrite(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonV
 
     const response = callHelper(allocator, arguments, "registry_write", extra) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -2393,7 +2528,7 @@ fn toolRegistryList(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
 
     const response = callHelper(allocator, arguments, "registry_list", extra) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -2401,7 +2536,7 @@ fn toolRegistryList(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
 fn toolListProcesses(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const response = callHelper(allocator, arguments, "process_list", null) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -2433,7 +2568,7 @@ fn toolKillProcess(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
 
     const response = callHelper(allocator, arguments, "process_kill", extra) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -2441,7 +2576,7 @@ fn toolKillProcess(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
 fn toolListServices(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const response = callHelper(allocator, arguments, "service_list", null) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -2461,7 +2596,7 @@ fn toolServiceControl(allocator: std.mem.Allocator, arguments: ?JsonValue) !Json
 
     const response = callHelper(allocator, arguments, "service_control", extra) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        return helperNotAvailable(allocator);
+        return helperErr(allocator, err);
     };
     return textContent(allocator, response);
 }
@@ -2649,7 +2784,31 @@ fn calResetPendingP() void {
     }
 }
 
+/// Serializes calibration actions: pending_cal is process-global state
+/// (markers, solution, round count) shared across calls.
+var cal_mutex = std.Thread.Mutex{};
+
+/// Store a solved transform in pending_cal. pending_cal solely owns a
+/// stored solution (incl. its residuals), so an overwrite must release the
+/// previous one.
+fn calStoreSolution(p: *PendingCal, sol: cal.Solution) void {
+    if (p.solution) |*old| global_allocator.free(old.residuals);
+    p.solution = sol;
+}
+
+/// Invalidate the stored solution: a refine round is in progress, so it no
+/// longer represents the best fit for the accumulated samples and must not
+/// stay committable while the new markers are being measured.
+fn calInvalidateSolution(p: *PendingCal) void {
+    if (p.solution) |*old| {
+        global_allocator.free(old.residuals);
+        p.solution = null;
+    }
+}
+
 fn toolCalibrate(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
+    cal_mutex.lock();
+    defer cal_mutex.unlock();
     const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
     const action = getString(args, "action") orelse
         return textContent(allocator, "ERROR: 'action' is required: start | submit | commit | status | clear");
@@ -2761,10 +2920,18 @@ fn calActionSubmit(allocator: std.mem.Allocator, arguments: ?JsonValue, args: st
     const sol = (try cal.solve(global_allocator, sample_list.items)) orelse {
         return textContent(allocator, "ERROR: observations are degenerate (identical positions) — cannot solve a transform. Re-check the marker positions you reported.");
     };
-    var sol_owned = true;
-    errdefer if (sol_owned) global_allocator.free(sol.residuals);
+    // This scope owns sol.residuals (from global_allocator) until they are
+    // handed to pending_cal or freed here. A plain defer covers normal
+    // returns too: errdefer would miss the catch path below that turns an
+    // error into a text result.
+    var sol_discharged = false;
+    defer if (!sol_discharged) global_allocator.free(sol.residuals);
 
     if (sol.rmse > rmse_accept_px and p.rounds < max_rounds) {
+        // A refine round supersedes any stored solution: it no longer
+        // represents the best fit for the accumulated samples, so it must
+        // not stay committable while the new markers are measured.
+        calInvalidateSolution(p);
         // Place additional markers near the worst residual points (reads
         // sol.residuals — must run before the residuals are freed)
         const worst = worstResidualMarkers(p.markers, sample_list.items, sol, allocator) catch
@@ -2805,14 +2972,14 @@ fn calActionSubmit(allocator: std.mem.Allocator, arguments: ?JsonValue, args: st
 
         if (new_markers.items.len == 0) {
             // No space for refine markers — accept what we have but warn
-            p.solution = sol;
-            sol_owned = false;
+            calStoreSolution(p, sol);
+            sol_discharged = true;
             const msg = try std.fmt.allocPrint(allocator, "Fit rmse {d:.1}px exceeds the {d:.1}px target, but no room remains to place refine markers. Call action=\"commit\" to accept, or action=\"start\" to retry with fresh screenshots.", .{ sol.rmse, rmse_accept_px });
             return textContent(allocator, msg);
         }
 
         global_allocator.free(sol.residuals); // refine round re-solves next submit
-        sol_owned = false;
+        sol_discharged = true;
 
         // Merge markers into pending
         const merged_markers = try global_allocator.alloc(CalMarker, p.markers.len + new_markers.items.len);
@@ -2848,14 +3015,14 @@ fn calActionSubmit(allocator: std.mem.Allocator, arguments: ?JsonValue, args: st
 
     if (sol.rmse > rmse_accept_px) {
         // Max rounds exhausted — offer commit-or-restart
-        p.solution = sol;
-        sol_owned = false;
+        calStoreSolution(p, sol);
+        sol_discharged = true;
         const msg = try std.fmt.allocPrint(allocator, "Fit rmse {d:.1}px still above {d:.1}px after {d} rounds. The display scaling may be non-uniform (letterboxing or per-region scaling). Call action=\"commit\" to accept this fit, or action=\"start\" to retry. Consider capturing a vnc_grid image and verifying the IDE's rendering scale manually.", .{ sol.rmse, rmse_accept_px, p.rounds });
         return textContent(allocator, msg);
     }
 
-    p.solution = sol;
-    sol_owned = false;
+    calStoreSolution(p, sol);
+    sol_discharged = true;
 
     // Summarize fit + residuals
     var worst_i: usize = 0;
@@ -3172,6 +3339,13 @@ test "helper move commits overlay estimate only on status ok" {
     errdefer pool.deinit();
     errdefer h_pool.deinit();
     setup(allocator, &reg, &pool, &h_pool);
+    errdefer {
+        // A failing assertion must not leave dangling globals for the next
+        // test: the pool and registry below die with this frame.
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
 
     const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
     const client = try pool.getOrConnect(ep);
@@ -3208,6 +3382,141 @@ test "helper move commits overlay estimate only on status ok" {
     global_registry = null;
 }
 
+/// Agent that answers one request and stays connected until the client
+/// closes: a reader under test must not be unblocked by the agent hanging up.
+const CancelAgent = struct {
+    server: std.net.Server,
+
+    fn run(self: *CancelAgent) void {
+        var buf: [512]u8 = undefined;
+        const c = self.server.accept() catch return;
+        defer c.stream.close();
+        // Read the request up to its newline: the client sends the JSON and
+        // the newline as separate writes, so one read may not include it.
+        var total: usize = 0;
+        while (total < buf.len) {
+            const n = c.stream.read(buf[total..]) catch return;
+            if (n == 0) return;
+            total += n;
+            if (std.mem.indexOfScalar(u8, buf[0..total], '\n') != null) break;
+        }
+        c.stream.writeAll("{\"ok\":1}\n") catch return;
+        // Stay connected until the client closes or shuts the socket down.
+        var b: [1]u8 = undefined;
+        while (true) {
+            const n = c.stream.read(&b) catch return;
+            if (n == 0) return;
+        }
+    }
+};
+
+/// Reader outcome codes for the cancellation test.
+const ReadOutcome = struct {
+    const blocked: u8 = 0;
+    const eof: u8 = 1;
+    const data: u8 = 2;
+    const no_stream: u8 = 3;
+    const err: u8 = 4;
+};
+
+/// Stands in for a worker stuck in a request read: blocks until the socket
+/// yields (shutdown, close, data or error), then records the outcome.
+fn blockedReader(conn: *helper.HelperConnection, flag: *std.atomic.Value(u8)) void {
+    const s = conn.stream orelse {
+        flag.store(ReadOutcome.no_stream, .release);
+        return;
+    };
+    var b: [1]u8 = undefined;
+    if (s.read(&b)) |n| {
+        flag.store(if (n == 0) ReadOutcome.eof else ReadOutcome.data, .release);
+    } else |e| {
+        log.warn("blockedReader read error: {}", .{e});
+        flag.store(ReadOutcome.err, .release);
+    }
+}
+
+test "R6 cancellation shuts down only the tracked call's connections" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    global_allocator = allocator;
+
+    var a1 = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var l1 = try a1.listen(.{ .reuse_address = true });
+    defer l1.deinit();
+    var a2 = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var l2 = try a2.listen(.{ .reuse_address = true });
+    defer l2.deinit();
+
+    var agent1 = CancelAgent{ .server = l1 };
+    var agent2 = CancelAgent{ .server = l2 };
+    const t1 = try std.Thread.spawn(.{}, CancelAgent.run, .{&agent1});
+    const t2 = try std.Thread.spawn(.{}, CancelAgent.run, .{&agent2});
+
+    var conn1 = try helper.HelperConnection.init(allocator, "127.0.0.1", l1.listen_address.getPort(), null);
+    defer conn1.deinit();
+    var conn2 = try helper.HelperConnection.init(allocator, "127.0.0.1", l2.listen_address.getPort(), null);
+    defer conn2.deinit();
+
+    var cancel = CallCancel{};
+    defer cancel.deinit();
+    beginCallTracking(&cancel);
+    defer beginCallTracking(null);
+
+    // Establish the first connection, then track it as this call's.
+    const r1 = try conn1.call("{\"command\":\"one\"}");
+    allocator.free(r1);
+    trackHelperConn(&conn1);
+
+    // The untracked connection belongs to another call; establish it too so
+    // its reader has a live socket to block on.
+    const r2 = try conn2.call("{\"command\":\"two\"}");
+    allocator.free(r2);
+
+    // Readers on both connections stand in for workers stuck mid-request.
+    var reader1_outcome = std.atomic.Value(u8).init(ReadOutcome.blocked);
+    var reader2_outcome = std.atomic.Value(u8).init(ReadOutcome.blocked);
+    const tr1 = try std.Thread.spawn(.{}, blockedReader, .{ &conn1, &reader1_outcome });
+    const tr2 = try std.Thread.spawn(.{}, blockedReader, .{ &conn2, &reader2_outcome });
+
+    // The R6 timeout cancels the call: its tracked socket is shut down and
+    // the reader blocked on it unblocks with EOF.
+    cancel.shutdownAll();
+    tr1.join();
+    try std.testing.expectEqual(@as(u8, ReadOutcome.eof), reader1_outcome.load(.acquire));
+
+    // The untracked connection (another call's) is untouched: its reader
+    // is still blocked.
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u8, ReadOutcome.blocked), reader2_outcome.load(.acquire));
+
+    // Release everything: shut the readers' sockets down (their reads wake
+    // with EOF), join the reader, then close the sockets so the agents see
+    // EOF and finish.
+    conn1.shutdown();
+    conn2.shutdown();
+    tr2.join();
+    conn1.disconnect();
+    conn2.disconnect();
+    t1.join();
+    t2.join();
+}
+
+test "quiesce waits for detached workers before teardown" {
+    detachedWorkerStarted();
+    // A worker that has not finished blocks quiesce until the deadline.
+    try std.testing.expect(!quiesceDetachedWorkers(60 * std.time.ns_per_ms));
+
+    const t = try std.Thread.spawn(.{}, struct {
+        fn finish() void {
+            std.Thread.sleep(20 * std.time.ns_per_ms);
+            detachedWorkerFinished();
+        }
+    }.finish, .{});
+    t.join();
+    try std.testing.expect(quiesceDetachedWorkers(std.time.ns_per_s));
+}
+
 // ---- Calibration lifecycle regression tests ----
 // pending_cal outlives individual tool calls, but each call runs in its own
 // arena (server.zig ToolCtx). Everything pending_cal owns must be allocated
@@ -3218,8 +3527,11 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 fn calTestRegistry(a: std.mem.Allocator, tmp: *std.testing.TmpDir) !registry_mod.Registry {
-    try tmp.dir.writeFile(.{ .sub_path = "endpoints.json", .data = 
+    try tmp.dir.writeFile(.{
+        .sub_path = "endpoints.json",
+        .data =
         \\{"endpoints":[{"id":"test-ep","host":"127.0.0.1","default":true}]}
+        ,
     });
     const path = try tmp.dir.realpathAlloc(a, "endpoints.json");
     defer a.free(path);
@@ -3251,6 +3563,7 @@ test "calibrate submit+commit survive per-call arena teardown" {
     const a = std.testing.allocator;
     global_allocator = a;
     cal.setClientIdentity("calregress", "1.0");
+    defer cal.resetClientIdentity();
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3265,8 +3578,22 @@ test "calibrate submit+commit survive per-call arena teardown" {
     defer a.free(tmp_path);
     const xdg = try std.fmt.allocPrintSentinel(a, "{s}/xdg", .{tmp_path}, 0);
     defer a.free(xdg);
+    // Restore XDG_CONFIG_HOME afterwards, including when it was already set.
+    const prev_xdg = std.process.getEnvVarOwned(a, "XDG_CONFIG_HOME") catch null;
     try std.testing.expectEqual(@as(c_int, 0), setenv("XDG_CONFIG_HOME", xdg.ptr, 1));
-    defer _ = unsetenv("XDG_CONFIG_HOME");
+    defer {
+        _ = unsetenv("XDG_CONFIG_HOME");
+        if (prev_xdg) |v| {
+            // setenv needs a sentinel-terminated copy; a failed alloc here
+            // only means the pre-existing value is not restored.
+            const vz = std.fmt.allocPrintSentinel(a, "{s}", .{v}, 0) catch null;
+            if (vz) |z| {
+                _ = setenv("XDG_CONFIG_HOME", z.ptr, 1);
+                a.free(z);
+            }
+            a.free(v);
+        }
+    }
 
     try calTestPending(a, &.{
         .{ .id = "M1", .fx = 100, .fy = 100 },
@@ -3339,6 +3666,88 @@ test "calibrate refine round reads residuals before freeing them" {
     calResetPendingP();
 }
 
+test "calibrate resubmit replaces the solution and refine invalidates it" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    // No pool may exist: this test expects getClient to fail closed.
+    connections = null;
+    helper_connections = null;
+    const a = std.testing.allocator;
+    global_allocator = a;
+    cal.setClientIdentity("calresubmit", "1.0");
+    defer cal.resetClientIdentity();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var reg = try calTestRegistry(a, &tmp);
+    defer reg.deinit();
+    global_registry = &reg;
+    defer global_registry = null;
+
+    // Redirect the calibration store into the test tmp dir
+    try tmp.dir.makeDir("xdg");
+    const tmp_path = try tmp.dir.realpathAlloc(a, ".");
+    defer a.free(tmp_path);
+    const xdg = try std.fmt.allocPrintSentinel(a, "{s}/xdg", .{tmp_path}, 0);
+    defer a.free(xdg);
+    const prev_xdg = std.process.getEnvVarOwned(a, "XDG_CONFIG_HOME") catch null;
+    try std.testing.expectEqual(@as(c_int, 0), setenv("XDG_CONFIG_HOME", xdg.ptr, 1));
+    defer {
+        _ = unsetenv("XDG_CONFIG_HOME");
+        if (prev_xdg) |v| {
+            // setenv needs a sentinel-terminated copy; a failed alloc here
+            // only means the pre-existing value is not restored.
+            const vz = std.fmt.allocPrintSentinel(a, "{s}", .{v}, 0) catch null;
+            if (vz) |z| {
+                _ = setenv("XDG_CONFIG_HOME", z.ptr, 1);
+                a.free(z);
+            }
+            a.free(v);
+        }
+    }
+
+    try calTestPending(a, &.{
+        .{ .id = "M1", .fx = 100, .fy = 100 },
+        .{ .id = "M2", .fx = 200, .fy = 100 },
+        .{ .id = "M3", .fx = 100, .fy = 200 },
+    });
+    defer calResetPendingP();
+
+    // First submit: exact fit, solution stored.
+    var arena1 = std.heap.ArenaAllocator.init(a);
+    const args1 = try testArgs(arena1.allocator(),
+        \\{"action":"submit","samples":[{"id":"M1","x":10,"y":10},{"id":"M2","x":20,"y":10},{"id":"M3","x":10,"y":20}]}
+    );
+    const r1 = try toolCalibrate(arena1.allocator(), args1);
+    try std.testing.expect(std.mem.startsWith(u8, calTestText(r1), "Calibration fit OK"));
+    arena1.deinit();
+
+    // Second submit, a different but still exact observation set: the stored
+    // solution is replaced and the old residuals released (the testing
+    // allocator would report them as leaked otherwise).
+    var arena2 = std.heap.ArenaAllocator.init(a);
+    const args2 = try testArgs(arena2.allocator(),
+        \\{"action":"submit","samples":[{"id":"M1","x":5,"y":5},{"id":"M2","x":25,"y":5},{"id":"M3","x":5,"y":25}]}
+    );
+    const r2 = try toolCalibrate(arena2.allocator(), args2);
+    try std.testing.expect(std.mem.startsWith(u8, calTestText(r2), "Calibration fit OK"));
+    arena2.deinit();
+    try std.testing.expect(pending_cal.?.solution != null);
+
+    // A poor fit (M3 observed at (5,10) breaks the affine map) enters the
+    // refine branch: the stored solution is stale for the accumulated
+    // samples and must no longer be committable. getClient fails in unit
+    // tests (no pool), but the invalidation already ran.
+    var arena3 = std.heap.ArenaAllocator.init(a);
+    const args3 = try testArgs(arena3.allocator(),
+        \\{"action":"submit","samples":[{"id":"M1","x":0,"y":0},{"id":"M2","x":10,"y":0},{"id":"M3","x":5,"y":10}]}
+    );
+    try std.testing.expectError(error.ConnectionFailed, toolCalibrate(arena3.allocator(), args3));
+    arena3.deinit();
+    try std.testing.expect(pending_cal.?.solution == null);
+    try std.testing.expectEqual(@as(u32, 2), pending_cal.?.rounds);
+}
+
 fn testArgs(arena: std.mem.Allocator, json: []const u8) !?JsonValue {
     return try std.json.parseFromSliceLeaky(JsonValue, arena, json, .{});
 }
@@ -3378,4 +3787,14 @@ test "devtools deadlines scale with timeout_ms and request count" {
     try std.testing.expectEqual(@as(?u32, 900), devtoolsTimeoutSecs("vnc_browser_network", try testArgs(a, "{\"seq\":1,\"timeout_ms\":120000}")));
     // timeout_ms is clamped like the agent clamps it
     try std.testing.expectEqual(@as(?u32, 21), devtoolsTimeoutSecs("vnc_browser_console", try testArgs(a, "{\"timeout_ms\":5}")));
+
+    // dom: the budget scales with the per-node selector requests the agent
+    // runs (selectors default on; a single query matches at most one node)
+    try std.testing.expectEqual(@as(?u32, 135), devtoolsTimeoutSecs("vnc_browser_dom", try testArgs(a, "{\"selector\":\"h1\"}")));
+    // all=true with the default limit of 20: 6 base + 1 items + 2*20 selectors
+    try std.testing.expectEqual(@as(?u32, 720), devtoolsTimeoutSecs("vnc_browser_dom", try testArgs(a, "{\"selector\":\"p\",\"all\":true}")));
+    // selectors off: no per-node requests
+    try std.testing.expectEqual(@as(?u32, 105), devtoolsTimeoutSecs("vnc_browser_dom", try testArgs(a, "{\"selector\":\"p\",\"selectors\":false}")));
+    // schema-max all=true: the derived budget exceeds the 900 s transport cap
+    try std.testing.expectEqual(@as(?u32, 900), devtoolsTimeoutSecs("vnc_browser_dom", try testArgs(a, "{\"selector\":\"*\",\"all\":true,\"limit\":200}")));
 }

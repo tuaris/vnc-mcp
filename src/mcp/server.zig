@@ -344,6 +344,9 @@ pub const McpServer = struct {
             arguments: ?JsonValue = null,
             value: ?JsonValue = null,
             err_msg: ?[]const u8 = null,
+            /// Connections acquired during this call, for request-scoped
+            /// cancellation when the R6 deadline fires.
+            cancel: tools_mod.CallCancel = .{},
             state: std.atomic.Value(u8) = std.atomic.Value(u8).init(running),
 
             const running: u8 = 0;
@@ -352,6 +355,7 @@ pub const McpServer = struct {
 
             fn destroy(ctx: *@This(), backing: std.mem.Allocator) void {
                 ctx.arena.deinit();
+                ctx.cancel.deinit();
                 backing.destroy(ctx);
             }
         };
@@ -375,13 +379,20 @@ pub const McpServer = struct {
 
         const thread = std.Thread.spawn(.{}, struct {
             fn run(ctx: *ToolCtx, h: @TypeOf(handler), b: std.mem.Allocator) void {
+                tools_mod.beginCallTracking(&ctx.cancel);
                 const a = ctx.arena.allocator();
                 ctx.value = h(a, ctx.name, ctx.arguments) catch |err| blk: {
                     ctx.err_msg = std.fmt.allocPrint(a, "Tool error: {}", .{err}) catch "Tool error (unknown)";
                     break :blk null;
                 };
-                if (ctx.state.cmpxchgStrong(ToolCtx.running, ToolCtx.done, .acq_rel, .acquire) != null)
+                if (ctx.state.cmpxchgStrong(ToolCtx.running, ToolCtx.done, .acq_rel, .acquire) != null) {
+                    // The caller abandoned this call after the R6 timeout:
+                    // we were detached, we own the context until it is freed
+                    // here, and shutdown is waiting for us to stop using the
+                    // shared state.
+                    tools_mod.detachedWorkerFinished();
                     ctx.destroy(b);
+                }
             }
         }.run, .{ tool_ctx, handler, backing }) catch {
             tool_ctx.destroy(backing);
@@ -397,12 +408,11 @@ pub const McpServer = struct {
                 timed_out = true;
                 log.err("tool call '{s}' timed out after {d}s — interrupting", .{ name, timeout_ns / std.time.ns_per_s });
 
-                // Shutdown the helper socket to unblock read() in the worker.
-                // This makes stream.read() return 0 (EOF), which triggers
-                // disconnect() and the worker exits cleanly.
-                if (tools_mod.helper_connections) |h_pool| {
-                    h_pool.shutdownAll();
-                }
+                // Cancel this request only: shut down the sockets the worker
+                // tracked for this call, so its blocked I/O ends without
+                // touching other sessions' connections. The worker's error
+                // paths close the sockets and unwind.
+                tool_ctx.cancel.shutdownAll();
                 break;
             }
             std.Thread.sleep(100 * std.time.ns_per_ms);
@@ -419,9 +429,15 @@ pub const McpServer = struct {
             }
             var timeout_buf: [96]u8 = undefined;
             const timeout_msg = std.fmt.bufPrint(&timeout_buf, "Tool call timed out after {d} seconds", .{timeout_ns / std.time.ns_per_s}) catch "Tool call timed out";
+            // Register before the handoff can complete: the worker's exit
+            // path signals finished only after observing the abandoned
+            // state, which this increment makes visible. If the worker
+            // already finished, the cmpxchg below fails and we undo it.
+            tools_mod.detachedWorkerStarted();
             if (tool_ctx.state.cmpxchgStrong(ToolCtx.running, ToolCtx.abandoned, .acq_rel, .acquire) == null) {
                 thread.detach(); // Last resort: the worker frees the context when it finishes
             } else {
+                tools_mod.detachedWorkerFinished();
                 thread.join();
                 tool_ctx.destroy(backing);
             }

@@ -198,8 +198,9 @@ pub const HelperConnection = struct {
             return error.ConnectionFailed;
         };
 
-        // Set a default read timeout — callers can override via setReadTimeout()
-        const timeout = std.posix.timeval{ .sec = 30, .usec = 0 };
+        // Set a default read timeout — every request re-applies the
+        // effective timeout (see effectiveReadTimeoutSecs).
+        const timeout = std.posix.timeval{ .sec = DEFAULT_READ_TIMEOUT_SECS, .usec = 0 };
         std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch {};
 
         if (self.password != null and self.password.?.len > 0) {
@@ -241,9 +242,11 @@ pub const HelperConnection = struct {
 
     /// Read one newline-delimited response from the stream.
     /// Returns error.ReadTimeout if SO_RCVTIMEO fires (EAGAIN/WouldBlock).
-    /// Returns error.ConnectionFailed for connection loss, including EOF before
-    /// the newline (an incomplete response). Returns error.ResponseTooLarge past
-    /// max_response. Every error path drops the connection.
+    /// Returns error.AmbiguousReply for any other connection loss, including
+    /// EOF before the newline: the request was delivered and the agent may
+    /// have run it, so the caller must not replay it. Returns
+    /// error.ResponseTooLarge past max_response. Every error path drops the
+    /// connection.
     fn readResponse(self: *HelperConnection, stream: std.net.Stream) ![]u8 {
         var response: std.ArrayList(u8) = .empty;
         defer response.deinit(self.allocator);
@@ -254,11 +257,13 @@ pub const HelperConnection = struct {
                 self.disconnect();
                 // Distinguish SO_RCVTIMEO timeout from real connection loss
                 if (err == error.WouldBlock) return error.ReadTimeout;
-                return error.ConnectionFailed;
+                return error.AmbiguousReply;
             };
             if (n == 0) {
                 self.disconnect();
-                return error.ConnectionFailed;
+                // EOF before the newline: an incomplete reply to a delivered
+                // request. The command may have run; never replay it.
+                return error.AmbiguousReply;
             }
 
             const nl = std.mem.indexOfScalar(u8, buf[0..n], '\n');
@@ -274,56 +279,78 @@ pub const HelperConnection = struct {
     }
 
     /// Send a JSON request and return the response. Thread-safe.
-    /// On connection failure, retries once with a fresh connection.
-    /// On read timeout (SO_RCVTIMEO), does NOT retry — the helper is busy.
+    /// Retries once with a fresh connection only when the request was never
+    /// delivered (a connection failure before the write). Once the request is
+    /// on the wire it is never replayed: read timeout, send failure, EOF
+    /// mid-reply and oversized replies all mean the command may have run.
     pub fn call(self: *HelperConnection, request_json: []const u8) ![]u8 {
         return self.callWithTimeout(request_json, 0);
     }
 
-    /// Like call(), but temporarily sets SO_RCVTIMEO to `timeout_secs` before reading.
-    /// Pass 0 to use the default (30s set at connection time).
+    /// Like call(), but sets SO_RCVTIMEO to `timeout_secs` for this request.
+    /// Pass 0 to use the default (30s). The effective timeout is applied to
+    /// every request, so a pooled socket never keeps a previous call's value.
     pub fn callWithTimeout(self: *HelperConnection, request_json: []const u8, timeout_secs: u32) ![]u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        // First attempt: use existing or new connection
         const first_result = self.sendAndReceive(request_json, timeout_secs);
         if (first_result) |resp| return resp else |err| {
-            // Never retry on read timeout — the helper is busy processing
-            // the command we just sent. Reconnecting would be counterproductive.
-            if (err == error.ReadTimeout) {
-                log.warn("helper read timeout ({}s) — not retrying", .{if (timeout_secs > 0) timeout_secs else @as(u32, 30)});
-                return error.ReadTimeout;
+            switch (err) {
+                // The request never reached the socket: safe to retry on a
+                // fresh connection.
+                error.ConnectionFailed => {
+                    self.disconnect();
+                    return self.sendAndReceive(request_json, timeout_secs);
+                },
+                // The helper is busy processing the command we sent: a retry
+                // would run it twice.
+                error.ReadTimeout => {
+                    log.warn("helper read timeout ({}s) — not retrying", .{effectiveReadTimeoutSecs(timeout_secs)});
+                    return error.ReadTimeout;
+                },
+                // The command ran; repeating it would produce the same
+                // oversized reply.
+                error.ResponseTooLarge => return error.ResponseTooLarge,
+                // Delivered, outcome unknown (send failure or incomplete
+                // reply): the command may have run, so it is never replayed.
+                error.AmbiguousSend, error.AmbiguousReply => return err,
+                else => return err,
             }
-            // The command ran; repeating it would produce the same oversized reply.
-            if (err == error.ResponseTooLarge) return error.ResponseTooLarge;
         }
-
-        // Retry once with fresh connection (genuine connection loss only)
-        self.disconnect();
-        return self.sendAndReceive(request_json, timeout_secs);
     }
 
     fn sendAndReceive(self: *HelperConnection, request_json: []const u8, timeout_secs: u32) ![]u8 {
         const stream = try self.ensureConnected();
 
-        // Override SO_RCVTIMEO if caller specified a custom timeout
-        if (timeout_secs > 0) {
-            self.setReadTimeout(timeout_secs);
-        }
+        // Always apply the effective read timeout for this request: a
+        // previous call's override must not persist on the pooled socket,
+        // and a default call must not inherit a longer one.
+        self.setReadTimeout(effectiveReadTimeoutSecs(timeout_secs));
 
         stream.writeAll(request_json) catch {
             self.disconnect();
-            return error.ConnectionFailed;
+            // The bytes may have reached the agent before the socket died.
+            return error.AmbiguousSend;
         };
         stream.writeAll("\n") catch {
             self.disconnect();
-            return error.ConnectionFailed;
+            return error.AmbiguousSend;
         };
 
         return self.readResponse(stream);
     }
 };
+
+/// Default SO_RCVTIMEO applied when a call does not request a custom one.
+pub const DEFAULT_READ_TIMEOUT_SECS: u32 = 30;
+
+/// Effective SO_RCVTIMEO for a request: the caller's override when set,
+/// otherwise the default. Applied per request so a pooled socket never
+/// keeps a previous call's timeout.
+pub fn effectiveReadTimeoutSecs(requested_secs: u32) u32 {
+    return if (requested_secs > 0) requested_secs else DEFAULT_READ_TIMEOUT_SECS;
+}
 
 /// Legacy connect-per-request call (convenience wrapper).
 /// Creates a temporary connection, sends one request, returns the response.
@@ -393,4 +420,64 @@ test "oversized helper response fails the call and never desyncs the next one" {
     try std.testing.expectEqualStrings("{\"ok\":1}", resp);
     // The oversized call was not retried: the second connection saw only the second request.
     try std.testing.expectEqualStrings("{\"command\":\"second\"}", agent.second_request[0..agent.second_len]);
+}
+
+const HalfReplyAgent = struct {
+    server: std.net.Server,
+    replayed: bool = false,
+
+    /// Accepts one connection, reads one request, writes a partial reply and
+    /// hangs up (EOF mid-line). Then watches the listener for up to 2s: a
+    /// second connection means the client replayed the command (a bug).
+    fn run(self: *HalfReplyAgent) !void {
+        var buf: [256]u8 = undefined;
+        const c1 = try self.server.accept();
+        defer c1.stream.close();
+        _ = try FakeAgent.readLine(c1.stream, &buf);
+        try c1.stream.writeAll("{\"partial\":");
+        // c1 closes here (defer): the client sees EOF before its newline.
+
+        const kq = try std.posix.kqueue();
+        defer std.posix.close(kq);
+        const ke = std.posix.Kevent{
+            .ident = @intCast(self.server.stream.handle),
+            .filter = std.c.EVFILT.READ,
+            .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+            .fflags = 0,
+            .data = 0,
+            .udata = 0,
+        };
+        var events: [1]std.posix.Kevent = undefined;
+        const ts = std.posix.timespec{ .sec = 2, .nsec = 0 };
+        const n = try std.posix.kevent(kq, &[_]std.posix.Kevent{ke}, &events, &ts);
+        if (n > 0) {
+            self.replayed = true;
+            const c2 = try self.server.accept();
+            defer c2.stream.close();
+            var buf2: [256]u8 = undefined;
+            _ = FakeAgent.readLine(c2.stream, &buf2) catch {};
+            try c2.stream.writeAll("{\"ok\":1}\n");
+        }
+    }
+};
+
+test "a delivered request with an incomplete reply is never replayed" {
+    const allocator = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = HalfReplyAgent{ .server = try addr.listen(.{ .reuse_address = true }) };
+    defer agent.server.deinit();
+    const t = try std.Thread.spawn(.{}, HalfReplyAgent.run, .{&agent});
+
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", agent.server.listen_address.getPort(), null);
+    defer conn.deinit();
+
+    try std.testing.expectError(error.AmbiguousReply, conn.call("{\"command\":\"once\"}"));
+    t.join();
+    // No replay: the listener never saw a second connection.
+    try std.testing.expect(!agent.replayed);
+}
+
+test "effective read timeout always applies the default" {
+    try std.testing.expectEqual(@as(u32, 30), effectiveReadTimeoutSecs(0));
+    try std.testing.expectEqual(@as(u32, 465), effectiveReadTimeoutSecs(465));
 }
