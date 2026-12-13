@@ -16,6 +16,10 @@ pub var helper_connections: ?*HelperPool = null;
 var global_registry: ?*registry_mod.Registry = null;
 var global_allocator: std.mem.Allocator = undefined;
 
+/// Zig runs tests in parallel threads; tests that manipulate the globals
+/// above hold this mutex for their whole body and leave them clean.
+var tool_globals_mutex = std.Thread.Mutex{};
+
 pub const ConnectionPool = struct {
     entries: std.StringHashMap(rfb_client.Client),
     allocator: std.mem.Allocator,
@@ -3120,6 +3124,8 @@ fn freeTextResult(allocator: std.mem.Allocator, v: JsonValue) void {
 }
 
 test "helper move commits overlay estimate only on status ok" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
     const allocator = std.testing.allocator;
 
     var rfb_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
@@ -3195,6 +3201,11 @@ test "helper move commits overlay estimate only on status ok" {
     h_pool.deinit();
     rfb_thread.join();
     h_thread.join();
+
+    // Leave the module globals clean for the tests that run next.
+    connections = null;
+    helper_connections = null;
+    global_registry = null;
 }
 
 // ---- Calibration lifecycle regression tests ----
@@ -3232,6 +3243,11 @@ fn calTestText(result: JsonValue) []const u8 {
 }
 
 test "calibrate submit+commit survive per-call arena teardown" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    // No pool may exist: this test expects getClient to fail closed.
+    connections = null;
+    helper_connections = null;
     const a = std.testing.allocator;
     global_allocator = a;
     cal.setClientIdentity("calregress", "1.0");
@@ -3284,6 +3300,11 @@ test "calibrate submit+commit survive per-call arena teardown" {
 }
 
 test "calibrate refine round reads residuals before freeing them" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    // No pool may exist: this test expects getClient to fail closed.
+    connections = null;
+    helper_connections = null;
     const a = std.testing.allocator;
     global_allocator = a;
 
