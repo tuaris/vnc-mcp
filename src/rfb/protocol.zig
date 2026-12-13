@@ -188,8 +188,8 @@ pub const VncAuth = struct {
 
         // Encrypt both 8-byte halves
         var result: [16]u8 = undefined;
-        c.DES_ecb_encrypt(@constCast(@ptrCast(challenge[0..8])), @ptrCast(result[0..8]), &ks, c.DES_ENCRYPT);
-        c.DES_ecb_encrypt(@constCast(@ptrCast(challenge[8..16])), @ptrCast(result[8..16]), &ks, c.DES_ENCRYPT);
+        c.DES_ecb_encrypt(@ptrCast(@constCast(challenge[0..8])), @ptrCast(result[0..8]), &ks, c.DES_ENCRYPT);
+        c.DES_ecb_encrypt(@ptrCast(@constCast(challenge[8..16])), @ptrCast(result[8..16]), &ks, c.DES_ENCRYPT);
         return result;
     }
 

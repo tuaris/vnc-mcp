@@ -32,6 +32,14 @@ pub fn setClientIdentity(name: ?[]const u8, version: ?[]const u8) void {
     }
 }
 
+/// Test-only: release the first-initialize latch and clear the identity so
+/// unit tests do not leak it into later tests in the same process.
+pub fn resetClientIdentity() void {
+    identity_taken = false;
+    name_len = 0;
+    version_len = 0;
+}
+
 pub fn clientName() ?[]const u8 {
     return if (name_len > 0) name_buf[0..name_len] else null;
 }

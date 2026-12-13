@@ -11,9 +11,11 @@ pub const rfb = struct {
     pub const keysym = @import("rfb/keysym.zig");
 };
 pub const image = @import("image.zig");
+pub const helper = @import("helper.zig");
 pub const registry = registry_mod;
 pub const mcp = struct {
     pub const server = mcp_server;
+    pub const tools_module = tools;
 };
 
 test {
@@ -69,7 +71,10 @@ fn getConfigPath(allocator: std.mem.Allocator) ![]u8 {
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    defer _ = gpa.deinit();
+    // No defer for gpa.deinit(): the non-quiesced shutdown path below exits
+    // without unwinding, because a live detached worker is still using the
+    // allocator and the pools. Unwinding there would free shared state under
+    // the worker (use-after-free), so that path calls process::exit instead.
     const allocator = gpa.allocator();
 
     // Load config
@@ -77,20 +82,18 @@ pub fn main() !void {
         log.err("failed to determine config path: {}", .{err});
         std.process.exit(1);
     };
-    defer allocator.free(config_path);
+    // No defer: teardown is explicit and gated on quiescence below, so the
+    // non-quiesced exit path never frees anything under a live worker.
 
     var reg = registry_mod.Registry.load(allocator, config_path) catch |err| {
         log.err("failed to load config from {s}: {}", .{ config_path, err });
         std.process.exit(1);
     };
-    defer reg.deinit();
 
-    // Connection pools
+    // Connection pools. Teardown happens after the server loop returns and
+    // is gated on detached-worker quiescence below, so no defer here.
     var pool = tools.ConnectionPool.init(allocator);
-    defer pool.deinit();
-
     var helper_pool = tools.HelperPool.init(allocator);
-    defer helper_pool.deinit();
 
     // Wire up tools
     tools.setup(allocator, &reg, &pool, &helper_pool);
@@ -109,4 +112,19 @@ pub fn main() !void {
     };
 
     log.info("vnc-mcp-server shutting down", .{});
+
+    // A worker detached after the R6 timeout may still be running and using
+    // the registry and the pools. Wait briefly for those workers; if one
+    // refuses to stop, leak the shared state instead of freeing it under the
+    // worker (a leaked process beats a use-after-free). Exit without running
+    // the teardown below, which would free shared state under the worker.
+    if (!tools.quiesceDetachedWorkers(10 * std.time.ns_per_s)) {
+        log.warn("detached worker still running at shutdown; leaking connection state to avoid use-after-free", .{});
+        std.process.exit(0);
+    }
+    reg.deinit();
+    pool.deinit();
+    helper_pool.deinit();
+    allocator.free(config_path);
+    _ = gpa.deinit();
 }

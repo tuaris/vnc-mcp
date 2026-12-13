@@ -389,6 +389,98 @@
     }
   },
   {
+    "name": "vnc_browser_console",
+    "description": "Console messages, uncaught errors/promise rejections (with stacks), and page lifecycle events captured from the Firefox/Bloom tab through the devtools protocol. Capture starts at the first vnc_browser_* devtools call (current document's console output is replayed) and follows navigations. Pass since=<last_seq> to read only new entries. Requires WinMCP >= 0.9.0 and the browser launched with --start-debugger-server (see vnc_browser_devtools action=enable_profile).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "since": {"type": "integer", "description": "return entries with seq greater than this; default 0", "minimum": 0},
+        "limit": {"type": "integer", "description": "default 100", "minimum": 1, "maximum": 2000},
+        "level": {"type": "string", "description": "comma list, e.g. \"error,warn\""},
+        "source": {"type": "string", "description": "comma list of console, error, document, target"},
+        "text": {"type": "string", "description": "case-insensitive substring of message text or URL"},
+        "port": {"type": "integer", "description": "devtools server port; default 6000"},
+        "timeout_ms": {"type": "integer", "description": "default 15000", "minimum": 1000, "maximum": 120000},
+        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
+      }
+    }
+  },
+  {
+    "name": "vnc_browser_network",
+    "description": "Network requests captured from the browser tab through the devtools protocol: method, URL, cause, status, MIME, sizes, timing, security state. With seq (or resource_id) returns one request in detail: request/response headers, cookies, post data, timings, security info and the response body. Requests made before the first devtools call are not captured. Requires WinMCP >= 0.9.0.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "since": {"type": "integer", "description": "list requests with seq greater than this; default 0", "minimum": 0},
+        "limit": {"type": "integer", "description": "default 100", "minimum": 1, "maximum": 1000},
+        "url": {"type": "string", "description": "URL substring filter"},
+        "method": {"type": "string", "description": "comma list, e.g. \"POST,PUT\""},
+        "failed": {"type": "boolean", "description": "only status >= 400, blocked, or no status"},
+        "seq": {"type": "integer", "description": "detail for this request"},
+        "resource_id": {"type": "number", "description": "detail by resource_id instead of seq"},
+        "body": {"type": "boolean", "description": "include the response body in detail; default true"},
+        "body_max": {"type": "integer", "description": "body byte cap; default 262144", "minimum": 0, "maximum": 8388608},
+        "port": {"type": "integer", "description": "devtools server port; default 6000"},
+        "timeout_ms": {"type": "integer", "description": "per devtools request; default 15000", "minimum": 1000, "maximum": 120000},
+        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
+      }
+    }
+  },
+  {
+    "name": "vnc_browser_dom",
+    "description": "Query the live DOM of the browser tab with a CSS selector through the devtools inspector. Returns node summaries (tag, attributes, child count, inline text, displayed) with a unique CSS selector and XPath per node, and optionally the outerHTML of the first match. Read-only. Requires WinMCP >= 0.9.0.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "selector": {"type": "string"},
+        "all": {"type": "boolean", "description": "querySelectorAll; default false (first match only)"},
+        "limit": {"type": "integer", "description": "max nodes with all=true; default 20", "minimum": 1, "maximum": 200},
+        "selectors": {"type": "boolean", "description": "include unique selector and XPath; default true"},
+        "html": {"type": "boolean", "description": "include outerHTML of the first match"},
+        "html_max": {"type": "integer", "description": "outerHTML byte cap; default 65536", "minimum": 1024, "maximum": 8388608},
+        "port": {"type": "integer", "description": "devtools server port; default 6000"},
+        "timeout_ms": {"type": "integer", "description": "per devtools request; default 15000", "minimum": 1000, "maximum": 120000},
+        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
+      },
+      "required": ["selector"]
+    }
+  },
+  {
+    "name": "vnc_browser_devtools_eval",
+    "description": "Evaluate a JavaScript expression in the browser tab with the devtools console evaluator (console helpers like $() and $$() work). A returned Promise is awaited unless await=false. Returns value (primitives, full long strings), or grip plus a short text rendering for objects, or exception/exception_stack, or promise_rejected. Works while Marionette holds its connection; vnc_browser_eval remains the option for chrome-privileged JS. Requires WinMCP >= 0.9.0.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "expression": {"type": "string"},
+        "await": {"type": "boolean", "description": "await a returned Promise; default true"},
+        "port": {"type": "integer", "description": "devtools server port; default 6000"},
+        "timeout_ms": {"type": "integer", "description": "default 15000", "minimum": 1000, "maximum": 120000},
+        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
+      },
+      "required": ["expression"]
+    }
+  },
+  {
+    "name": "vnc_browser_devtools",
+    "description": "Control the agent's devtools protocol connection to Firefox/Bloom. action: state (default; connects, attaches to the selected tab, starts capture), tabs, select_tab (browser_id; clears capture), navigate (url, waits for load unless wait=false), back, forward, reload (bypass_cache), clear (empty capture buffers), disconnect, enable_profile (writes the devtools prefs into a profile's user.js by profile name or profile_path; takes effect on next launch with --start-debugger-server <port>). Responses carry session_established=true when the call (re)attached. Requires WinMCP >= 0.9.0.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {"type": "string", "enum": ["state", "tabs", "select_tab", "navigate", "back", "forward", "reload", "clear", "disconnect", "enable_profile"]},
+        "browser_id": {"type": "integer", "description": "select_tab target, from action=tabs"},
+        "url": {"type": "string", "description": "navigate target"},
+        "wait": {"type": "boolean", "description": "navigate waits for load; default true"},
+        "bypass_cache": {"type": "boolean", "description": "reload without cache"},
+        "profile": {"type": "string", "description": "enable_profile: profile name from profiles.ini"},
+        "profile_path": {"type": "string", "description": "enable_profile: profile directory"},
+        "profiles_ini": {"type": "string", "description": "enable_profile: profiles.ini path; default %APPDATA%\\Bloom\\Bloom\\profiles.ini"},
+        "port": {"type": "integer", "description": "devtools server port; default 6000"},
+        "timeout_ms": {"type": "integer", "description": "default 15000 (navigate 30000)", "minimum": 1000, "maximum": 120000},
+        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
+      }
+    }
+  },
+  {
     "name": "vnc_screen_info",
     "description": "Get monitor layout, resolution, and DPI. Requires the vnc-helper agent.",
     "inputSchema": {
