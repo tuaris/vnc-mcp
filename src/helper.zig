@@ -70,6 +70,13 @@ fn authenticate(stream: std.net.Stream, password: ?[]const u8) !void {
     }
 }
 
+/// Pre-send abort check: returns true when the call this request belongs to
+/// has been cancelled (for example by an R6 timeout that fired while the
+/// connection was still being established). Checked immediately before the
+/// request is written, so a cancelled call never delivers input after its
+/// timeout result.
+pub const AbortCheck = *const fn (?*anyopaque) bool;
+
 /// Persistent helper connection with auto-reconnect.
 /// Thread-safe: uses a mutex to serialize requests on the shared TCP stream.
 pub const HelperConnection = struct {
@@ -79,6 +86,9 @@ pub const HelperConnection = struct {
     password: ?[]const u8,
     stream: ?std.net.Stream = null,
     mutex: std.Thread.Mutex = .{},
+    /// Serializes socket close/replace against cancellation shutdowns so a
+    /// shutdown can never target a descriptor that was closed and reused.
+    stream_mutex: std.Thread.Mutex = .{},
     /// Largest accepted response line. A longer one fails the call and drops
     /// the connection, since its unread tail would desync the next response.
     max_response: usize = 32 * 1024 * 1024,
@@ -187,37 +197,50 @@ pub const HelperConnection = struct {
 
     /// Ensure we have a live TCP connection. Connect + auth if needed.
     fn ensureConnected(self: *HelperConnection) !std.net.Stream {
+        self.stream_mutex.lock();
         if (self.stream) |s| {
-            if (isSocketAlive(s.handle)) return s;
+            if (isSocketAlive(s.handle)) {
+                self.stream_mutex.unlock();
+                return s;
+            }
             log.info("stale helper socket detected, reconnecting", .{});
-            self.disconnect();
+            s.close();
+            self.stream = null;
         }
+        self.stream_mutex.unlock();
 
         const stream = connectWithTimeout(self.allocator, self.host, self.port, 5000) catch |err| {
             log.warn("helper connection to {s}:{d} failed: {}", .{ self.host, self.port, err });
             return error.ConnectionFailed;
         };
 
-        // Set a default read timeout — every request re-applies the
-        // effective timeout (see effectiveReadTimeoutSecs).
+        // Set a default read timeout: every request re-applies the effective
+        // timeout (see effectiveReadTimeoutSecs).
         const timeout = std.posix.timeval{ .sec = DEFAULT_READ_TIMEOUT_SECS, .usec = 0 };
         std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch {};
 
+        // Publish the stream before authenticating: a cancellation shutdown
+        // arriving mid-handshake must still be able to reach this socket.
+        self.stream_mutex.lock();
+        self.stream = stream;
+        self.stream_mutex.unlock();
+
         if (self.password != null and self.password.?.len > 0) {
             authenticate(stream, self.password) catch |err| {
-                stream.close();
+                self.disconnect();
                 log.warn("helper auth handshake failed: {}", .{err});
                 return error.AuthFailed;
             };
         }
 
         log.info("helper connected to {s}:{d}", .{ self.host, self.port });
-        self.stream = stream;
         return stream;
     }
 
     /// Adjust SO_RCVTIMEO on the live socket. Call after ensureConnected().
     fn setReadTimeout(self: *HelperConnection, seconds: u32) void {
+        self.stream_mutex.lock();
+        defer self.stream_mutex.unlock();
         if (self.stream) |s| {
             const tv = std.posix.timeval{ .sec = @intCast(seconds), .usec = 0 };
             std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
@@ -225,6 +248,8 @@ pub const HelperConnection = struct {
     }
 
     pub fn disconnect(self: *HelperConnection) void {
+        self.stream_mutex.lock();
+        defer self.stream_mutex.unlock();
         if (self.stream) |s| {
             s.close();
             self.stream = null;
@@ -232,9 +257,13 @@ pub const HelperConnection = struct {
     }
 
     /// Shutdown the read side of the socket without closing it.
-    /// This unblocks any thread blocked in recv() — it will see EOF (read returns 0).
+    /// This unblocks any thread blocked in recv(): it will see EOF (read returns 0).
     /// The socket is NOT closed here; the worker thread's error path will call disconnect().
+    /// Serialized against disconnect's close under stream_mutex so the
+    /// shutdown can never target a descriptor that was closed and reused.
     pub fn shutdown(self: *HelperConnection) void {
+        self.stream_mutex.lock();
+        defer self.stream_mutex.unlock();
         if (self.stream) |s| {
             std.posix.shutdown(s.handle, .recv) catch {};
         }
@@ -284,29 +313,38 @@ pub const HelperConnection = struct {
     /// on the wire it is never replayed: read timeout, send failure, EOF
     /// mid-reply and oversized replies all mean the command may have run.
     pub fn call(self: *HelperConnection, request_json: []const u8) ![]u8 {
-        return self.callWithTimeout(request_json, 0);
+        return self.callAbort(request_json, 0, null, null);
     }
 
     /// Like call(), but sets SO_RCVTIMEO to `timeout_secs` for this request.
     /// Pass 0 to use the default (30s). The effective timeout is applied to
     /// every request, so a pooled socket never keeps a previous call's value.
     pub fn callWithTimeout(self: *HelperConnection, request_json: []const u8, timeout_secs: u32) ![]u8 {
+        return self.callAbort(request_json, timeout_secs, null, null);
+    }
+
+    /// Like callWithTimeout(), with an optional pre-send abort check (see
+    /// AbortCheck). A call cancelled while the connection was being
+    /// established is failed with error.CallCancelled before the request is
+    /// written, including on the retry path, so it never delivers input
+    /// after its timeout result.
+    pub fn callAbort(self: *HelperConnection, request_json: []const u8, timeout_secs: u32, abort: ?AbortCheck, abort_ctx: ?*anyopaque) ![]u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        const first_result = self.sendAndReceive(request_json, timeout_secs);
+        const first_result = self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx);
         if (first_result) |resp| return resp else |err| {
             switch (err) {
                 // The request never reached the socket: safe to retry on a
                 // fresh connection.
                 error.ConnectionFailed => {
                     self.disconnect();
-                    return self.sendAndReceive(request_json, timeout_secs);
+                    return self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx);
                 },
                 // The helper is busy processing the command we sent: a retry
                 // would run it twice.
                 error.ReadTimeout => {
-                    log.warn("helper read timeout ({}s) — not retrying", .{effectiveReadTimeoutSecs(timeout_secs)});
+                    log.warn("helper read timeout ({}s): not retrying", .{effectiveReadTimeoutSecs(timeout_secs)});
                     return error.ReadTimeout;
                 },
                 // The command ran; repeating it would produce the same
@@ -315,18 +353,26 @@ pub const HelperConnection = struct {
                 // Delivered, outcome unknown (send failure or incomplete
                 // reply): the command may have run, so it is never replayed.
                 error.AmbiguousSend, error.AmbiguousReply => return err,
+                // The call was cancelled before the request was written.
+                error.CallCancelled => return err,
                 else => return err,
             }
         }
     }
 
-    fn sendAndReceive(self: *HelperConnection, request_json: []const u8, timeout_secs: u32) ![]u8 {
+    fn sendAndReceive(self: *HelperConnection, request_json: []const u8, timeout_secs: u32, abort: ?AbortCheck, abort_ctx: ?*anyopaque) ![]u8 {
         const stream = try self.ensureConnected();
 
         // Always apply the effective read timeout for this request: a
         // previous call's override must not persist on the pooled socket,
         // and a default call must not inherit a longer one.
         self.setReadTimeout(effectiveReadTimeoutSecs(timeout_secs));
+
+        // The call may have been cancelled while the connection was being
+        // established: fail before the request reaches the agent.
+        if (abort) |f| {
+            if (f(abort_ctx)) return error.CallCancelled;
+        }
 
         stream.writeAll(request_json) catch {
             self.disconnect();
@@ -410,13 +456,22 @@ test "oversized helper response fails the call and never desyncs the next one" {
     defer conn.deinit();
     conn.max_response = 64;
 
-    try std.testing.expectError(error.ResponseTooLarge, conn.call("{\"command\":\"first\"}"));
-    try std.testing.expect(conn.stream == null);
+    const first = conn.call("{\"command\":\"first\"}");
+    if (first) |resp| {
+        allocator.free(resp);
+    } else |_| {}
+    const stream_after_first = conn.stream;
 
-    const resp = try conn.call("{\"command\":\"second\"}");
-    defer allocator.free(resp);
+    const second = conn.call("{\"command\":\"second\"}");
+
+    // Join the agent before asserting: a failing expectation must not leak
+    // the agent thread.
     t.join();
 
+    try std.testing.expectError(error.ResponseTooLarge, first);
+    try std.testing.expect(stream_after_first == null);
+    const resp = try second;
+    defer allocator.free(resp);
     try std.testing.expectEqualStrings("{\"ok\":1}", resp);
     // The oversized call was not retried: the second connection saw only the second request.
     try std.testing.expectEqualStrings("{\"command\":\"second\"}", agent.second_request[0..agent.second_len]);
@@ -432,10 +487,12 @@ const HalfReplyAgent = struct {
     fn run(self: *HalfReplyAgent) !void {
         var buf: [256]u8 = undefined;
         const c1 = try self.server.accept();
-        defer c1.stream.close();
         _ = try FakeAgent.readLine(c1.stream, &buf);
         try c1.stream.writeAll("{\"partial\":");
-        // c1 closes here (defer): the client sees EOF before its newline.
+        // Deliver the EOF now, before the observation window opens: the
+        // client must handle the incomplete reply (and any replay it
+        // triggers) while the window is still open.
+        c1.stream.close();
 
         const kq = try std.posix.kqueue();
         defer std.posix.close(kq);
@@ -471,8 +528,14 @@ test "a delivered request with an incomplete reply is never replayed" {
     var conn = try HelperConnection.init(allocator, "127.0.0.1", agent.server.listen_address.getPort(), null);
     defer conn.deinit();
 
-    try std.testing.expectError(error.AmbiguousReply, conn.call("{\"command\":\"once\"}"));
+    // Join the agent before asserting: a failing expectation must not leak
+    // the agent thread.
+    const result = conn.call("{\"command\":\"once\"}");
+    if (result) |resp| {
+        allocator.free(resp);
+    } else |_| {}
     t.join();
+    try std.testing.expectError(error.AmbiguousReply, result);
     // No replay: the listener never saw a second connection.
     try std.testing.expect(!agent.replayed);
 }

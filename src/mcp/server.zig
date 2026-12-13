@@ -389,9 +389,12 @@ pub const McpServer = struct {
                     // The caller abandoned this call after the R6 timeout:
                     // we were detached, we own the context until it is freed
                     // here, and shutdown is waiting for us to stop using the
-                    // shared state.
-                    tools_mod.detachedWorkerFinished();
+                    // shared state. Destroy first (the context tears down the
+                    // arena, the cancellation record and every pool lease),
+                    // then publish completion, so quiesce can never return
+                    // while shared state is still in use.
                     ctx.destroy(b);
+                    tools_mod.detachedWorkerFinished();
                 }
             }
         }.run, .{ tool_ctx, handler, backing }) catch {

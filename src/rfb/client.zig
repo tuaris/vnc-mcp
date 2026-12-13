@@ -200,8 +200,18 @@ pub const Client = struct {
     /// Set by disconnect(); makes it idempotent. Callers can reach
     /// disconnect more than once (pool eviction of a client that dropped
     /// mid-stream, error paths, test teardown) and the stream close is not
-    /// repeatable (EBADF), so repeat calls no-op.
+    /// repeatable (EBADF), so repeat calls no-op. Guarded by stream_mutex.
     torn_down: bool = false,
+    /// Serializes the socket close (disconnect) against a cancellation
+    /// shutdown so a shutdown can never target a descriptor that was closed
+    /// and reused by another socket.
+    stream_mutex: std.Thread.Mutex = .{},
+    /// Connection-pool reference count, guarded by the pool's mutex: the
+    /// pool holds one reference for the map slot plus one per active request
+    /// lease. The client is destroyed when the last reference drops, so a
+    /// detached worker's pointer stays valid until its lease is released.
+    /// Zero for clients that never entered a pool.
+    pool_refs: u32 = 0,
     last_clipboard: ?[]u8 = null,
     /// Last cursor pseudo-encoding update; null until the server sends one.
     cursor: ?Cursor = null,
@@ -248,8 +258,17 @@ pub const Client = struct {
     }
 
     pub fn disconnect(self: *Client) void {
-        if (self.torn_down) return;
+        // Close the socket under stream_mutex so a concurrent cancellation
+        // shutdown can never fire at a descriptor that was closed and reused.
+        self.stream_mutex.lock();
+        if (self.torn_down) {
+            self.stream_mutex.unlock();
+            return;
+        }
         self.torn_down = true;
+        self.stream.close();
+        self.stream_mutex.unlock();
+
         if (self.framebuffer) |*fb| {
             fb.deinit();
             self.framebuffer = null;
@@ -263,15 +282,17 @@ pub const Client = struct {
             self.cursor = null;
         }
         self.pending_updates.deinit(self.allocator);
-        self.stream.close();
         self.connected = false;
     }
 
     /// Shut the socket down in both directions without tearing down client
     /// state. This unblocks a thread stuck in a stream read so a cancelled
     /// call can unwind; the connection stays marked connected and the next
-    /// use detects the dead socket and reconnects.
+    /// use detects the dead socket and reconnects. Serialized against
+    /// disconnect's close under stream_mutex.
     pub fn shutdown(self: *Client) void {
+        self.stream_mutex.lock();
+        defer self.stream_mutex.unlock();
         if (self.torn_down) return;
         std.posix.shutdown(self.stream.handle, .both) catch {};
     }
