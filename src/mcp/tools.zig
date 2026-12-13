@@ -351,9 +351,10 @@ pub const ConnectionPool = struct {
     fn reserveSlot(self: *ConnectionPool, ep: *const registry_mod.Endpoint, old: ?*rfb_client.Client) !*rfb_client.Client {
         const client = try self.allocator.create(rfb_client.Client);
         errdefer self.allocator.destroy(client);
-        // The -1 sentinel keeps shutdown and disconnect harmless (EBADF,
-        // ignored) until connectReserved publishes the real socket.
-        client.* = .{ .stream = .{ .handle = -1 }, .allocator = self.allocator };
+        // No socket yet: the reservation carries no stream at all (absence is
+        // explicit, so teardown never closes an invalid descriptor) until
+        // connectReserved publishes the connected one.
+        client.* = .{ .allocator = self.allocator };
         client.handshaking.store(true, .release);
         client.pool_refs = 1; // the map slot holds the first reference
         try self.entries.put(ep.id, client);
@@ -376,8 +377,10 @@ pub const ConnectionPool = struct {
     /// retireReservation without the lock; caller holds self.mutex.
     fn retireReservationLocked(self: *ConnectionPool, reserved: *rfb_client.Client) void {
         _ = self;
-        reserved.handshaking.store(false, .release);
-        reserved.connected.store(false, .release);
+        // Single synchronized transition: not handshaking, not connected,
+        // socket torn down, and marked shut down so a late publish or ready
+        // transition can never revive a reservation that failed to connect.
+        reserved.retire();
     }
 
     /// Connect and handshake a reserved client, outside the pool mutex. On
@@ -396,9 +399,10 @@ pub const ConnectionPool = struct {
 
         if (ep.password_file.len > 0) {
             password = registry_mod.Registry.readPassword(self.allocator, ep.password_file) catch |err| {
-                log.err("failed to read password for {s}: {}", .{ ep.id, err });
+                log.warn("failed to read password for {s}: {}", .{ ep.id, err });
                 self.retireReservation(reserved);
-                return error.AuthFailed;
+                // A cancellation that fired during the read owns the outcome.
+                return if (recordCancelled(cancel)) error.CallCancelled else error.AuthFailed;
             };
         }
 
@@ -409,21 +413,25 @@ pub const ConnectionPool = struct {
         // TCP connect outside the shared mutex: a blocked host must not
         // wedge acquisitions for every other endpoint.
         const fresh = rfb_client.Client.connect_socket(self.allocator, ep.host, ep.port) catch |err| {
-            log.err("connection failed for {s}: {}", .{ ep.id, err });
+            log.warn("connection failed for {s}: {}", .{ ep.id, err });
             self.retireReservation(reserved);
-            return err;
+            // A cancellation that fired during the connect owns the outcome.
+            return if (recordCancelled(cancel)) error.CallCancelled else err;
         };
 
         // Publish the live socket into the reservation before the handshake:
         // a cancellation shutdown arriving mid-handshake reaches it. The
-        // reservation is already leased and tracked by the caller, so the
-        // shutdown lands on this call's client.
-        self.mutex.lock();
-        reserved.stream = fresh.stream;
-        self.mutex.unlock();
+        // publication is a single synchronized transition (the client's
+        // stream_mutex): a cancellation that already shut the reservation
+        // down closes the fresh socket here instead of leaving it to linger,
+        // and the call fails. connect_socket always installs its socket.
+        if (!reserved.publishStream(fresh.stream.?)) {
+            self.retireReservation(reserved);
+            return error.CallCancelled;
+        }
 
-        // A cancellation that fired while the socket was being established
-        // may have shut down the sentinel fd instead of this one: close the
+        // A cancellation that latched while the socket was being established
+        // but whose shutdown has not reached the reservation yet: close the
         // live socket here so it does not linger, then fail the call.
         if (recordCancelled(cancel)) {
             reserved.disconnect();
@@ -433,10 +441,12 @@ pub const ConnectionPool = struct {
 
         // Handshake outside the mutex.
         reserved.start_handshake(pw_slice) catch |err| {
-            log.err("handshake failed for {s}: {}", .{ ep.id, err });
-            // start_handshake already tore the client down (socket closed).
+            log.warn("handshake failed for {s}: {}", .{ ep.id, err });
+            // start_handshake already tore the client down (socket closed);
+            // a cancellation that fired during the handshake owns the
+            // outcome, any other failure surfaces as-is.
             self.retireReservation(reserved);
-            return err;
+            return if (recordCancelled(cancel)) error.CallCancelled else err;
         };
         return reserved;
     }
@@ -3640,7 +3650,6 @@ const RfbHoldFixture = struct {
     count: usize,
     thread: ?std.Thread = null,
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     fn init(count: usize) !RfbHoldFixture {
         var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
@@ -3694,26 +3703,16 @@ const RfbHoldFixture = struct {
         }
         var i: usize = 0;
         while (i < held) : (i += 1) peers[i].close();
-        self.done.store(true, .release);
     }
 
-    /// Stop the accept loop, wait for it to exit (bounded), then close the
-    /// listener. Call after the test's pool is torn down. If the loop never
-    /// started, just close the listener; if it somehow outlives the wait
-    /// deadline, leave the thread rather than hang the suite (the loop's
-    /// own stages are bounded: poll interval plus the peer handshake's
-    /// RCVTIMEO).
+    /// Stop the accept loop and join it. Call after the test's pool is torn
+    /// down. The thread references the fixture (and the test's stack state),
+    /// so it must be gone before close() returns; its stages are bounded
+    /// (poll interval, the peer handshake's RCVTIMEO, the stop-responsive
+    /// hold loop), so the join always completes. If the loop never started,
+    /// just close the listener.
     fn close(self: *RfbHoldFixture) void {
         self.stop.store(true, .release);
-        if (self.thread == null) {
-            self.listener.deinit();
-            return;
-        }
-        const deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 10_000;
-        while (!self.done.load(.acquire)) {
-            if (@as(i64, @intCast(std.time.milliTimestamp())) >= deadline) return;
-            std.Thread.sleep(5 * std.time.ns_per_ms);
-        }
         if (self.thread) |t| t.join();
         self.listener.deinit();
     }
@@ -4359,29 +4358,49 @@ test "concurrent acquisition hands an endpoint to exactly one call" {
 
     var round: usize = 0;
     while (round < 2) : (round += 1) {
+        // Reset this round's cells: a stale outcome from the previous round
+        // would let the wait below pass before the new calls publish.
+        for (&outcomes) |*o| o.* = std.atomic.Value(u8).init(Outcome.pending);
         gate.store(false, .release);
         var threads: [NumCallers]std.Thread = undefined;
-        for (&threads, &outcomes) |*t, *o| {
-            t.* = try std.Thread.spawn(.{}, Caller, .{ o, &gate });
+        var spawned: usize = 0;
+        var round_err: ?anyerror = null;
+        while (spawned < NumCallers) : (spawned += 1) {
+            threads[spawned] = std.Thread.spawn(.{}, Caller, .{ &outcomes[spawned], &gate }) catch |err| {
+                round_err = err;
+                break;
+            };
         }
-        // Wait for every caller to publish its outcome (the winner holds
-        // its lease on the gate), then release it and join.
-        const deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 10_000;
-        var still_pending = true;
-        while (still_pending) {
-            still_pending = false;
-            for (outcomes) |o| {
-                if (o.load(.acquire) == Outcome.pending) still_pending = true;
+        if (round_err == null) {
+            // Wait for every caller to publish its outcome (the winner
+            // holds its lease on the gate).
+            const deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 10_000;
+            var still_pending = true;
+            while (still_pending) {
+                still_pending = false;
+                for (&outcomes) |*o| {
+                    if (o.load(.acquire) == Outcome.pending) still_pending = true;
+                }
+                if (@as(i64, @intCast(std.time.milliTimestamp())) >= deadline) {
+                    round_err = error.TestUnexpectedResult;
+                    break;
+                }
+                std.Thread.sleep(2 * std.time.ns_per_ms);
             }
-            if (@as(i64, @intCast(std.time.milliTimestamp())) >= deadline) return error.TestUnexpectedResult;
-            std.Thread.sleep(2 * std.time.ns_per_ms);
         }
+        // Release the winner's lease and join every spawned caller before
+        // anything else: the workers reference this test's stack state
+        // (outcomes, gate) and the pool globals, none of which outlive the
+        // test frame. This runs on every exit path, including a failed
+        // spawn and the deadline above.
         gate.store(true, .release);
-        for (threads) |t| t.join();
+        var i: usize = 0;
+        while (i < spawned) : (i += 1) threads[i].join();
+        if (round_err) |err| return err;
 
         var acquired: usize = 0;
         var busy: usize = 0;
-        for (outcomes) |o| {
+        for (&outcomes) |*o| {
             switch (o.load(.acquire)) {
                 Outcome.acquired => acquired += 1,
                 Outcome.busy => busy += 1,
@@ -4398,6 +4417,357 @@ test "concurrent acquisition hands an endpoint to exactly one call" {
     helper_connections = null;
     global_registry = null;
     // fx.close() (deferred, runs last) closes the retained peer.
+}
+
+test "failed connects retire reservations without an invalid descriptor" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    // A port nothing listens on: the connect is refused.
+    var dead_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var dead_listener = try dead_addr.listen(.{});
+    const dead_port = dead_listener.listen_address.getPort();
+    dead_listener.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[" ++
+            "{{\"id\":\"refused\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}," ++
+            "{{\"id\":\"pwfile\",\"host\":\"127.0.0.1\",\"port\":{d},\"password_file\":\"/nonexistent/vnc-pass\"}}" ++
+            "]}}",
+        .{ dead_port, dead_port },
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    errdefer pool.deinit();
+    errdefer h_pool.deinit();
+    setup(allocator, &reg, &pool, &h_pool);
+    errdefer {
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    var cancel = CallCancel{};
+
+    // TCP refusal: the reservation retires with no socket installed. The
+    // old placeholder carried fd -1, which pool shutdown then closed - and
+    // closing an invalid descriptor is unreachable in Zig 0.15.2, i.e. a
+    // crash instead of an error.
+    const ep_refused = reg.getById("refused") orelse return error.TestUnexpectedResult;
+    try std.testing.expectError(error.ConnectionFailed, pool.acquire(ep_refused, &cancel));
+    try std.testing.expect(!pool.isConnected(ep_refused.id));
+
+    // Password-file failure: the same clean retirement, before any connect.
+    const ep_pwfile = reg.getById("pwfile") orelse return error.TestUnexpectedResult;
+    try std.testing.expectError(error.AuthFailed, pool.acquire(ep_pwfile, &cancel));
+    try std.testing.expect(!pool.isConnected(ep_pwfile.id));
+
+    // The retired reservations hold no descriptor: releasing the leases and
+    // tearing the pool down must not close an invalid fd.
+    cancel.deinit();
+    pool.deinit();
+    h_pool.deinit();
+    connections = null;
+    helper_connections = null;
+    global_registry = null;
+}
+
+test "cancelled-before-connect acquisition never opens a socket" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    // A counting listener: every connect the pool makes shows up here.
+    var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{});
+    const Counter = struct {
+        server: std.net.Server,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        accepts: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.server.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch break;
+                if (rc == 0) continue;
+                const conn = self.server.accept() catch break;
+                _ = self.accepts.fetchAdd(1, .acq_rel);
+                conn.stream.close();
+            }
+        }
+    };
+    var counter = Counter{ .server = listener };
+    const tc = try std.Thread.spawn(.{}, Counter.run, .{&counter});
+    defer {
+        counter.stop.store(true, .release);
+        tc.join();
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var reg = try poolTestRegistry(allocator, &tmp, listener.listen_address.getPort());
+    defer reg.deinit();
+
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    errdefer pool.deinit();
+    errdefer h_pool.deinit();
+    setup(allocator, &reg, &pool, &h_pool);
+    errdefer {
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    // Latch before the call: acquisition must fail closed without ever
+    // connecting, and the reservation must retire cleanly.
+    var cancel = CallCancel{};
+    cancel.shutdownAll();
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    try std.testing.expectError(error.CallCancelled, pool.acquire(ep, &cancel));
+    try std.testing.expect(!pool.isConnected(ep.id));
+    try std.testing.expectEqual(@as(usize, 0), counter.accepts.load(.acquire));
+
+    cancel.deinit();
+    pool.deinit();
+    h_pool.deinit();
+    connections = null;
+    helper_connections = null;
+    global_registry = null;
+}
+
+test "cancellation during the RFB handshake retires the reservation" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    // A server that sends its version, reads the client's, then stalls:
+    // the client blocks waiting for security types that never arrive.
+    const StallServer = struct {
+        listener: std.net.Server,
+        thread: ?std.Thread = null,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        client_version_read: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(self: *@This()) void {
+            const conn = self.listener.accept() catch return;
+            conn.stream.writeAll("RFB 003.008\n") catch {
+                conn.stream.close();
+                return;
+            };
+            var ver: [12]u8 = undefined;
+            readExactStreamT(conn.stream, &ver) catch {
+                conn.stream.close();
+                return;
+            };
+            self.client_version_read.store(true, .release);
+            while (!self.stop.load(.acquire)) {
+                std.Thread.sleep(5 * std.time.ns_per_ms);
+            }
+            conn.stream.close();
+        }
+    };
+    var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{});
+    var stall = StallServer{ .listener = listener };
+    stall.thread = try std.Thread.spawn(.{}, StallServer.run, .{&stall});
+    errdefer {
+        stall.stop.store(true, .release);
+        stall.thread.?.join();
+        listener.deinit();
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var reg = try poolTestRegistry(allocator, &tmp, listener.listen_address.getPort());
+    defer reg.deinit();
+
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    errdefer pool.deinit();
+    errdefer h_pool.deinit();
+    setup(allocator, &reg, &pool, &h_pool);
+    errdefer {
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    var cancel = CallCancel{};
+
+    // The worker acquires: connect, publish, then block mid-handshake.
+    const worker = struct {
+        fn run(p: *ConnectionPool, e: *const registry_mod.Endpoint, c: *CallCancel, out: *std.atomic.Value(i32)) void {
+            if (p.acquire(e, c)) |_| {
+                out.store(999, .release); // acquired: the test fails below
+            } else |err| {
+                out.store(@intFromError(err), .release);
+            }
+        }
+    }.run;
+    var result = std.atomic.Value(i32).init(-1);
+    const tw = try std.Thread.spawn(.{}, worker, .{ &pool, ep, &cancel, &result });
+
+    // Wait until the client is blocked in the handshake, then cancel: the
+    // shutdown unblocks the pending read and the call must fail as
+    // cancelled, never as a healthy-looking connection.
+    var stalled_ok = true;
+    const stall_deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 10_000;
+    while (!stall.client_version_read.load(.acquire)) {
+        if (@as(i64, @intCast(std.time.milliTimestamp())) >= stall_deadline) {
+            stalled_ok = false;
+            break;
+        }
+        std.Thread.sleep(2 * std.time.ns_per_ms);
+    }
+    cancel.shutdownAll();
+    tw.join();
+    cancel.deinit();
+
+    try std.testing.expect(stalled_ok);
+    try std.testing.expectEqual(@intFromError(error.CallCancelled), result.load(.acquire));
+    try std.testing.expect(!pool.isConnected(ep.id));
+
+    stall.stop.store(true, .release);
+    stall.thread.?.join();
+    listener.deinit();
+    pool.deinit();
+    h_pool.deinit();
+    connections = null;
+    helper_connections = null;
+    global_registry = null;
+}
+
+test "helper publication recheck rejects a cancellation armed during connect" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    // Agent: accept one connection and hold the auth challenge (send
+    // nothing). A client that reaches authenticate blocks here; a call
+    // cancelled in the connect window must never get there.
+    var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var l = try addr.listen(.{ .reuse_address = true });
+    defer l.deinit();
+    const Agent = struct {
+        server: std.net.Server,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        eof: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(self: *@This()) void {
+            const conn = self.server.accept() catch return;
+            // Bounded reads: a client that never closes cannot wedge the
+            // test's join on stop.
+            const tv = std.posix.timeval{ .sec = 1, .usec = 0 };
+            std.posix.setsockopt(conn.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+            var buf: [64]u8 = undefined;
+            while (!self.stop.load(.acquire)) {
+                const n = conn.stream.read(&buf) catch continue;
+                if (n == 0) {
+                    self.eof.store(true, .release);
+                    return;
+                }
+            }
+            conn.stream.close();
+        }
+    };
+    var agent = Agent{ .server = l };
+    const ta = try std.Thread.spawn(.{}, Agent.run, .{&agent});
+    defer {
+        agent.stop.store(true, .release);
+        ta.join();
+    }
+
+    // The gate arms the cancellation exactly inside the connect window:
+    // the first two abort checks (call entry, pre-connect) pass; the
+    // publication recheck parks until the test sets the latch, so the
+    // cancellation provably lands after the last pre-connect check.
+    const Gate = struct {
+        calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        parked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn check(ctx: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            const n = self.calls.fetchAdd(1, .acq_rel);
+            if (n < 2) return false;
+            self.parked.store(true, .release);
+            while (!self.release.load(.acquire)) {
+                std.Thread.sleep(1 * std.time.ns_per_ms);
+            }
+            return self.cancelled.load(.acquire);
+        }
+    };
+    var gate = Gate{};
+
+    var conn = try helper.HelperConnection.init(allocator, "127.0.0.1", l.listen_address.getPort(), "secret");
+    defer conn.deinit();
+
+    const WorkerResult = struct {
+        const pending: u8 = 0;
+        const cancelled: u8 = 1;
+        const other: u8 = 2;
+    };
+    var result = std.atomic.Value(u8).init(WorkerResult.pending);
+    const worker = struct {
+        fn run(c: *helper.HelperConnection, g: *Gate, out: *std.atomic.Value(u8)) void {
+            const r = c.callAbort("{\"cmd\":\"ping\"}", 0, Gate.check, @ptrCast(g));
+            if (r) |_| {
+                out.store(WorkerResult.other, .release);
+            } else |err| {
+                out.store(if (err == error.CallCancelled) WorkerResult.cancelled else WorkerResult.other, .release);
+            }
+        }
+    }.run;
+    const tw = try std.Thread.spawn(.{}, worker, .{ &conn, &gate, &result });
+
+    // The worker parks in the publication recheck with the socket live.
+    // If the recheck is missing, the worker goes straight into blocking
+    // authentication and never parks: shut the connection down to unblock
+    // it, join, and fail the test instead of hanging.
+    const park_deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 5_000;
+    while (!gate.parked.load(.acquire)) {
+        if (@as(i64, @intCast(std.time.milliTimestamp())) >= park_deadline) {
+            conn.shutdown();
+            tw.join();
+            return error.TestUnexpectedResult;
+        }
+        std.Thread.sleep(2 * std.time.ns_per_ms);
+    }
+    gate.cancelled.store(true, .release);
+    gate.release.store(true, .release);
+    tw.join();
+
+    // The call fails as cancelled: the recheck caught the latch and the
+    // just-published socket was closed instead of entering authentication.
+    try std.testing.expectEqual(@as(u8, WorkerResult.cancelled), result.load(.acquire));
+    const eof_deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 5_000;
+    while (!agent.eof.load(.acquire)) {
+        if (@as(i64, @intCast(std.time.milliTimestamp())) >= eof_deadline) {
+            return error.TestUnexpectedResult;
+        }
+        std.Thread.sleep(5 * std.time.ns_per_ms);
+    }
 }
 
 test "dead leased client is replaced and freed by its last release" {
@@ -4709,6 +5079,15 @@ fn poolTestRegistry(a: std.mem.Allocator, tmp: *std.testing.TmpDir, rfb_port: u1
     );
     defer a.free(cfg);
     try tmp.dir.writeFile(.{ .sub_path = "endpoints.json", .data = cfg });
+    const path = try tmp.dir.realpathAlloc(a, "endpoints.json");
+    defer a.free(path);
+    return registry_mod.Registry.load(a, path);
+}
+
+/// Registry loaded from an explicit endpoints JSON (tests that need more
+/// than the default single endpoint).
+fn poolTestRegistryJson(a: std.mem.Allocator, tmp: *std.testing.TmpDir, json: []const u8) !registry_mod.Registry {
+    try tmp.dir.writeFile(.{ .sub_path = "endpoints.json", .data = json });
     const path = try tmp.dir.realpathAlloc(a, "endpoints.json");
     defer a.free(path);
     return registry_mod.Registry.load(a, path);

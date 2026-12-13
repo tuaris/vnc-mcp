@@ -211,7 +211,10 @@ pub const HelperConnection = struct {
     }
 
     /// Ensure we have a live TCP connection. Connect + auth if needed.
-    fn ensureConnected(self: *HelperConnection) !std.net.Stream {
+    /// `abort`/`abort_ctx` are the calling call's cancellation check (see
+    /// AbortCheck): a cancellation that fires while the connection is being
+    /// established must not leave the call entering blocking authentication.
+    fn ensureConnected(self: *HelperConnection, abort: ?AbortCheck, abort_ctx: ?*anyopaque) !std.net.Stream {
         self.stream_mutex.lock();
         if (self.stream) |s| {
             if (isSocketAlive(s.handle)) {
@@ -245,6 +248,21 @@ pub const HelperConnection = struct {
         if (self.active_owner.load(.acquire) != null) self.tx_generation = self.stream_generation;
         self.stream_mutex.unlock();
 
+        // Publication recheck: a cancellation that fired before this socket
+        // was published was invisible to shutdownForCall (there was no
+        // stream to shut down, and the transaction's generation snapshot
+        // predates this publication), so recheck the latch here, before the
+        // blocking authentication below. Without it the call would enter
+        // authenticate on a socket its call no longer owns and hold the
+        // connection's request mutex for the full read timeout. The socket
+        // is closed and un-published so it does not linger.
+        if (abort) |f| {
+            if (f(abort_ctx)) {
+                self.closePublished(stream);
+                return error.CallCancelled;
+            }
+        }
+
         if (self.password != null and self.password.?.len > 0) {
             authenticate(stream, self.password) catch |err| {
                 self.disconnect();
@@ -255,6 +273,22 @@ pub const HelperConnection = struct {
 
         log.info("helper connected to {s}:{d}", .{ self.host, self.port });
         return stream;
+    }
+
+    /// Close and un-publish a socket that was just published: the call it
+    /// was published for turned out to be cancelled (see the publication
+    /// recheck in ensureConnected). Serialized with shutdownForCall and
+    /// disconnect under stream_mutex so a shutdown can never target a
+    /// descriptor that was closed and reused.
+    fn closePublished(self: *HelperConnection, stream: std.net.Stream) void {
+        self.stream_mutex.lock();
+        defer self.stream_mutex.unlock();
+        if (self.stream) |s| {
+            if (s.handle == stream.handle) {
+                s.close();
+                self.stream = null;
+            }
+        }
     }
 
     /// Adjust SO_RCVTIMEO on the live socket. Call after ensureConnected().
@@ -432,7 +466,7 @@ pub const HelperConnection = struct {
             if (f(abort_ctx)) return error.CallCancelled;
         }
 
-        const stream = try self.ensureConnected();
+        const stream = try self.ensureConnected(abort, abort_ctx);
 
         // Always apply the effective read timeout for this request: a
         // previous call's override must not persist on the pooled socket,

@@ -188,7 +188,14 @@ pub const Cursor = struct {
 };
 
 pub const Client = struct {
-    stream: std.net.Stream,
+    /// The live socket, or null while the client is a reservation that has
+    /// not connected yet. Absence is represented explicitly: a retired or
+    /// pre-connect client must never carry an invalid descriptor, because
+    /// closing or shutting one down is not a catchable error (Zig 0.15.2
+    /// treats EBADF from close/shutdown as unreachable). Written once by
+    /// publishStream before the client is used; teardown never rewrites it,
+    /// so the owning call's I/O path cannot race a concurrent write.
+    stream: ?std.net.Stream = null,
     server_name: [256]u8 = undefined,
     server_name_len: usize = 0,
     framebuffer: ?Framebuffer = null,
@@ -205,6 +212,12 @@ pub const Client = struct {
     /// healthy nor dead: the pool must not replace or hand it out while the
     /// handshake runs (it is cancellable — shutdown reaches its socket).
     handshaking: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set by shutdown() (cancellation) under stream_mutex: the socket was
+    /// shut down or the client retired. Persistent, unlike connected: a
+    /// handshake completing after a cancellation must not mark the client
+    /// ready (markReady refuses), so a cancelled call can never leave a
+    /// healthy-looking client with a dead socket.
+    shut_down: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set by disconnect(); makes it idempotent. Callers can reach
     /// disconnect more than once (pool eviction of a client that dropped
     /// mid-stream, error paths, test teardown) and the stream close is not
@@ -276,11 +289,60 @@ pub const Client = struct {
     /// Run the RFB handshake on a client from connect_socket and mark it
     /// connected. On any failure the client is torn down (socket closed)
     /// and the error returned; the handshaking flag is cleared either way.
+    /// The ready transition is synchronized (markReady): a cancellation
+    /// that shut the client down during the handshake fails the call with
+    /// error.OperationAborted instead of marking a dead client healthy.
     pub fn start_handshake(self: *Client, password: ?[]const u8) ClientError!void {
         errdefer self.disconnect();
         try self.handshake(password);
-        self.handshaking.store(false, .release);
+        if (!self.markReady()) {
+            self.disconnect();
+            return error.OperationAborted;
+        }
+    }
+
+    /// Publish a freshly connected socket into a reservation. Synchronized
+    /// with cancellation and retirement under stream_mutex: a client that
+    /// was already shut down or torn down is never handed a live socket,
+    /// the fresh one is closed here and false is returned, so the caller
+    /// fails the call instead of handshaking on a socket a cancellation
+    /// has passed.
+    pub fn publishStream(self: *Client, stream: std.net.Stream) bool {
+        self.stream_mutex.lock();
+        defer self.stream_mutex.unlock();
+        if (self.torn_down or self.shut_down.load(.acquire)) {
+            stream.close();
+            return false;
+        }
+        self.stream = stream;
+        return true;
+    }
+
+    /// Transition a handshaking client to ready. The single synchronization
+    /// point between handshake completion, a cancellation shutdown and
+    /// disconnect: a client that was shut down or torn down mid-handshake
+    /// is never marked ready, and connected/handshaking move together so
+    /// no reader ever sees a half-transitioned state.
+    pub fn markReady(self: *Client) bool {
+        self.stream_mutex.lock();
+        defer self.stream_mutex.unlock();
+        if (self.torn_down or self.shut_down.load(.acquire)) return false;
         self.connected.store(true, .release);
+        self.handshaking.store(false, .release);
+        return true;
+    }
+
+    /// Retire a reservation whose connect or handshake failed: no longer
+    /// handshaking or connected, socket torn down, and marked shut down so
+    /// a late publish or ready transition can never revive it. The object
+    /// stays allocated (cancellation records and leases may still
+    /// reference it); the pool destroys it when the last reference drops.
+    pub fn retire(self: *Client) void {
+        self.stream_mutex.lock();
+        self.handshaking.store(false, .release);
+        self.shut_down.store(true, .release);
+        self.stream_mutex.unlock();
+        self.disconnect();
     }
 
     pub fn connect(allocator: std.mem.Allocator, host: []const u8, port: u16, password: ?[]const u8) ClientError!Client {
@@ -292,13 +354,16 @@ pub const Client = struct {
     pub fn disconnect(self: *Client) void {
         // Close the socket under stream_mutex so a concurrent cancellation
         // shutdown can never fire at a descriptor that was closed and reused.
+        // The stream is optional: a reservation that never connected, or a
+        // client already torn down, has nothing to close (closing an invalid
+        // descriptor is not a catchable error).
         self.stream_mutex.lock();
         if (self.torn_down) {
             self.stream_mutex.unlock();
             return;
         }
         self.torn_down = true;
-        self.stream.close();
+        if (self.stream) |s| s.close();
         self.stream_mutex.unlock();
 
         if (self.framebuffer) |*fb| {
@@ -327,14 +392,16 @@ pub const Client = struct {
         self.stream_mutex.lock();
         defer self.stream_mutex.unlock();
         if (self.torn_down) return;
-        std.posix.shutdown(self.stream.handle, .both) catch {};
+        self.shut_down.store(true, .release);
+        if (self.stream) |s| std.posix.shutdown(s.handle, .both) catch {};
         self.connected.store(false, .release);
     }
 
     pub fn readExact(self: *Client, buf: []u8) ClientError!void {
+        const s = self.stream orelse return error.Disconnected;
         var total: usize = 0;
         while (total < buf.len) {
-            const n = self.stream.read(buf[total..]) catch |err| {
+            const n = s.read(buf[total..]) catch |err| {
                 log.err("read error: {}", .{err});
                 self.connected.store(false, .release);
                 return error.Disconnected;
@@ -348,7 +415,8 @@ pub const Client = struct {
     }
 
     fn writeAll(self: *Client, data: []const u8) ClientError!void {
-        self.stream.writeAll(data) catch {
+        const s = self.stream orelse return error.Disconnected;
+        s.writeAll(data) catch {
             self.connected.store(false, .release);
             return error.Disconnected;
         };
@@ -686,11 +754,12 @@ pub const Client = struct {
     /// Returns true if data is available, false on timeout or error.
     pub fn waitForData(self: *Client, timeout_ms: u32) bool {
         const EV_EOF: u16 = 0x8000;
+        const s = self.stream orelse return false;
         const kq = std.posix.kqueue() catch return false;
         defer std.posix.close(kq);
 
         var changelist = [_]std.posix.Kevent{.{
-            .ident = @intCast(self.stream.handle),
+            .ident = @intCast(s.handle),
             .filter = std.c.EVFILT.READ,
             .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
             .fflags = 0,
@@ -1379,4 +1448,93 @@ test "cursor rect beyond the payload budget drops the connection" {
 
     try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
     try std.testing.expect(!conn.client.connected.load(.acquire));
+}
+
+test "client state transitions are cancellation-safe" {
+    // The pool's reservation lifecycle (reserve -> publish -> ready, with
+    // cancellation and retirement interleaved) must never leave a client
+    // that looks healthy with a dead socket, or carry an invalid descriptor
+    // into close/shutdown. Each scenario uses a real loopback socket pair;
+    // the kernel completes the handshake into the accept backlog, so one
+    // thread suffices.
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+
+    const pair = struct {
+        fn one(l: *std.net.Server) !struct { c: std.net.Stream, s: std.net.Stream } {
+            const c = try std.net.tcpConnectToAddress(l.listen_address);
+            const a = try l.accept();
+            return .{ .c = c, .s = a.stream };
+        }
+    }.one;
+
+    // Happy path: publish installs the socket, ready marks it healthy.
+    {
+        const p = try pair(&listener);
+        defer p.s.close();
+        var client = Client{ .allocator = std.testing.allocator };
+        client.handshaking.store(true, .release);
+        try std.testing.expect(client.publishStream(p.c));
+        try std.testing.expect(client.markReady());
+        try std.testing.expect(client.connected.load(.acquire));
+        try std.testing.expect(!client.handshaking.load(.acquire));
+        client.disconnect();
+    }
+
+    // Cancellation before publication: the fresh socket is never installed
+    // (and is closed, not leaked), and a late ready transition fails.
+    {
+        const p = try pair(&listener);
+        defer p.s.close();
+        var client = Client{ .allocator = std.testing.allocator };
+        client.handshaking.store(true, .release);
+        client.shutdown();
+        try std.testing.expect(!client.publishStream(p.c));
+        try std.testing.expect(!client.markReady());
+        try std.testing.expect(!client.connected.load(.acquire));
+        // The rejected socket was closed by publishStream: the server end
+        // sees EOF, not a silent hang.
+        const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
+        std.posix.setsockopt(p.s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        var buf: [16]u8 = undefined;
+        const n = p.s.read(&buf) catch return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 0), n);
+        client.disconnect();
+    }
+
+    // Cancellation at the end of the handshake (the race a plain
+    // connected.store after the last successful read would lose): the
+    // client must not be marked ready over a shut-down socket.
+    {
+        const p = try pair(&listener);
+        defer p.s.close();
+        var client = Client{ .allocator = std.testing.allocator };
+        client.handshaking.store(true, .release);
+        try std.testing.expect(client.publishStream(p.c));
+        client.shutdown();
+        try std.testing.expect(!client.markReady());
+        try std.testing.expect(!client.connected.load(.acquire));
+        client.disconnect();
+    }
+
+    // Retirement: a failed reservation stops being handshaking, tears the
+    // socket down, and refuses any later publish or ready transition.
+    // Repeated disconnect is harmless (the close is not repeatable).
+    {
+        const p = try pair(&listener);
+        defer p.s.close();
+        var client = Client{ .allocator = std.testing.allocator };
+        client.handshaking.store(true, .release);
+        try std.testing.expect(client.publishStream(p.c));
+        client.retire();
+        try std.testing.expect(!client.handshaking.load(.acquire));
+        try std.testing.expect(!client.connected.load(.acquire));
+        try std.testing.expect(client.shut_down.load(.acquire));
+        client.disconnect(); // torn down by retire: no-op, no double close
+        const p2 = try pair(&listener);
+        defer p2.s.close();
+        try std.testing.expect(!client.publishStream(p2.c));
+        try std.testing.expect(!client.markReady());
+    }
 }
