@@ -4641,46 +4641,73 @@ test "cancellation during a delayed credential read never connects" {
     }
 
     // The writer rendezvouses with the blocked reader, then waits for the
-    // go signal before delivering the credential and closing the FIFO.
+    // go signal before delivering the credential and closing the FIFO. If
+    // the rendezvous window passes without a reader, the writer rescues a
+    // late one instead of exiting: a worker that reaches the credential
+    // open after the timeout must still be released, or the join wedges.
+    // The worker sets done on every exit path, so the rescue always ends
+    // when the worker does.
     const Writer = struct {
         path: [:0]const u8,
         rendezvous: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         go: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        worker_done: *std.atomic.Value(bool),
 
         fn run(self: *@This()) void {
             // Retry a non-blocking open: a WRONLY open of a FIFO succeeds
             // while a reader is present (or pending on it), and a failed
-            // open returns at once, keeping the loop observable to go on
-            // every path. A worker that never reaches the credential read
-            // must not be able to wedge the join. The raw std.c.open keeps
-            // the ENXIO/ENOENT retries quiet: std.posix.open maps unmapped
-            // errnos through unexpected-errno tracing.
-            const open_deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 12_000;
+            // open returns at once, keeping every loop observable to go
+            // and worker_done. The raw std.c.open keeps the ENXIO/ENOENT
+            // retries quiet: std.posix.open maps unmapped errnos through
+            // unexpected-errno tracing.
+            const phase1_deadline = @as(i64, @intCast(std.time.milliTimestamp())) + 10_000;
             var fd: std.posix.fd_t = undefined;
             var opened = false;
-            while (!self.go.load(.acquire)) {
+            while (!self.go.load(.acquire) and !self.worker_done.load(.acquire)) {
                 const rc = std.c.open(self.path, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(std.c.mode_t, 0));
                 if (rc >= 0) {
                     fd = @intCast(rc);
                     opened = true;
                     break;
                 }
-                if (@as(i64, @intCast(std.time.milliTimestamp())) >= open_deadline) return;
+                if (@as(i64, @intCast(std.time.milliTimestamp())) >= phase1_deadline) break;
                 std.Thread.sleep(1 * std.time.ns_per_ms);
             }
-            if (!opened) return;
-            self.rendezvous.store(true, .release);
-            // Hold the open until go so the reader stays blocked on the
-            // credential until the test releases it.
-            while (!self.go.load(.acquire)) {
+            if (opened) {
+                self.rendezvous.store(true, .release);
+                // Hold the open until go so the reader stays blocked on
+                // the credential until the test releases it.
+                while (!self.go.load(.acquire) and !self.worker_done.load(.acquire)) {
+                    std.Thread.sleep(1 * std.time.ns_per_ms);
+                }
+                _ = std.posix.write(fd, "secret\n") catch {};
+                std.posix.close(fd);
+                return;
+            }
+            // Rescue: the rendezvous window passed without a reader (or go
+            // arrived first). Wait for the latched release, then complete
+            // any credential read the worker starts later, so a late open
+            // can never wedge the join.
+            while (!self.go.load(.acquire) and !self.worker_done.load(.acquire)) {
                 std.Thread.sleep(1 * std.time.ns_per_ms);
             }
-            _ = std.posix.write(fd, "secret\n") catch {};
-            std.posix.close(fd);
+            if (self.worker_done.load(.acquire)) return;
+            while (true) {
+                const rc = std.c.open(self.path, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(std.c.mode_t, 0));
+                if (rc >= 0) {
+                    fd = @intCast(rc);
+                    _ = std.posix.write(fd, "secret\n") catch {};
+                    std.posix.close(fd);
+                    return;
+                }
+                if (self.worker_done.load(.acquire)) return;
+                std.Thread.sleep(1 * std.time.ns_per_ms);
+            }
         }
     };
+    var worker_done = std.atomic.Value(bool).init(false);
     const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
-    var writer = Writer{ .path = fifo_path };
+    var writer = Writer{ .path = fifo_path, .worker_done = &worker_done };
     const twr = try std.Thread.spawn(.{}, Writer.run, .{&writer});
     var writer_joined = false;
     defer {
@@ -4694,7 +4721,8 @@ test "cancellation during a delayed credential read never connects" {
     var cancel_live = true;
     defer if (cancel_live) cancel.deinit();
     const worker = struct {
-        fn run(p: *ConnectionPool, e: *const registry_mod.Endpoint, c: *CallCancel, out: *std.atomic.Value(i32)) void {
+        fn run(p: *ConnectionPool, e: *const registry_mod.Endpoint, c: *CallCancel, out: *std.atomic.Value(i32), done: *std.atomic.Value(bool)) void {
+            defer done.store(true, .release);
             if (p.acquire(e, c)) |_| {
                 out.store(999, .release); // acquired: the test fails below
             } else |err| {
@@ -4703,7 +4731,10 @@ test "cancellation during a delayed credential read never connects" {
         }
     }.run;
     var result = std.atomic.Value(i32).init(-1);
-    const twk = try std.Thread.spawn(.{}, worker, .{ &pool, ep, &cancel, &result });
+    const twk = std.Thread.spawn(.{}, worker, .{ &pool, ep, &cancel, &result, &worker_done }) catch |err| {
+        worker_done.store(true, .release); // no worker will reach the read
+        return err;
+    };
 
     // Wait for the rendezvous: the worker is now blocked in the credential
     // read, past the pre-connect check.
