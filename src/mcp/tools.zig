@@ -1,4 +1,6 @@
 const std = @import("std");
+const monotonic = @import("../monotonic.zig");
+const io_deadline = @import("../io_deadline.zig");
 const rfb_client = @import("../rfb/client.zig");
 const protocol_mod = @import("../rfb/protocol.zig");
 const keysym = @import("../rfb/keysym.zig");
@@ -32,26 +34,32 @@ pub const CallCancel = struct {
     /// handshake (when there is no socket to shut down yet) can never
     /// connect, register and send input after its timeout result.
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Absolute monotonic tool-budget deadline in nanoseconds (0 = none).
+    /// The server sets this before its hard timeout so multi-step input
+    /// tools stop between steps and return a partial outcome instead of
+    /// losing progress to a generic timeout.
+    deadline_ns: u64 = 0,
 
     pub fn isCancelled(self: *CallCancel) bool {
         return self.cancelled.load(.acquire);
     }
 
-    /// Shut down every tracked socket (best effort, idempotent). Safe to
-    /// call while the worker is still using the connections: shutdown only
-    /// unblocks their I/O; closing happens on the worker's error path.
-    /// Latches cancellation first: anything this call acquires afterwards
-    /// fails closed instead of delivering input late. Helper connections are
-    /// pooled and shared between calls, so their shutdown is bound to this
-    /// call's transaction (shutdownForCall): a socket another call is
-    /// mid-request on is left alone. RFB clients are lease-exclusive, so a
-    /// tracked one belongs to this call and is shut down directly.
+    /// Cancel every tracked connection (best effort, idempotent). Safe to
+    /// call while the worker is still using them: cancellation latches
+    /// first, so anything this call acquires afterwards fails closed instead
+    /// of delivering input late. Helper connections are pooled and shared
+    /// between calls, so their shutdown is bound to this call's transaction
+    /// (shutdownForCall): a socket another call is mid-request on is left
+    /// alone. RFB clients are lease-exclusive; requestCancel stops new
+    /// normal input immediately while a stateful worker keeps a bounded,
+    /// release-only cleanup window on its still-framed socket before the
+    /// stream is retired. Non-stateful RFB work is shut down directly.
     pub fn shutdownAll(self: *CallCancel) void {
         self.cancelled.store(true, .release);
         self.mutex.lock();
         defer self.mutex.unlock();
         for (self.helpers.items) |c| c.shutdownForCall(@ptrCast(self));
-        for (self.rfbs.items) |c| c.shutdown();
+        for (self.rfbs.items) |c| c.requestCancel();
     }
 
     /// Release every pool lease this call took and free the record. Called
@@ -74,10 +82,110 @@ pub fn beginCallTracking(cancel: ?*CallCancel) void {
     tls_cancel = cancel;
 }
 
-/// True when the tool call running on this thread has been cancelled.
+/// True when the tool call running on this thread has been cancelled or its
+/// absolute monotonic deadline has expired.
 fn callCancelled() bool {
     const c = tls_cancel orelse return false;
-    return c.isCancelled();
+    if (c.isCancelled()) return true;
+    return c.deadline_ns != 0 and monotonic.nowNs() >= c.deadline_ns;
+}
+
+fn nowNs() u64 {
+    return monotonic.nowNs();
+}
+
+fn deadlineExpired(deadline_ns: u64) bool {
+    return deadline_ns != 0 and monotonic.nowNs() >= deadline_ns;
+}
+
+/// Hard deadline for a bounded multi-step tool call: the server-provided
+/// budget when present, otherwise a local default. Multi-step input tools
+/// check this before each helper request so confirmed work is returned
+/// before the server's hard timeout.
+fn toolDeadlineNs(default_budget_ns: u64) u64 {
+    if (tls_cancel) |c| {
+        if (c.deadline_ns != 0) return c.deadline_ns;
+    }
+    return nowNs() + default_budget_ns;
+}
+
+fn deadlineRemainingNs(deadline_ns: u64) u64 {
+    const now = nowNs();
+    return if (deadline_ns > now) deadline_ns - now else 0;
+}
+
+/// Helper receive timeout in whole seconds that expires before the tool
+/// deadline. Null means less than one second remains; callers must not start
+/// new helper work.
+fn helperTimeoutForDeadline(deadline_ns: u64) ?u32 {
+    const secs = deadlineRemainingNs(deadline_ns) / std.time.ns_per_s;
+    if (secs == 0) return null;
+    return @intCast(@min(secs, @as(u64, helper.DEFAULT_READ_TIMEOUT_SECS)));
+}
+
+const multi_step_budget_ns: u64 = 55 * std.time.ns_per_s;
+const rfb_click_pacing_ns: u64 = 50 * std.time.ns_per_ms;
+const rfb_wheel_pacing_ns: u64 = 20 * std.time.ns_per_ms;
+const rfb_stateful_reserve_ns: u64 = 100 * std.time.ns_per_ms;
+
+/// Tracks keys whose down event was accepted on the RFB wire. Releases are
+/// attempted in reverse order on normal completion or bounded cleanup grace
+/// on any error path; cleanup failure retires the client stream.
+const RfbKeyTracker = struct {
+    client: *rfb_client.Client,
+    down: [8]u32 = undefined,
+    down_count: usize = 0,
+
+    fn press(self: *RfbKeyTracker, key_code: u32) !void {
+        try self.client.sendKeyEvent(key_code, true);
+        if (self.down_count < self.down.len) {
+            self.down[self.down_count] = key_code;
+            self.down_count += 1;
+        }
+    }
+
+    fn release(self: *RfbKeyTracker, key_code: u32) !void {
+        try self.client.sendKeyEvent(key_code, false);
+        var i = self.down_count;
+        while (i > 0) {
+            i -= 1;
+            if (self.down[i] == key_code) {
+                var j = i;
+                while (j + 1 < self.down_count) : (j += 1) self.down[j] = self.down[j + 1];
+                self.down_count -= 1;
+                break;
+            }
+        }
+    }
+
+    fn cleanup(self: *RfbKeyTracker) bool {
+        var all_ok = true;
+        var i = self.down_count;
+        while (i > 0) {
+            i -= 1;
+            self.client.sendKeyReleaseCleanup(self.down[i]) catch {
+                all_ok = false;
+            };
+        }
+        self.down_count = 0;
+        // A latched cancellation retires the stream even after successful
+        // releases so the cancelled generation is never handed out again.
+        if (!all_ok or self.client.isCancelRequested()) self.client.retire();
+        return all_ok;
+    }
+};
+
+fn rfbPreInputExpired(deadline_ns: u64) bool {
+    return deadlineRemainingNs(deadline_ns) <= rfb_stateful_reserve_ns or callCancelled();
+}
+
+fn rfbPointerReleaseCleanup(client: *rfb_client.Client, x: u16, y: u16) bool {
+    client.sendPointerReleaseCleanup(x, y) catch {
+        client.retire();
+        return false;
+    };
+    if (client.isCancelRequested()) client.retire();
+    return true;
 }
 
 /// True when the given cancellation record (if any) has latched. Pool code
@@ -85,7 +193,8 @@ fn callCancelled() bool {
 /// thread-local state.
 fn recordCancelled(cancel: ?*CallCancel) bool {
     const c = cancel orelse return false;
-    return c.isCancelled();
+    if (c.isCancelled()) return true;
+    return c.deadline_ns != 0 and monotonic.nowNs() >= c.deadline_ns;
 }
 
 /// Pre-send abort check handed to the helper transport (see
@@ -261,7 +370,12 @@ pub const ConnectionPool = struct {
     /// the lease back instead of stranding it.
     pub fn acquire(self: *ConnectionPool, ep: *const registry_mod.Endpoint, cancel: ?*CallCancel) !*rfb_client.Client {
         if (!ep.vncEnabled()) return error.VncNotConfigured;
+        if (recordCancelled(cancel)) return error.CallCancelled;
         self.mutex.lock();
+        if (recordCancelled(cancel)) {
+            self.mutex.unlock();
+            return error.CallCancelled;
+        }
         if (self.entries.getPtr(ep.id)) |slot| {
             const client = slot.*;
             if (client.handshaking.load(.acquire)) {
@@ -292,6 +406,7 @@ pub const ConnectionPool = struct {
                     self.mutex.unlock();
                     return error.OutOfMemory;
                 };
+                client.setReadDeadline(if (cancel) |c| c.deadline_ns else 0);
                 self.mutex.unlock();
                 return client;
             }
@@ -397,13 +512,17 @@ pub const ConnectionPool = struct {
         // Read password if configured
         var password: ?[]u8 = null;
         defer if (password) |pw| self.allocator.free(pw);
+        const deadline_ns: u64 = if (cancel) |c| c.deadline_ns else 0;
 
         if (ep.password_file.len > 0) {
-            password = registry_mod.Registry.readPassword(self.allocator, ep.password_file) catch |err| {
+            password = (if (deadline_ns != 0)
+                registry_mod.Registry.readPasswordDeadline(self.allocator, ep.password_file, deadline_ns)
+            else
+                registry_mod.Registry.readPassword(self.allocator, ep.password_file)) catch |err| {
                 log.warn("failed to read password for {s}: {}", .{ ep.id, err });
                 self.retireReservation(reserved);
-                // A cancellation that fired during the read owns the outcome.
-                return if (recordCancelled(cancel)) error.CallCancelled else error.AuthFailed;
+                if (recordCancelled(cancel) or err == error.ReadTimeout) return error.CallCancelled;
+                return error.AuthFailed;
             };
             // The credential read can block (slow storage, a named-pipe
             // fixture): recheck the latch before the blocking connect so a
@@ -421,10 +540,14 @@ pub const ConnectionPool = struct {
 
         // TCP connect outside the shared mutex: a blocked host must not
         // wedge acquisitions for every other endpoint.
-        const fresh = rfb_client.Client.connect_socket(self.allocator, ep.host, ep.port) catch |err| {
+        const fresh = if (deadline_ns != 0)
+            rfb_client.Client.connect_socket_deadline(self.allocator, ep.host, ep.port, deadline_ns)
+        else
+            rfb_client.Client.connect_socket(self.allocator, ep.host, ep.port);
+        const fresh_client = fresh catch |err| {
             log.warn("connection failed for {s}: {}", .{ ep.id, err });
             self.retireReservation(reserved);
-            // A cancellation that fired during the connect owns the outcome.
+            // A cancellation/deadline that fired during the connect owns the outcome.
             return if (recordCancelled(cancel)) error.CallCancelled else err;
         };
 
@@ -434,7 +557,8 @@ pub const ConnectionPool = struct {
         // stream_mutex): a cancellation that already shut the reservation
         // down closes the fresh socket here instead of leaving it to linger,
         // and the call fails. connect_socket always installs its socket.
-        if (!reserved.publishStream(fresh.stream.?)) {
+        reserved.read_deadline_ns = deadline_ns;
+        if (!reserved.publishStream(fresh_client.stream.?)) {
             self.retireReservation(reserved);
             return error.CallCancelled;
         }
@@ -554,18 +678,50 @@ fn noteExternalPointerMove(arguments: ?JsonValue, x: u16, y: u16) void {
     pool.notePointerEstimate(ep, x, y);
 }
 
-/// True when a WinMCP reply reports command success. WinMCP answers
-/// {"status":"ok",...} on success and {"status":"error",...} on the same
-/// connection when it rejects a command; a reply that does not parse or
-/// lacks status="ok" is unusable and must not count as success.
-fn helperStatusOk(allocator: std.mem.Allocator, resp: []const u8) bool {
+/// Classification of a WinMCP reply. Only an explicit status=error with the
+/// exact "Unknown command: <requested>" message is safe for fallback; any
+/// malformed or nonconforming reply leaves a mutating command's outcome
+/// unknown.
+const HelperReplyClass = enum { ok, rejected, unknown_command, invalid };
+
+fn helperClassifyParsedReply(root: std.json.ObjectMap, command: []const u8) HelperReplyClass {
+    const status = if (root.get("status")) |s| (if (s == .string) s.string else null) else null;
+    if (status == null) return .invalid;
+    if (std.mem.eql(u8, status.?, "ok")) return .ok;
+    if (!std.mem.eql(u8, status.?, "error")) return .invalid;
+    const msg = if (root.get("message")) |m| (if (m == .string) m.string else null) else null;
+    if (msg == null) return .invalid;
+    const prefix = "Unknown command: ";
+    if (std.mem.startsWith(u8, msg.?, prefix) and
+        std.mem.eql(u8, msg.?[prefix.len..], command))
+        return .unknown_command;
+    return .rejected;
+}
+
+fn helperClassifyReply(allocator: std.mem.Allocator, resp: []const u8, command: []const u8) HelperReplyClass {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp, .{
+        .ignore_unknown_fields = true,
+    }) catch return .invalid;
+    defer parsed.deinit();
+    const root = if (parsed.value == .object) parsed.value.object else return .invalid;
+    return helperClassifyParsedReply(root, command);
+}
+
+/// True when a WinMCP screenshot error is specifically about cursor
+/// composition (legacy DLL without the export, rotated output, or cursor
+/// scope/shape failure). Other capture errors must not trigger a raw retry.
+fn helperCursorComposeRejected(allocator: std.mem.Allocator, resp: []const u8) bool {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp, .{
         .ignore_unknown_fields = true,
     }) catch return false;
     defer parsed.deinit();
     const root = if (parsed.value == .object) parsed.value.object else return false;
     const status = if (root.get("status")) |s| (if (s == .string) s.string else null) else null;
-    return status != null and std.mem.eql(u8, status.?, "ok");
+    if (status == null or !std.mem.eql(u8, status.?, "error")) return false;
+    const msg = if (root.get("message")) |m| (if (m == .string) m.string else null) else null;
+    if (msg == null) return false;
+    return std.mem.eql(u8, msg.?, "Requested cursor mode requires native DLL cursor support") or
+        std.mem.eql(u8, msg.?, "Cursor capture request failed (DPI scope, rotation, or pointer shape error)");
 }
 
 fn getBoolFlag(obj: std.json.ObjectMap, key: []const u8, default: bool) bool {
@@ -610,8 +766,8 @@ pub const ResourceContent = struct {
 pub fn readResource(allocator: std.mem.Allocator, uri: []const u8) !ResourceContent {
     // vnc://screenshot or vnc://screenshot/{endpoint}
     if (std.mem.startsWith(u8, uri, "vnc://screenshot")) {
-        // Prefer agent DXGI capture; fall back to RFB framebuffer (agent
-        // absent/error or black-frame guard).
+        // Prefer agent DXGI capture; fall back to RFB framebuffer when the
+        // agent is absent or its capture response is unusable.
         if (tryAgentScreenshotResource(allocator)) |agent_res| {
             return agent_res;
         }
@@ -640,41 +796,10 @@ pub fn readResource(allocator: std.mem.Allocator, uri: []const u8) !ResourceCont
 }
 
 fn tryAgentScreenshotResource(allocator: std.mem.Allocator) ?ResourceContent {
-    const params = std.fmt.allocPrint(allocator, "\"quality\":90", .{}) catch return null;
-    defer allocator.free(params);
-
-    const response = callHelper(allocator, null, "screenshot", params) catch return null;
-
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{
-        .ignore_unknown_fields = true,
-    }) catch return null;
-    defer parsed.deinit();
-
-    const root = if (parsed.value == .object) parsed.value.object else return null;
-    const status = if (root.get("status")) |s| (if (s == .string) s.string else null) else null;
-    if (status == null or !std.mem.eql(u8, status.?, "ok")) return null;
-
-    const data = if (root.get("data")) |d| (if (d == .object) d.object else null) else null;
-    if (data == null) return null;
-
-    const content_b64_ref = if (data.?.get("content")) |c| (if (c == .string) c.string else null) else null;
-    if (content_b64_ref == null) return null;
-    if (isSuspiciouslyBlack(content_b64_ref.?)) return null;
-
-    // Copy base64 content out of the parse arena (freed by deferred parsed.deinit)
-    const content_b64 = allocator.dupe(u8, content_b64_ref.?) catch return null;
-
-    var res_w: i64 = if (data.?.get("width")) |w| (if (w == .integer) w.integer else 0) else 0;
-    var res_h: i64 = if (data.?.get("height")) |h| (if (h == .integer) h.integer else 0) else 0;
-
-    if (res_w <= 0 or res_h <= 0) {
-        getScreenDims(allocator, null, &res_w, &res_h);
-    }
-
-    const meta = std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture)", .{ res_w, res_h }) catch return null;
-
+    const shot = fetchAgentScreenshot(allocator, null, 90) orelse return null;
+    const meta = std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture)", .{ shot.width, shot.height }) catch return null;
     return ResourceContent{
-        .blob = content_b64,
+        .blob = shot.content_b64,
         .mime_type = "image/jpeg",
         .meta_text = meta,
     };
@@ -738,6 +863,22 @@ fn imageContent(allocator: std.mem.Allocator, jpeg_data: []const u8) !JsonValue 
 }
 
 /// Main tool dispatch — called by MCP server
+/// Test support: serialize access to the package globals and clear them
+/// after an external test tears down its registry and pools.
+pub fn lockTestGlobals() void {
+    tool_globals_mutex.lock();
+}
+
+pub fn unlockTestGlobals() void {
+    tool_globals_mutex.unlock();
+}
+
+pub fn clearTestGlobals() void {
+    connections = null;
+    helper_connections = null;
+    global_registry = null;
+}
+
 pub fn handleTool(allocator: std.mem.Allocator, name: []const u8, arguments: ?JsonValue) anyerror!JsonValue {
     if (std.mem.eql(u8, name, "vnc_screenshot")) {
         return toolScreenshot(allocator, arguments);
@@ -867,8 +1008,7 @@ fn toolScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
     }
 
     // Prefer the WinMCP agent's DXGI capture; fall back to RFB framebuffer
-    // when the agent is absent, errors, or returns a black frame (DXGI
-    // session-state pathology guard).
+    // when the agent is absent or its capture response is unusable.
     if (tryAgentScreenshot(allocator, arguments, quality)) |agent_result| {
         return agent_result;
     }
@@ -1046,23 +1186,14 @@ fn toolCaptureBurst(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
 
 /// Try to capture a screenshot via the WinMCP agent's native DXGI backend.
 /// Returns null if the agent is unavailable, has no DLL, or the response
-/// can't be parsed — the caller should fall back to VNC framebuffer.
-/// Heuristic guard for the DXGI session-state pathology: an all-black
-/// 1918×968 JPEG at q≤90 is a few KB, a real desktop never under 32KB.
-/// False positives (legit dark screens) merely fall back to RFB, which
-/// returns the same pixels — never a wrong image.
-fn isSuspiciouslyBlack(content_b64: []const u8) bool {
-    const decoded_len = content_b64.len * 3 / 4;
-    return decoded_len < 32768;
-}
+/// cannot be parsed — the caller should fall back to VNC framebuffer.
+const AgentScreenshotData = struct {
+    content_b64: []u8,
+    width: i64,
+    height: i64,
+};
 
-fn tryAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8) ?JsonValue {
-    const params = std.fmt.allocPrint(allocator, "\"quality\":{d}", .{quality}) catch return null;
-    defer allocator.free(params);
-
-    const response = callHelper(allocator, arguments, "screenshot", params) catch return null;
-    // response is allocator-owned, not freed here (same pattern as other tools)
-
+fn parseAgentScreenshotResponse(allocator: std.mem.Allocator, arguments: ?JsonValue, response: []const u8, deadline_ns: ?u64) ?AgentScreenshotData {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{
         .ignore_unknown_fields = true,
     }) catch return null;
@@ -1076,26 +1207,79 @@ fn tryAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quali
     if (data == null) return null;
 
     const content_b64_ref = if (data.?.get("content")) |c| (if (c == .string) c.string else null) else null;
-    if (content_b64_ref == null) return null;
-    if (isSuspiciouslyBlack(content_b64_ref.?)) return null;
+    if (content_b64_ref == null or content_b64_ref.?.len == 0) return null;
 
-    // Copy base64 content out of the parse arena (freed by deferred parsed.deinit)
     const content_b64 = allocator.dupe(u8, content_b64_ref.?) catch return null;
 
     // Get resolution from agent response (w/h may be 0 for full-screen)
     var res_w: i64 = if (data.?.get("width")) |w| (if (w == .integer) w.integer else 0) else 0;
     var res_h: i64 = if (data.?.get("height")) |h| (if (h == .integer) h.integer else 0) else 0;
 
-    // If agent reported 0×0 (full-screen capture), get actual dims from screen_info
+    // If agent reported 0×0 (full-screen capture), look up actual dims from
+    // screen_info within the same call budget; if the lookup cannot finish
+    // in time, retain the image with unknown (0x0) dimensions.
     if (res_w <= 0 or res_h <= 0) {
-        getScreenDims(allocator, arguments, &res_w, &res_h);
+        getScreenDimsDeadline(allocator, arguments, &res_w, &res_h, deadline_ns orelse 0);
     }
+
+    return AgentScreenshotData{
+        .content_b64 = content_b64,
+        .width = res_w,
+        .height = res_h,
+    };
+}
+
+const ScreenshotAttempt = union(enum) {
+    data: AgentScreenshotData,
+    cursor_rejected,
+    unavailable,
+};
+
+fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, cursor_mode: u8, timeout_secs: u32, deadline_ns: u64) ScreenshotAttempt {
+    const params = std.fmt.allocPrint(allocator, "\"quality\":{d},\"cursor\":{d}", .{ quality, cursor_mode }) catch return .unavailable;
+    defer allocator.free(params);
+
+    const response = callHelperWithDeadline(allocator, arguments, "screenshot", params, timeout_secs, deadline_ns) catch return .unavailable;
+    defer allocator.free(response);
+    if (cursor_mode == 1 and helperCursorComposeRejected(allocator, response)) return .cursor_rejected;
+    const data = parseAgentScreenshotResponse(allocator, arguments, response, if (deadline_ns != 0) deadline_ns else null) orelse return .unavailable;
+    return .{ .data = data };
+}
+
+fn fetchAgentScreenshotWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, deadline: ?u64) ?AgentScreenshotData {
+    const deadline_ns = deadline orelse 0;
+    const compose_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return null) else 0;
+    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, compose_timeout, deadline_ns)) {
+        .data => |shot| return shot,
+        .cursor_rejected => {
+            const raw_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return null) else 0;
+            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, raw_timeout, deadline_ns)) {
+                .data => |shot| return shot,
+                else => return null,
+            }
+        },
+        .unavailable => return null,
+    }
+}
+
+/// Capture through the WinMCP agent's native DXGI backend. Prefer cursor
+/// composition (cursor=1; older agents ignore unknown fields and return raw).
+/// If the agent explicitly rejects cursor composition (legacy native DLL,
+/// rotated output, or cursor scope/shape failure), retry the capture once in
+/// raw mode (cursor=0) before giving up; non-cursor capture errors are not
+/// retried. Returns null so callers can fall back to RFB.
+fn fetchAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8) ?AgentScreenshotData {
+    return fetchAgentScreenshotWithDeadline(allocator, arguments, quality, null);
+}
+
+fn tryAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8) ?JsonValue {
+    const shot = fetchAgentScreenshot(allocator, arguments, quality) orelse return null;
 
     // Build MCP image content with pre-encoded base64 JPEG
     const ep = getEndpoint(arguments) catch return null;
-    const cal_status = cal.statusLine(allocator, ep.id, @intCast(@max(0, @min(res_w, 65535))), @intCast(@max(0, @min(res_h, 65535))));
+    const cal_status = cal.statusLine(allocator, ep.id, @intCast(@max(0, @min(shot.width, 65535))), @intCast(@max(0, @min(shot.height, 65535))));
     defer allocator.free(cal_status);
-    const meta = std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture)\n{s}", .{ res_w, res_h, cal_status }) catch return null;
+    const meta = std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture)\n{s}", .{ shot.width, shot.height, cal_status }) catch return null;
 
     var content_arr = std.json.Array.init(allocator);
 
@@ -1106,7 +1290,7 @@ fn tryAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quali
 
     var img_item = std.json.ObjectMap.init(allocator);
     img_item.put("type", JsonValue{ .string = "image" }) catch return null;
-    img_item.put("data", JsonValue{ .string = content_b64 }) catch return null;
+    img_item.put("data", JsonValue{ .string = shot.content_b64 }) catch return null;
     img_item.put("mimeType", JsonValue{ .string = "image/jpeg" }) catch return null;
     content_arr.append(JsonValue{ .object = img_item }) catch return null;
 
@@ -1118,7 +1302,13 @@ fn tryAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quali
 /// Extract primary monitor dimensions from screen_info agent response.
 /// Response format: {"status":"ok","data":{"monitors":[{"x":0,"y":0,"w":1918,"h":968,"primary":true}],"dpi":96}}
 fn getScreenDims(allocator: std.mem.Allocator, arguments: ?JsonValue, w: *i64, h: *i64) void {
-    const si_resp = callHelper(allocator, arguments, "screen_info", null) catch return;
+    getScreenDimsDeadline(allocator, arguments, w, h, 0);
+}
+
+fn getScreenDimsDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, w: *i64, h: *i64, deadline_ns: u64) void {
+    const timeout_secs: u32 = if (deadline_ns != 0) (helperTimeoutForDeadline(deadline_ns) orelse return) else 0;
+    const si_resp = callHelperWithDeadline(allocator, arguments, "screen_info", null, timeout_secs, deadline_ns) catch return;
+    defer allocator.free(si_resp);
     const si_parsed = std.json.parseFromSlice(std.json.Value, allocator, si_resp, .{
         .ignore_unknown_fields = true,
     }) catch return;
@@ -1259,6 +1449,7 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
 
     const button_str = getString(args, "button") orelse "left";
     const double_click = getBool(args, "double");
+    const deadline = toolDeadlineNs(multi_step_budget_ns);
 
     // Provenance parameters — parsed but not acted on.
     // Their presence in the schema encourages the agent to validate
@@ -1273,16 +1464,21 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     var rejection: ?[]u8 = null;
     var unknown_err: ?anyerror = null;
     var agent_click = false;
-    {
-        const click_params = std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"button\":\"{s}\",\"double\":{s}", .{ x, y, button_str, if (double_click) @as([]const u8, "1") else @as([]const u8, "0") }) catch return error.OutOfMemory;
-        defer allocator.free(click_params);
-        switch (tryHelperInput(allocator, arguments, "mouse_click", click_params)) {
-            .confirmed => agent_click = true,
-            .rejected => |r| rejection = r,
-            .pre_send_failure => {},
-            .unknown => |e| unknown_err = e,
+    var rfb_click_client: ?*rfb_client.Client = null;
+    if (getEndpoint(arguments)) |ep| {
+        if (ep.helper_port != 0) {
+            if (helperTimeoutForDeadline(deadline)) |click_timeout| {
+                const click_params = std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"button\":\"{s}\",\"double\":{s}", .{ x, y, button_str, if (double_click) @as([]const u8, "1") else @as([]const u8, "0") }) catch return error.OutOfMemory;
+                defer allocator.free(click_params);
+                switch (tryHelperInputWithDeadline(allocator, arguments, "mouse_click", click_params, click_timeout, deadline)) {
+                    .confirmed => agent_click = true,
+                    .rejected => |r| rejection = r,
+                    .pre_send_failure => {},
+                    .unknown => |e| unknown_err = e,
+                }
+            }
         }
-    }
+    } else |_| {}
 
     if (unknown_err) |e| return helperErr(allocator, e);
 
@@ -1295,13 +1491,14 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         // Explicit rejection: the pointer never moved, so neither fall back
         // to RFB nor touch the overlay estimate.
         defer allocator.free(r);
-        return textContent(allocator, try std.fmt.allocPrint(
-            allocator,
-            "Helper rejected click: {s}",
-            .{r},
-        ));
+        const msg = try std.fmt.allocPrint(allocator, "Helper rejected click: {s}", .{r});
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
     } else {
         // Helper unreachable before send: fall back to VNC RFB pointer events
+        if (deadlineRemainingNs(deadline) == 0) {
+            return errorTextContent(allocator, "ERROR: click was not sent because the tool deadline expired before RFB fallback. No action was taken.");
+        }
         const button_mask: u8 = if (std.mem.eql(u8, button_str, "right"))
             4
         else if (std.mem.eql(u8, button_str, "middle"))
@@ -1309,33 +1506,136 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         else
             1;
 
-        const client = try getClient(arguments);
-
-        try client.sendPointerEvent(x, y, button_mask);
-        std.Thread.sleep(50 * std.time.ns_per_ms);
-        try client.sendPointerEvent(x, y, 0);
-
-        if (double_click) {
-            std.Thread.sleep(50 * std.time.ns_per_ms);
-            try client.sendPointerEvent(x, y, button_mask);
-            std.Thread.sleep(50 * std.time.ns_per_ms);
-            try client.sendPointerEvent(x, y, 0);
+        const client = getClient(arguments) catch |err| {
+            const msg = if (err == error.CallCancelled or deadlineRemainingNs(deadline) == 0)
+                try std.fmt.allocPrint(allocator, "ERROR: click was not sent because the tool deadline expired during RFB acquisition. No action was taken.", .{})
+            else
+                try std.fmt.allocPrint(allocator, "ERROR: click was not sent because RFB acquisition failed ({s}). No action was taken.", .{@errorName(err)});
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        };
+        if (deadlineRemainingNs(deadline) <= rfb_click_pacing_ns or callCancelled()) {
+            return errorTextContent(allocator, "ERROR: click was not sent because the tool deadline expired or the call was cancelled after RFB acquisition. No action was taken.");
         }
+        client.beginStatefulInput();
+        defer client.endStatefulInput();
+        client.sendPointerEvent(x, y, button_mask) catch |err| {
+            if (err == error.Timeout) {
+                return errorTextContent(allocator, "ERROR: click was not sent because the tool deadline expired while writing. No action was taken.");
+            }
+            if (err == error.OperationAborted or err == error.ConnectionFailed) {
+                client.retire();
+                return errorTextContent(allocator, "ERROR: click was not sent because the connection was cancelled or failed while writing. No action was taken.");
+            }
+            client.retire();
+            const msg = try std.fmt.allocPrint(allocator, "ERROR: RFB click input failed after acquisition ({s}); the click may or may not have been delivered. Verify the result before retrying.", .{@errorName(err)});
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        };
+        std.Thread.sleep(rfb_click_pacing_ns);
+        client.sendPointerReleaseCleanup(x, y) catch |err| {
+            client.retire();
+            const msg = try std.fmt.allocPrint(allocator, "ERROR: RFB click press was sent but its release failed ({s}); the button may still be held. Verify the result before retrying.", .{@errorName(err)});
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        };
+        if (double_click) {
+            if (deadlineRemainingNs(deadline) <= rfb_click_pacing_ns or callCancelled()) {
+                return errorTextContent(allocator, "ERROR: first RFB click completed; the second click was not sent because the tool deadline expired or the call was cancelled. Verify the result before retrying.");
+            }
+            std.Thread.sleep(rfb_click_pacing_ns);
+            if (deadlineRemainingNs(deadline) <= rfb_click_pacing_ns or callCancelled()) {
+                return errorTextContent(allocator, "ERROR: first RFB click completed; the second click was not sent because the tool deadline expired or the call was cancelled. Verify the result before retrying.");
+            }
+            client.sendPointerEvent(x, y, button_mask) catch |err| {
+                if (err == error.Timeout) {
+                    return errorTextContent(allocator, "ERROR: first RFB click completed; the second click was not sent because the tool deadline expired. Verify the result before retrying.");
+                }
+                if (err == error.OperationAborted or err == error.ConnectionFailed) {
+                    client.retire();
+                    return errorTextContent(allocator, "ERROR: first RFB click completed; the second click was not sent because the call was cancelled or the connection failed. Verify the result before retrying.");
+                }
+                client.retire();
+                const msg = try std.fmt.allocPrint(allocator, "ERROR: first RFB click completed; outcome of the second click is unknown after a press write failure ({s}). Verify the result before retrying.", .{@errorName(err)});
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            };
+            std.Thread.sleep(rfb_click_pacing_ns);
+            client.sendPointerReleaseCleanup(x, y) catch |err| {
+                client.retire();
+                const msg = try std.fmt.allocPrint(allocator, "ERROR: first RFB click completed and the second press was sent, but its release failed ({s}); the button may still be held. Verify the result before retrying.", .{@errorName(err)});
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            };
+        }
+        rfb_click_client = client;
     }
 
-    // Visual confirmation: draw marker at click point + capture screenshot
-    // Best-effort — if helper is unavailable, still return the click result
+    // Visual confirmation is optional after the confirmed click: it shares
+    // the call deadline and is skipped or allowed to expire without turning
+    // the completed click into a failure.
     const marker_params = try std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d}", .{ x, y });
     defer allocator.free(marker_params);
-    _ = callHelper(allocator, arguments, "click_marker", marker_params) catch {};
+    var marker_posted = false;
+    if (helperTimeoutForDeadline(deadline)) |marker_timeout| {
+        switch (tryHelperInputWithDeadline(allocator, arguments, "click_marker", marker_params, marker_timeout, deadline)) {
+            .confirmed => marker_posted = true,
+            .rejected => |r| allocator.free(r),
+            else => {},
+        }
+    }
+    const marker_note: []const u8 = if (marker_posted)
+        "Click marker requested at click location (agent acknowledged; painting not confirmed)"
+    else
+        "Click completed; marker request was not acknowledged";
 
-    // Wait for marker to render + screen to settle after click
-    std.Thread.sleep(300 * std.time.ns_per_ms);
+    // Wait for marker to render + screen to settle after click, but only if
+    // enough budget remains for at least a one-second capture attempt.
+    const settle_ns = 300 * std.time.ns_per_ms;
+    const capture_window = deadlineRemainingNs(deadline) > settle_ns + std.time.ns_per_s;
+    if (capture_window) std.Thread.sleep(settle_ns);
 
-    // Capture confirmation screenshot, cursor composited in
-    const fb = (getClient(arguments) catch null);
+    // Prefer the WinMCP agent's DXGI capture (with cursor composed, raw
+    // fallback on cursor-specific rejection) so click confirmation works on
+    // agent-only endpoints; fall back to RFB.
+    const agent_capture = if (capture_window) fetchAgentScreenshotWithDeadline(allocator, arguments, 65, deadline) else null;
+    if (agent_capture) |shot| {
+        const ep = try getEndpoint(arguments);
+        const status = cal.statusLine(allocator, ep.id, @intCast(@max(0, @min(shot.width, 65535))), @intCast(@max(0, @min(shot.height, 65535))));
+        defer allocator.free(status);
+        const click_msg = try std.fmt.allocPrint(allocator, "Clicked at ({d}, {d}) \u{2014} {s}{s}{s}\n{s}", .{
+            x,             y,
+            marker_note,   if (resolved.note.len > 0) @as([]const u8, "\n") else @as([]const u8, ""),
+            resolved.note, status,
+        });
+        var content_arr = std.json.Array.init(allocator);
+        var text_item = std.json.ObjectMap.init(allocator);
+        try text_item.put("type", JsonValue{ .string = "text" });
+        try text_item.put("text", JsonValue{ .string = click_msg });
+        try content_arr.append(JsonValue{ .object = text_item });
+        var img_item = std.json.ObjectMap.init(allocator);
+        try img_item.put("type", JsonValue{ .string = "image" });
+        try img_item.put("data", JsonValue{ .string = shot.content_b64 });
+        try img_item.put("mimeType", JsonValue{ .string = "image/jpeg" });
+        try content_arr.append(JsonValue{ .object = img_item });
+        var result = std.json.ObjectMap.init(allocator);
+        try result.put("content", JsonValue{ .array = content_arr });
+        return JsonValue{ .object = result };
+    }
+
+    // Capture confirmation screenshot via RFB only when the click itself
+    // went through the already-acquired RFB client. An agent-confirmed click
+    // never re-enters RFB acquisition for optional confirmation, so a stalled
+    // VNC password/connect cannot replace the acknowledged click with a
+    // generic timeout. RFB reads share the call deadline.
     var frame: ?rfb_client.Framebuffer = null;
-    if (fb) |c| frame = (c.screenshotComposited(allocator) catch null);
+    if (!agent_click and capture_window and rfb_click_client != null and deadlineRemainingNs(deadline) > std.time.ns_per_s) {
+        if (rfb_click_client) |c| {
+            c.setReadDeadline(deadline);
+            frame = c.screenshotComposited(allocator) catch null;
+            c.setReadDeadline(0);
+        }
+    }
     defer if (frame) |*f| f.deinit();
     const jpeg = if (frame) |*sd| (image.encodeJpeg(allocator, sd, 65) catch null) else null;
 
@@ -1343,17 +1643,18 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         defer allocator.free(j);
 
         const ep = try getEndpoint(arguments);
-        const click_msg = if (fb) |c| blk: {
-            const status = cal.statusLine(allocator, ep.id, c.width, c.height);
+        const click_msg = if (frame) |*sd| blk: {
+            const status = cal.statusLine(allocator, ep.id, sd.width, sd.height);
             defer allocator.free(status);
-            break :blk try std.fmt.allocPrint(allocator, "Clicked at ({d}, {d}) \u{2014} Center of yellow marker shows click location{s}{s}\n{s}", .{
-                x,                                                                         y,
-                if (resolved.note.len > 0) @as([]const u8, "\n") else @as([]const u8, ""), resolved.note,
-                status,
+            break :blk try std.fmt.allocPrint(allocator, "Clicked at ({d}, {d}) \u{2014} {s}{s}{s}\n{s}", .{
+                x,             y,
+                marker_note,   if (resolved.note.len > 0) @as([]const u8, "\n") else @as([]const u8, ""),
+                resolved.note, status,
             });
-        } else try std.fmt.allocPrint(allocator, "Clicked at ({d}, {d}) \u{2014} Center of yellow marker shows click location{s}{s}", .{
-            x,                                                                         y,
-            if (resolved.note.len > 0) @as([]const u8, "\n") else @as([]const u8, ""), resolved.note,
+        } else try std.fmt.allocPrint(allocator, "Clicked at ({d}, {d}) \u{2014} {s}{s}{s}", .{
+            x,             y,
+            marker_note,   if (resolved.note.len > 0) @as([]const u8, "\n") else @as([]const u8, ""),
+            resolved.note,
         });
 
         const base64_encoder = std.base64.standard;
@@ -1379,7 +1680,7 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         return JsonValue{ .object = result };
     }
 
-    const msg = try std.fmt.allocPrint(allocator, "Clicked at ({d}, {d}){s}{s}", .{
+    const msg = try std.fmt.allocPrint(allocator, "Clicked at ({d}, {d}) \u{2014} Click completed; no confirmation image was available{s}{s}", .{
         x,                                                                         y,
         if (resolved.note.len > 0) @as([]const u8, "\n") else @as([]const u8, ""), resolved.note,
     });
@@ -1421,8 +1722,38 @@ fn toolTypeText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
 
     if (!agent_typed) {
         // Helper unreachable before send: fall back to VNC keysym events
-        const client = try getClient(arguments);
+        const deadline = toolDeadlineNs(multi_step_budget_ns);
+        const client = getClient(arguments) catch |err| {
+            const msg = if (err == error.CallCancelled or deadlineRemainingNs(deadline) == 0)
+                try std.fmt.allocPrint(allocator, "ERROR: typing was not sent because the tool deadline expired during RFB acquisition. No characters were typed.", .{})
+            else
+                try std.fmt.allocPrint(allocator, "ERROR: typing was not sent because RFB acquisition failed ({s}). No characters were typed.", .{@errorName(err)});
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        };
 
+        var total_chars: usize = 0;
+        {
+            var ci: usize = 0;
+            while (ci < text.len) {
+                const seq_len = std.unicode.utf8ByteSequenceLength(text[ci]) catch {
+                    ci += 1;
+                    continue;
+                };
+                if (ci + seq_len > text.len) break;
+                _ = std.unicode.utf8Decode(text[ci..][0..seq_len]) catch {
+                    ci += seq_len;
+                    continue;
+                };
+                total_chars += 1;
+                ci += seq_len;
+            }
+        }
+
+        client.beginStatefulInput();
+        defer client.endStatefulInput();
+        var tracker = RfbKeyTracker{ .client = client };
+        var typed_chars: usize = 0;
         var i: usize = 0;
         while (i < text.len) {
             const seq_len = std.unicode.utf8ByteSequenceLength(text[i]) catch {
@@ -1436,9 +1767,59 @@ fn toolTypeText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
                 continue;
             };
 
+            if (rfbPreInputExpired(deadline)) {
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: typed {d} of {d} characters before the tool deadline expired, the call was cancelled, or too little time remained; {d} characters remain unsent. No key is held; not replaying over RFB.",
+                    .{ typed_chars, total_chars, total_chars - typed_chars },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            }
+
             const ks = keysym.unicodeToKeysym(codepoint);
-            try client.sendKeyEvent(ks, true);
-            try client.sendKeyEvent(ks, false);
+            tracker.press(ks) catch |err| {
+                if (err == error.Timeout or err == error.OperationAborted) {
+                    const msg = try std.fmt.allocPrint(
+                        allocator,
+                        "ERROR: typed {d} of {d} characters; the next key down was not sent because the tool deadline expired or the call was cancelled; {d} characters remain unsent. No key is held; not replaying over RFB.",
+                        .{ typed_chars, total_chars, total_chars - typed_chars },
+                    );
+                    defer allocator.free(msg);
+                    return errorTextContent(allocator, msg);
+                }
+                _ = tracker.cleanup();
+                client.retire();
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: typed {d} of {d} characters; the outcome of the next key down is unknown after a write failure ({s}) and the RFB stream was retired; {d} further characters were not sent. Verify before retrying.",
+                    .{ typed_chars, total_chars, @errorName(err), total_chars - typed_chars - 1 },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            };
+            tracker.release(ks) catch |err| {
+                const cleanup_ok = tracker.cleanup();
+                if (cleanup_ok) {
+                    typed_chars += 1;
+                    if (typed_chars == total_chars) return textContent(allocator, "Text typed");
+                    const msg = try std.fmt.allocPrint(
+                        allocator,
+                        "ERROR: typed {d} of {d} characters before the tool deadline expired or the call was cancelled; the last key release completed in cleanup and {d} characters remain unsent. Not replaying over RFB.",
+                        .{ typed_chars, total_chars, total_chars - typed_chars },
+                    );
+                    defer allocator.free(msg);
+                    return errorTextContent(allocator, msg);
+                }
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: typed {d} of {d} completed characters; the next character key release failed ({s}) and cleanup release failed; the RFB stream was retired, a key may remain held, and the current character outcome is unknown. {d} further characters were not sent. Verify before retrying.",
+                    .{ typed_chars, total_chars, @errorName(err), total_chars - typed_chars - 1 },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            };
+            typed_chars += 1;
             std.Thread.sleep(10 * std.time.ns_per_ms);
 
             i += seq_len;
@@ -1482,9 +1863,6 @@ fn toolKeyPress(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
 
     if (!agent_pressed) {
         // Helper unreachable before send: fall back to VNC keysym events
-        const client = try getClient(arguments);
-
-        // Parse combo like "ctrl+c", "alt+F4", "shift+a"
         var modifiers: [4]u32 = undefined;
         var mod_count: usize = 0;
         var main_key: ?u32 = null;
@@ -1520,16 +1898,117 @@ fn toolKeyPress(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
 
         const mk = main_key orelse return textContent(allocator, "Unknown key");
 
-        for (modifiers[0..mod_count]) |mod| {
-            try client.sendKeyEvent(mod, true);
+        const deadline = toolDeadlineNs(multi_step_budget_ns);
+        const client = getClient(arguments) catch |err| {
+            const msg = if (err == error.CallCancelled or deadlineRemainingNs(deadline) == 0)
+                try std.fmt.allocPrint(allocator, "ERROR: key press was not sent because the tool deadline expired during RFB acquisition. No keys were pressed.", .{})
+            else
+                try std.fmt.allocPrint(allocator, "ERROR: key press was not sent because RFB acquisition failed ({s}). No keys were pressed.", .{@errorName(err)});
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        };
+        if (rfbPreInputExpired(deadline)) {
+            return errorTextContent(allocator, "ERROR: key press was not sent because the tool deadline expired, the call was cancelled, or too little time remained before starting RFB input. No keys were pressed.");
         }
-        try client.sendKeyEvent(mk, true);
-        try client.sendKeyEvent(mk, false);
+
+        client.beginStatefulInput();
+        defer client.endStatefulInput();
+        var tracker = RfbKeyTracker{ .client = client };
+        var pressed_mods: usize = 0;
+        for (modifiers[0..mod_count]) |mod| {
+            if (rfbPreInputExpired(deadline)) {
+                const cleanup_ok = tracker.cleanup();
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: key press incomplete: {d} of {d} modifiers were pressed and the main key was not sent because the tool deadline expired, the call was cancelled, or too little time remained. {s} Not replaying over RFB.",
+                    .{ pressed_mods, mod_count, if (cleanup_ok) "Outstanding modifiers were released in cleanup." else "Cleanup release failed; the RFB stream was retired and a modifier may remain held." },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            }
+            tracker.press(mod) catch |err| {
+                const had_down = tracker.down_count > 0;
+                const cleanup_ok = tracker.cleanup();
+                const status: []const u8 = if (err == error.Timeout or err == error.OperationAborted)
+                    "the next modifier down was not sent because the tool deadline expired or the call was cancelled"
+                else
+                    "the outcome of the next modifier down is unknown after a write failure";
+                const cleanup_note: []const u8 = if (!had_down)
+                    "No modifier was left held."
+                else if (cleanup_ok)
+                    "Outstanding modifiers were released in cleanup."
+                else
+                    "Cleanup release failed; the RFB stream was retired and a modifier may remain held.";
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: key press incomplete: {d} of {d} modifiers were pressed; {s} ({s}). {s} Main key was not sent. Verify before retrying.",
+                    .{ pressed_mods, mod_count, status, @errorName(err), cleanup_note },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            };
+            pressed_mods += 1;
+        }
+
+        if (rfbPreInputExpired(deadline)) {
+            const cleanup_ok = tracker.cleanup();
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "ERROR: key press incomplete: {d} of {d} modifiers were pressed and the main key was not sent because the tool deadline expired, the call was cancelled, or too little time remained. {s} Not replaying over RFB.",
+                .{ pressed_mods, mod_count, if (cleanup_ok) "Outstanding modifiers were released in cleanup." else "Cleanup release failed; the RFB stream was retired and a modifier may remain held." },
+            );
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        }
+
+        tracker.press(mk) catch |err| {
+            const had_down = tracker.down_count > 0;
+            const cleanup_ok = tracker.cleanup();
+            const status: []const u8 = if (err == error.Timeout or err == error.OperationAborted)
+                "the main key down was not sent because the tool deadline expired or the call was cancelled"
+            else
+                "the outcome of the main key down is unknown after a write failure";
+            const cleanup_note: []const u8 = if (!had_down)
+                "No modifier was left held."
+            else if (cleanup_ok)
+                "Outstanding modifiers were released in cleanup."
+            else
+                "Cleanup release failed; the RFB stream was retired and a modifier may remain held.";
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "ERROR: key press incomplete: {d} modifiers were pressed; {s} ({s}). {s} Verify before retrying.",
+                .{ pressed_mods, status, @errorName(err), cleanup_note },
+            );
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        };
+
+        tracker.release(mk) catch |err| {
+            const cleanup_ok = tracker.cleanup();
+            if (cleanup_ok) return textContent(allocator, "Key press sent");
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "ERROR: key press main key was sent, but its release failed ({s}) and cleanup release failed; the RFB stream was retired and keys may remain held. Verify before retrying.",
+                .{@errorName(err)},
+            );
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        };
 
         var ri: usize = mod_count;
         while (ri > 0) {
             ri -= 1;
-            try client.sendKeyEvent(modifiers[ri], false);
+            tracker.release(modifiers[ri]) catch |err| {
+                const cleanup_ok = tracker.cleanup();
+                if (cleanup_ok) return textContent(allocator, "Key press sent");
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: key press was sent, but a modifier release failed ({s}) and cleanup release failed; the RFB stream was retired and a modifier may remain held. Verify before retrying.",
+                    .{@errorName(err)},
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            };
         }
     }
 
@@ -1649,25 +2128,144 @@ fn toolDrag(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         ));
     } else {
         // Helper unreachable before send: fall back to VNC pointer events
-        const client = try getClient(arguments);
+        const deadline = toolDeadlineNs(multi_step_budget_ns);
+        const client = getClient(arguments) catch |err| {
+            const msg = if (err == error.CallCancelled or deadlineRemainingNs(deadline) == 0)
+                try std.fmt.allocPrint(allocator, "ERROR: drag was not sent because the tool deadline expired during RFB acquisition. No pointer input was sent.", .{})
+            else
+                try std.fmt.allocPrint(allocator, "ERROR: drag was not sent because RFB acquisition failed ({s}). No pointer input was sent.", .{@errorName(err)});
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        };
+        if (rfbPreInputExpired(deadline)) {
+            return errorTextContent(allocator, "ERROR: drag was not sent because the tool deadline expired, the call was cancelled, or too little time remained before starting RFB input. No pointer input was sent.");
+        }
 
-        try client.sendPointerEvent(x1, y1, 0);
+        client.sendPointerEvent(x1, y1, 0) catch |err| {
+            if (err == error.Timeout or err == error.OperationAborted) {
+                return errorTextContent(allocator, "ERROR: drag did not start because the tool deadline expired or the call was cancelled while positioning the pointer. No button was pressed.");
+            }
+            client.retire();
+            return errorTextContent(allocator, "ERROR: drag failed while positioning the pointer; the pointer move outcome is unknown and no button was pressed. The RFB stream was retired; verify before retrying.");
+        };
         std.Thread.sleep(50 * std.time.ns_per_ms);
-        try client.sendPointerEvent(x1, y1, 1);
+
+        if (rfbPreInputExpired(deadline)) {
+            return errorTextContent(allocator, "ERROR: drag did not start because the pointer was positioned at the start point but the tool deadline expired, the call was cancelled, or too little time remained before the button press. No button was pressed.");
+        }
+
+        client.beginStatefulInput();
+        defer client.endStatefulInput();
+        client.sendPointerEvent(x1, y1, 1) catch |err| {
+            if (err == error.Timeout or err == error.OperationAborted) {
+                return errorTextContent(allocator, "ERROR: drag did not start because the tool deadline expired or the call was cancelled before the button press. No button was pressed.");
+            }
+            client.retire();
+            return errorTextContent(allocator, "ERROR: drag failed while pressing the button; the button press outcome is unknown and the RFB stream was retired. Verify before retrying.");
+        };
+        var last_x: u16 = x1;
+        var last_y: u16 = y1;
+        var moved_steps: usize = 0;
         std.Thread.sleep(50 * std.time.ns_per_ms);
 
         const steps: usize = 10;
         for (1..steps) |step| {
+            if (rfbPreInputExpired(deadline)) {
+                const released = rfbPointerReleaseCleanup(client, last_x, last_y);
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: drag button was pressed at ({d},{d}) and moved {d} steps to ({d},{d}) before the tool deadline expired, the call was cancelled, or too little time remained; remaining path was not sent. {s} Not replaying over RFB. Verify before retrying.",
+                    .{ x1, y1, moved_steps, last_x, last_y, if (released) "The button release was sent at the last position in cleanup." else "Cleanup button release failed; the RFB stream was retired and the button may remain held." },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            }
             const t: f32 = @as(f32, @floatFromInt(step)) / @as(f32, @floatFromInt(steps));
             const ix: u16 = @intFromFloat(@as(f32, @floatFromInt(x1)) + (@as(f32, @floatFromInt(x2)) - @as(f32, @floatFromInt(x1))) * t);
             const iy: u16 = @intFromFloat(@as(f32, @floatFromInt(y1)) + (@as(f32, @floatFromInt(y2)) - @as(f32, @floatFromInt(y1))) * t);
-            try client.sendPointerEvent(ix, iy, 1);
+            client.sendPointerEvent(ix, iy, 1) catch |err| {
+                const released = rfbPointerReleaseCleanup(client, last_x, last_y);
+                const status: []const u8 = if (err == error.Timeout or err == error.OperationAborted)
+                    "the next move was not sent because the tool deadline expired or the call was cancelled"
+                else
+                    "the outcome of the next move is unknown after a write failure";
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: drag moved {d} steps to ({d},{d}); {s} ({s}). {s} Not replaying over RFB. Verify before retrying.",
+                    .{
+                        moved_steps,
+                        last_x,
+                        last_y,
+                        status,
+                        @errorName(err),
+                        if (released) "The button release was sent at the last position in cleanup." else "Cleanup button release failed; the RFB stream was retired and the button may remain held.",
+                    },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            };
+            last_x = ix;
+            last_y = iy;
+            moved_steps += 1;
             std.Thread.sleep(20 * std.time.ns_per_ms);
         }
 
-        try client.sendPointerEvent(x2, y2, 1);
+        if (rfbPreInputExpired(deadline)) {
+            const released = rfbPointerReleaseCleanup(client, last_x, last_y);
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "ERROR: drag button was pressed and moved {d} steps to ({d},{d}) before the tool deadline expired, the call was cancelled, or too little time remained; the final move to ({d},{d}) was not sent. {s} Not replaying over RFB. Verify before retrying.",
+                .{
+                    moved_steps,
+                    last_x,
+                    last_y,
+                    x2,
+                    y2,
+                    if (released) "The button release was sent at the last position in cleanup." else "Cleanup button release failed; the RFB stream was retired and the button may remain held.",
+                },
+            );
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        }
+
+        client.sendPointerEvent(x2, y2, 1) catch |err| {
+            const released = rfbPointerReleaseCleanup(client, last_x, last_y);
+            const status: []const u8 = if (err == error.Timeout or err == error.OperationAborted)
+                "the final move was not sent because the tool deadline expired or the call was cancelled"
+            else
+                "the outcome of the final move is unknown after a write failure";
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "ERROR: drag moved {d} steps to ({d},{d}); {s} ({s}) before reaching ({d},{d}). {s} Not replaying over RFB. Verify before retrying.",
+                .{
+                    moved_steps,
+                    last_x,
+                    last_y,
+                    status,
+                    @errorName(err),
+                    x2,
+                    y2,
+                    if (released) "The button release was sent at the last position in cleanup." else "Cleanup button release failed; the RFB stream was retired and the button may remain held.",
+                },
+            );
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        };
+        last_x = x2;
+        last_y = y2;
         std.Thread.sleep(50 * std.time.ns_per_ms);
-        try client.sendPointerEvent(x2, y2, 0);
+
+        client.sendPointerEvent(x2, y2, 0) catch |err| {
+            const released = rfbPointerReleaseCleanup(client, x2, y2);
+            if (released) return textContent(allocator, "Drag completed");
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "ERROR: drag reached ({d},{d}) with the button pressed, but the release failed ({s}) and cleanup release failed; the RFB stream was retired and the button may remain held. Verify before retrying.",
+                .{ x2, y2, @errorName(err) },
+            );
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        };
     }
 
     const drag_note: []const u8 = if (from.note.len > 0 or to.note.len > 0)
@@ -1690,20 +2288,233 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const x: u16 = resolved.x;
     const y: u16 = resolved.y;
 
+    const max_scroll_notches: i64 = 500;
+    if (amount < -max_scroll_notches or amount > max_scroll_notches) {
+        return errorTextContent(allocator, "ERROR: amount out of range (-500 to 500)");
+    }
     if (amount == 0) return textContent(allocator, "No scroll (amount=0)");
 
-    const client = try getClient(arguments);
-
-    // RFB button mask: bit 3 (value 8) = wheel up, bit 4 (value 16) = wheel down
-    const button_mask: u8 = if (amount > 0) 8 else 16;
     const notches: usize = @intCast(if (amount > 0) amount else -amount);
 
-    // Send one press+release per notch, with small delays between
-    for (0..notches) |_| {
-        try client.sendPointerEvent(x, y, button_mask);
-        std.Thread.sleep(20 * std.time.ns_per_ms);
-        try client.sendPointerEvent(x, y, 0);
-        std.Thread.sleep(30 * std.time.ns_per_ms);
+    // Try agent-based wheel first; the agent accepts signed chunks of up to
+    // 100 notches. Unknown-command rejections are classified pre-send so
+    // older agents fall back to RFB without replaying a delivered command.
+    // All chunks share one deadline so confirmed progress is returned before
+    // the server's hard timeout can discard it.
+    const deadline = toolDeadlineNs(multi_step_budget_ns);
+    var remaining: i64 = amount;
+    var agent_used = false;
+    var partial_rejection: ?[]u8 = null;
+    while (remaining != 0) {
+        const chunk: i64 = if (remaining > 100) 100 else if (remaining < -100) -100 else remaining;
+        const timeout_opt = helperTimeoutForDeadline(deadline);
+        if (timeout_opt == null) {
+            if (agent_used) {
+                const remaining_abs: usize = @intCast(if (remaining < 0) -remaining else remaining);
+                const sent = notches - remaining_abs;
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: WinMCP agent confirmed {d} of {d} notches; the remaining {d} notches were not sent because the tool deadline expired. Not replaying over RFB. Verify the result before retrying.",
+                    .{ sent, notches, remaining_abs },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            }
+            // No budget remains for a helper attempt; let the RFB fallback
+            // apply its own press reserve / deadline checks.
+            break;
+        }
+        const timeout_secs = timeout_opt.?;
+        const params = try std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"amount\":{d}", .{ x, y, chunk });
+        defer allocator.free(params);
+        switch (tryHelperInputWithDeadline(allocator, arguments, "mouse_scroll", params, timeout_secs, deadline)) {
+            .confirmed => {
+                agent_used = true;
+                remaining -= chunk;
+                noteExternalPointerMove(arguments, x, y);
+            },
+            .rejected => |r| {
+                if (agent_used) {
+                    partial_rejection = r;
+                    break;
+                }
+                defer allocator.free(r);
+                const msg = try std.fmt.allocPrint(allocator, "Helper rejected mouse_scroll: {s}", .{r});
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            },
+            .pre_send_failure => {
+                if (agent_used) {
+                    const unsent: usize = @intCast(if (remaining < 0) -remaining else remaining);
+                    const sent = notches - unsent;
+                    const msg = try std.fmt.allocPrint(
+                        allocator,
+                        "ERROR: WinMCP agent confirmed {d} of {d} notches and did not run the next chunk; {d} notches remain unsent. Not replaying the remainder over RFB. Verify the result before retrying.",
+                        .{ sent, notches, unsent },
+                    );
+                    defer allocator.free(msg);
+                    return errorTextContent(allocator, msg);
+                }
+                break;
+            },
+            .unknown => |e| {
+                const remaining_abs: usize = @intCast(if (remaining < 0) -remaining else remaining);
+                const sent = if (agent_used) notches - remaining_abs else 0;
+                if (e == error.CallCancelled) {
+                    const msg = if (agent_used)
+                        try std.fmt.allocPrint(
+                            allocator,
+                            "ERROR: WinMCP agent confirmed {d} of {d} notches; the next request was not sent because the call was cancelled; {d} notches remain unsent. Not replaying over RFB. Verify the result before retrying.",
+                            .{ sent, notches, remaining_abs },
+                        )
+                    else
+                        try std.fmt.allocPrint(
+                            allocator,
+                            "ERROR: scroll was not sent because the call was cancelled; {d} notches remain unsent. No action was taken.",
+                            .{notches},
+                        );
+                    defer allocator.free(msg);
+                    return errorTextContent(allocator, msg);
+                }
+                const next_chunk: usize = @intCast(if (chunk < 0) -chunk else chunk);
+                const unsent = notches - sent - next_chunk;
+                const reason: []const u8 = switch (e) {
+                    error.InvalidHelperReply => "the reply was malformed or nonconforming",
+                    error.ReadTimeout => "no reply arrived within the timeout",
+                    else => "the reply was lost or unusable",
+                };
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: WinMCP agent confirmed {d} of {d} notches; outcome of the next {d} is unknown because {s}; {d} notches remain unsent. Not replaying over RFB. Verify the result before retrying.",
+                    .{ sent, notches, next_chunk, reason, unsent },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            },
+        }
+        if (partial_rejection != null) break;
+    }
+    if (partial_rejection) |r| {
+        defer allocator.free(r);
+        const unsent: usize = @intCast(if (remaining < 0) -remaining else remaining);
+        const sent = notches - unsent;
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "Helper rejected mouse_scroll after {d} of {d} notches were confirmed; {d} notches remain unsent; next chunk rejected: {s}",
+            .{ sent, notches, unsent, r },
+        );
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
+    }
+
+    if (!agent_used) {
+        if (deadlineRemainingNs(deadline) == 0) {
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "ERROR: scroll was not sent because the tool deadline expired before RFB fallback ({d} notches unsent). Verify the result before retrying.",
+                .{notches},
+            );
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        }
+        const client = getClient(arguments) catch |err| {
+            const msg = if (err == error.CallCancelled or deadlineRemainingNs(deadline) == 0)
+                try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: RFB scroll was not sent because the tool deadline expired during acquisition; {d} notches unsent. No action was taken.",
+                    .{notches},
+                )
+            else
+                try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: RFB scroll was not sent because acquisition failed ({s}); {d} notches unsent. No action was taken.",
+                    .{ @errorName(err), notches },
+                );
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        };
+        if (deadlineRemainingNs(deadline) == 0 or callCancelled()) {
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "ERROR: RFB scroll was not sent because the tool deadline expired or the call was cancelled after acquisition; {d} notches unsent. No action was taken.",
+                .{notches},
+            );
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        }
+
+        // RFB button mask: bit 3 (value 8) = wheel up, bit 4 (value 16) = wheel down
+        const button_mask: u8 = if (amount > 0) 8 else 16;
+
+        // Send one press+release per notch, with small delays between.
+        // Completed notches are preserved on write failure/cancellation; a
+        // failed press/release leaves that notch's outcome unknown rather
+        // than calling it unsent.
+        client.beginStatefulInput();
+        defer client.endStatefulInput();
+        var rfb_sent: usize = 0;
+        for (0..notches) |i| {
+            if (deadlineRemainingNs(deadline) <= rfb_wheel_pacing_ns or callCancelled()) {
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: RFB scroll sent {d} of {d} notches before the tool deadline expired or the call was cancelled; {d} notches unsent. Not replaying the remainder. Verify the result before retrying.",
+                    .{ rfb_sent, notches, notches - rfb_sent },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            }
+            client.sendPointerEvent(x, y, button_mask) catch |err| {
+                if (err == error.Timeout) {
+                    const msg = try std.fmt.allocPrint(
+                        allocator,
+                        "ERROR: RFB scroll confirmed {d} of {d} notches; notch {d} was not sent because the tool deadline expired; {d} notches remain unsent. Not replaying over RFB. Verify the result before retrying.",
+                        .{ rfb_sent, notches, i + 1, notches - rfb_sent },
+                    );
+                    defer allocator.free(msg);
+                    return errorTextContent(allocator, msg);
+                }
+                if (err == error.OperationAborted or err == error.ConnectionFailed) {
+                    client.retire();
+                    const msg = try std.fmt.allocPrint(
+                        allocator,
+                        "ERROR: RFB scroll confirmed {d} of {d} notches; notch {d} was not sent because the call was cancelled or the connection failed; {d} notches remain unsent. Not replaying over RFB. Verify the result before retrying.",
+                        .{ rfb_sent, notches, i + 1, notches - rfb_sent },
+                    );
+                    defer allocator.free(msg);
+                    return errorTextContent(allocator, msg);
+                }
+                client.retire();
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: RFB scroll confirmed {d} of {d} notches; outcome of notch {d} is unknown after a press write failure ({s}); {d} notches remain unsent. Not replaying over RFB. Verify the result before retrying.",
+                    .{ rfb_sent, notches, i + 1, @errorName(err), notches - rfb_sent - 1 },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            };
+            std.Thread.sleep(rfb_wheel_pacing_ns);
+            client.sendPointerReleaseCleanup(x, y) catch |err| {
+                client.retire();
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: RFB scroll confirmed {d} of {d} notches; notch {d} press was sent but its release failed ({s}); outcome of notch {d} is unknown; {d} notches remain unsent. Not replaying over RFB. Verify the result before retrying.",
+                    .{ rfb_sent, notches, i + 1, @errorName(err), i + 1, notches - rfb_sent - 1 },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            };
+            rfb_sent += 1;
+            if (rfb_sent < notches and (deadlineRemainingNs(deadline) == 0 or callCancelled())) {
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: RFB scroll sent {d} of {d} notches before the tool deadline expired or the call was cancelled; {d} notches unsent. Not replaying the remainder. Verify the result before retrying.",
+                    .{ rfb_sent, notches, notches - rfb_sent },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            }
+            std.Thread.sleep(rfb_wheel_pacing_ns);
+        }
     }
 
     const msg = try std.fmt.allocPrint(allocator, "Scrolled {s} {d} notch(es) at ({d},{d}){s}{s}", .{
@@ -1721,8 +2532,46 @@ fn toolClipboardSet(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
     const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
     const text = getString(args, "text") orelse return error.InvalidArgument;
 
-    const client = try getClient(arguments);
-    try client.sendClipboard(text);
+    // Prefer the agent's Unicode CF_UNICODETEXT clipboard writer; fall back to
+    // RFB ClientCutText when no agent is available or an older agent rejects
+    // the command as unknown.
+    {
+        const escaped = helper.jsonEscape(allocator, text) catch return error.OutOfMemory;
+        defer allocator.free(escaped);
+        const params = std.fmt.allocPrint(allocator, "\"text\":\"{s}\"", .{escaped}) catch return error.OutOfMemory;
+        defer allocator.free(params);
+        switch (tryHelperInput(allocator, arguments, "clipboard_set", params)) {
+            .confirmed => return textContent(allocator, "Clipboard set"),
+            .rejected => |r| {
+                defer allocator.free(r);
+                const msg = try std.fmt.allocPrint(allocator, "Helper rejected clipboard_set: {s}", .{r});
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            },
+            .pre_send_failure => {},
+            .unknown => |e| return helperErr(allocator, e),
+        }
+    }
+
+    const deadline = toolDeadlineNs(multi_step_budget_ns);
+    const client = getClient(arguments) catch |err| {
+        const msg = if (err == error.CallCancelled or deadlineRemainingNs(deadline) == 0)
+            try std.fmt.allocPrint(allocator, "ERROR: clipboard update was not sent because the tool deadline expired during RFB acquisition. No action was taken.", .{})
+        else
+            try std.fmt.allocPrint(allocator, "ERROR: clipboard update was not sent because RFB acquisition failed ({s}). No action was taken.", .{@errorName(err)});
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
+    };
+    if (rfbPreInputExpired(deadline)) {
+        return errorTextContent(allocator, "ERROR: clipboard update was not sent because the tool deadline expired or too little time remained before starting RFB input. No action was taken.");
+    }
+    client.sendClipboard(text) catch |err| {
+        if (err == error.Timeout or err == error.OperationAborted) {
+            return errorTextContent(allocator, "ERROR: clipboard update was not sent because the tool deadline expired or the call was cancelled before any clipboard bytes were sent. No action was taken.");
+        }
+        client.retire();
+        return errorTextContent(allocator, "ERROR: clipboard update failed while writing; the clipboard outcome is unknown and the RFB stream was retired. Verify before retrying.");
+    };
 
     return textContent(allocator, "Clipboard set");
 }
@@ -1731,21 +2580,118 @@ fn toolPasteText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue
     const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
     const text = getString(args, "text") orelse return error.InvalidArgument;
 
-    const client = try getClient(arguments);
+    // Preferred path: agent serializes clipboard write + Ctrl+V submission
+    // (full Unicode, held-modifier guard). Explicit agent rejection is
+    // surfaced; unknown command/unavailable agent falls back to RFB.
+    {
+        const escaped = helper.jsonEscape(allocator, text) catch return error.OutOfMemory;
+        defer allocator.free(escaped);
+        const params = std.fmt.allocPrint(allocator, "\"text\":\"{s}\"", .{escaped}) catch return error.OutOfMemory;
+        defer allocator.free(params);
+        switch (tryHelperInput(allocator, arguments, "paste_text", params)) {
+            .confirmed => return textContent(allocator, "Text pasted"),
+            .rejected => |r| {
+                defer allocator.free(r);
+                const msg = try std.fmt.allocPrint(allocator, "Helper rejected paste_text: {s}", .{r});
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            },
+            .pre_send_failure => {},
+            .unknown => |e| return helperErr(allocator, e),
+        }
+    }
+
+    const deadline = toolDeadlineNs(multi_step_budget_ns);
+    const client = getClient(arguments) catch |err| {
+        const msg = if (err == error.CallCancelled or deadlineRemainingNs(deadline) == 0)
+            try std.fmt.allocPrint(allocator, "ERROR: paste was not sent because the tool deadline expired during RFB acquisition. No action was taken.", .{})
+        else
+            try std.fmt.allocPrint(allocator, "ERROR: paste was not sent because RFB acquisition failed ({s}). No action was taken.", .{@errorName(err)});
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
+    };
+    if (rfbPreInputExpired(deadline)) {
+        return errorTextContent(allocator, "ERROR: paste was not sent because the tool deadline expired or too little time remained before starting RFB input. No action was taken.");
+    }
 
     // Set clipboard via ClientCutText — TightVNC sets Windows clipboard
-    // asynchronously through its message loop, needs time to propagate
-    try client.sendClipboard(text);
+    // asynchronously through its message loop, needs time to propagate.
+    client.sendClipboard(text) catch |err| {
+        if (err == error.Timeout or err == error.OperationAborted) {
+            return errorTextContent(allocator, "ERROR: paste did not update the clipboard because the tool deadline expired or the call was cancelled before any clipboard bytes were sent. No key input was submitted.");
+        }
+        client.retire();
+        return errorTextContent(allocator, "ERROR: paste failed while writing the RFB clipboard update; the clipboard outcome is unknown and no keys were sent. The RFB stream was retired; verify before retrying.");
+    };
     std.Thread.sleep(300 * std.time.ns_per_ms);
 
-    // Send Ctrl+V with inter-key delays for reliability
-    try client.sendKeyEvent(0xFFE3, true); // Control_L down
+    if (rfbPreInputExpired(deadline)) {
+        return errorTextContent(allocator, "ERROR: the clipboard was updated, but Ctrl+V was not sent because the tool deadline expired, the call was cancelled, or too little time remained before starting key input. No key input was submitted.");
+    }
+
+    client.beginStatefulInput();
+    defer client.endStatefulInput();
+    var tracker = RfbKeyTracker{ .client = client };
+    tracker.press(0xFFE3) catch |err| { // Control_L down
+        if (err == error.Timeout or err == error.OperationAborted) {
+            return errorTextContent(allocator, "ERROR: the clipboard was updated, but Ctrl+V was not sent because the tool deadline expired or the call was cancelled before Control_L down. No key input was submitted.");
+        }
+        client.retire();
+        return errorTextContent(allocator, "ERROR: the clipboard was updated, but the outcome of Control_L down is unknown after a write failure; no V key was sent and the RFB stream was retired. Verify before retrying.");
+    };
     std.Thread.sleep(20 * std.time.ns_per_ms);
-    try client.sendKeyEvent(0x0076, true); // 'v' down
+
+    if (rfbPreInputExpired(deadline)) {
+        const cleanup_ok = tracker.cleanup();
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "ERROR: the clipboard was updated; Control_L down was sent, but V down was not sent because the tool deadline expired, the call was cancelled, or too little time remained. {s} Not replaying over RFB. Verify the result before retrying.",
+            .{if (cleanup_ok) "The outstanding Control_L release was sent in cleanup." else "Cleanup release failed; the RFB stream was retired and Control_L may remain held."},
+        );
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
+    }
+
+    tracker.press(0x0076) catch |err| { // 'v' down
+        const cleanup_ok = tracker.cleanup();
+        const v_status: []const u8 = if (err == error.Timeout or err == error.OperationAborted)
+            "V down was not sent because the tool deadline expired or the call was cancelled"
+        else
+            "the outcome of V down is unknown after a write failure";
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "ERROR: the clipboard was updated; Control_L down was sent, but {s} ({s}). {s} Not replaying over RFB. Verify the result before retrying.",
+            .{ v_status, @errorName(err), if (cleanup_ok) "Outstanding keys were released in cleanup." else "Cleanup release failed; the RFB stream was retired and keys may remain held." },
+        );
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
+    };
     std.Thread.sleep(20 * std.time.ns_per_ms);
-    try client.sendKeyEvent(0x0076, false); // 'v' up
+
+    tracker.release(0x0076) catch |err| { // 'v' up
+        const cleanup_ok = tracker.cleanup();
+        if (cleanup_ok) return textContent(allocator, "Text pasted");
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "ERROR: the clipboard was updated and Ctrl+V keys were sent, but the V release failed ({s}) and cleanup release failed; the RFB stream was retired and keys may remain held. Verify the result before retrying.",
+            .{@errorName(err)},
+        );
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
+    };
     std.Thread.sleep(20 * std.time.ns_per_ms);
-    try client.sendKeyEvent(0xFFE3, false); // Control_L up
+
+    tracker.release(0xFFE3) catch |err| { // Control_L up
+        const cleanup_ok = tracker.cleanup();
+        if (cleanup_ok) return textContent(allocator, "Text pasted");
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "ERROR: the clipboard was updated and Ctrl+V was submitted, but the Control_L release failed ({s}) and cleanup release failed; the RFB stream was retired and Control_L may remain held. Verify the result before retrying.",
+            .{@errorName(err)},
+        );
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
+    };
     std.Thread.sleep(50 * std.time.ns_per_ms);
 
     return textContent(allocator, "Text pasted");
@@ -1758,20 +2704,28 @@ fn callHelper(allocator: std.mem.Allocator, arguments: ?JsonValue, command: []co
 }
 
 fn callHelperWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, command: []const u8, extra_params: ?[]const u8, timeout_secs: u32) ![]u8 {
+    return callHelperWithDeadline(allocator, arguments, command, extra_params, timeout_secs, 0);
+}
+
+fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, command: []const u8, extra_params: ?[]const u8, timeout_secs: u32, deadline_ns: u64) ![]u8 {
     const ep = try getEndpoint(arguments);
     if (ep.helper_port == 0) {
         return error.FramebufferNotReady; // will be caught and shown as error
     }
-    // A call cancelled before it acquired anything must not acquire now.
-    if (callCancelled()) return error.CallCancelled;
+    // A call cancelled or past its budget before it acquired anything must
+    // not acquire now.
+    if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
 
     const h_pool = helper_connections orelse return error.ConnectionFailed;
 
     // WinMCP auth password: protocols.winmcp override or top-level fallback.
     // Fail closed when a credential path is configured but unusable: do not
-    // acquire or cache an unauthenticated pooled connection.
-    const password = try readHelperPassword(allocator, ep);
+    // acquire or cache an unauthenticated pooled connection. Multi-step
+    // calls bound this read by the same absolute deadline as the request.
+    const password = try readHelperPasswordDeadline(allocator, ep, deadline_ns);
     defer if (password) |pw| allocator.free(pw);
+    if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
+    if (deadline_ns != 0 and helperTimeoutForDeadline(deadline_ns) == null) return error.CallCancelled;
 
     const pw_slice: ?[]const u8 = if (password) |pw| pw else null;
 
@@ -1779,7 +2733,8 @@ fn callHelperWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, co
     // Fail closed: an untracked pooled connection cannot be cancelled, so
     // a tracking failure must not serve the call on it.
     try trackHelperConn(conn);
-    if (callCancelled()) return error.CallCancelled;
+    if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
+    if (deadline_ns != 0 and helperTimeoutForDeadline(deadline_ns) == null) return error.CallCancelled;
 
     var request: []u8 = undefined;
     if (extra_params) |params| {
@@ -1790,12 +2745,13 @@ fn callHelperWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, co
     defer allocator.free(request);
 
     // The connection allocates replies from the pool allocator; hand the
-    // caller a copy in its own (per-call) allocator. The abort check fails a
-    // call cancelled mid-handshake before the request is written, and the
-    // call's record is the transaction owner a timeout shutdown is allowed
-    // to interrupt (see HelperConnection.shutdownForCall).
+    // caller a copy in its own (per-call) allocator. The abort/deadline
+    // checks fail a call cancelled or expired mid-acquisition before the
+    // request is written, and the call's record is the transaction owner a
+    // timeout shutdown is allowed to interrupt (see
+    // HelperConnection.shutdownForCall).
     const owner: ?*anyopaque = if (tls_cancel) |c| @ptrCast(c) else null;
-    const reply = try conn.callAbort(request, timeout_secs, helperAbortCheck, owner);
+    const reply = try conn.callAbortWithDeadline(request, timeout_secs, helperAbortCheck, owner, deadline_ns);
     defer conn.allocator.free(reply);
     return allocator.dupe(u8, reply);
 }
@@ -1804,8 +2760,19 @@ fn callHelperWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, co
 /// No configured path means intentionally passwordless (null). A configured
 /// path must yield a readable, non-empty first line or the call fails closed.
 fn readHelperPassword(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint) !?[]u8 {
+    return readHelperPasswordDeadline(allocator, ep, 0);
+}
+
+fn readHelperPasswordDeadline(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, deadline_ns: u64) !?[]u8 {
     if (ep.winmcp_password_file.len == 0) return null;
-    const pw = registry_mod.Registry.readPassword(allocator, ep.winmcp_password_file) catch |err| {
+    const pw = (if (deadline_ns != 0)
+        registry_mod.Registry.readPasswordDeadline(allocator, ep.winmcp_password_file, deadline_ns)
+    else
+        registry_mod.Registry.readPassword(allocator, ep.winmcp_password_file)) catch |err| {
+        if (err == error.ReadTimeout) {
+            log.warn("WinMCP password read timed out for {s}", .{ep.id});
+            return error.CallCancelled;
+        }
         log.warn("failed to read WinMCP password for {s}: {}", .{ ep.id, err });
         return error.AuthFailed;
     };
@@ -1851,17 +2818,38 @@ const HelperInputOutcome = union(enum) {
 };
 
 /// Send one input command to the helper agent. A delivered command with a
-/// lost or late reply is reported as .unknown so the caller surfaces it
-/// instead of replaying the input over RFB.
+/// lost, late, malformed or nonconforming reply is reported as .unknown so
+/// the caller surfaces it instead of replaying the input over RFB. Only an
+/// explicit status=error with the exact "Unknown command: <command>" reply
+/// means the agent did not implement/run the command, which is safe to treat
+/// as a pre-send failure for fallback.
 fn tryHelperInput(allocator: std.mem.Allocator, arguments: ?JsonValue, command: []const u8, params: []const u8) HelperInputOutcome {
-    const resp = callHelper(allocator, arguments, command, params) catch |err| {
+    return tryHelperInputWithTimeout(allocator, arguments, command, params, 0);
+}
+
+fn tryHelperInputWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, command: []const u8, params: []const u8, timeout_secs: u32) HelperInputOutcome {
+    return tryHelperInputWithDeadline(allocator, arguments, command, params, timeout_secs, 0);
+}
+
+fn tryHelperInputWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, command: []const u8, params: []const u8, timeout_secs: u32, deadline_ns: u64) HelperInputOutcome {
+    const resp = callHelperWithDeadline(allocator, arguments, command, params, timeout_secs, deadline_ns) catch |err| {
         return if (helperPreSendFailure(err)) .pre_send_failure else .{ .unknown = err };
     };
-    if (helperStatusOk(allocator, resp)) {
-        allocator.free(resp);
-        return .confirmed;
+    switch (helperClassifyReply(allocator, resp, command)) {
+        .ok => {
+            allocator.free(resp);
+            return .confirmed;
+        },
+        .unknown_command => {
+            allocator.free(resp);
+            return .pre_send_failure;
+        },
+        .rejected => return .{ .rejected = resp },
+        .invalid => {
+            allocator.free(resp);
+            return .{ .unknown = error.InvalidHelperReply };
+        },
     }
-    return .{ .rejected = resp };
 }
 
 fn errorTextContent(allocator: std.mem.Allocator, text: []const u8) !JsonValue {
@@ -1881,17 +2869,25 @@ fn errorTextContent(allocator: std.mem.Allocator, text: []const u8) !JsonValue {
 /// the command may have run, so a blind retry would run it twice.
 fn helperErr(allocator: std.mem.Allocator, err: anyerror) !JsonValue {
     return switch (err) {
-        error.AmbiguousSend, error.AmbiguousReply => textContent(allocator,
-            \\ERROR: the request reached the agent but the reply was lost. The command may have run on the target; verify its effect before retrying.
+        error.AmbiguousSend, error.AmbiguousReply => errorTextContent(
+            allocator,
+            "ERROR: the request reached the agent but the reply was lost. The command may have run on the target; verify its effect before retrying.",
         ),
-        error.ReadTimeout => textContent(allocator,
-            \\ERROR: the request reached the agent but no reply arrived within the timeout. It may still be running on the target; verify its effect before retrying.
+        error.ReadTimeout => errorTextContent(
+            allocator,
+            "ERROR: the request reached the agent but no reply arrived within the timeout. It may still be running on the target; verify its effect before retrying.",
         ),
-        error.ResponseTooLarge => textContent(allocator,
-            \\ERROR: the agent replied but the response exceeded the size limit and was discarded. The command may have run; verify its effect before retrying.
+        error.ResponseTooLarge => errorTextContent(
+            allocator,
+            "ERROR: the agent replied but the response exceeded the size limit and was discarded. The command may have run; verify its effect before retrying.",
         ),
-        error.CallCancelled => textContent(allocator,
-            \\ERROR: the call was cancelled (timed out) before the request could be sent. No action was taken on the target.
+        error.InvalidHelperReply => errorTextContent(
+            allocator,
+            "ERROR: the request reached the agent but its reply was malformed or nonconforming. The command may have run on the target; verify its effect before retrying. No fallback was attempted.",
+        ),
+        error.CallCancelled => errorTextContent(
+            allocator,
+            "ERROR: the call was cancelled (timed out) before the request could be sent. No action was taken on the target.",
         ),
         error.AuthFailed => errorTextContent(allocator,
             "ERROR: WinMCP authentication failed or its configured password file is unreadable, not absolute, or empty. Check protocols.winmcp.password_file (or the legacy password_file), the agent password, and retry. No request was sent.",
@@ -2717,6 +3713,40 @@ fn toolListEndpoints(allocator: std.mem.Allocator) !JsonValue {
 }
 
 fn toolClipboardGet(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
+    // Prefer current Unicode clipboard text from the agent; fall back to the
+    // RFB ServerCutText cache when no agent is available/configured or an
+    // older agent reports the exact Unknown command for clipboard_get.
+    const helper_resp: ?[]u8 = callHelper(allocator, arguments, "clipboard_get", null) catch |err| blk: {
+        if (!helperPreSendFailure(err)) return helperErr(allocator, err);
+        break :blk null;
+    };
+    if (helper_resp) |response| {
+        defer allocator.free(response);
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{
+            .ignore_unknown_fields = true,
+        }) catch return errorTextContent(allocator, "ERROR: agent returned an unparseable clipboard_get response");
+        defer parsed.deinit();
+        const root = if (parsed.value == .object) parsed.value.object else return errorTextContent(allocator, "ERROR: agent returned a non-object clipboard_get response");
+        switch (helperClassifyParsedReply(root, "clipboard_get")) {
+            .ok => {
+                const data = if (root.get("data")) |d| (if (d == .object) d.object else null) else null;
+                const text = if (data) |d| (if (d.get("text")) |t| (if (t == .string) t.string else null) else null) else null;
+                if (text == null) return errorTextContent(allocator, "ERROR: agent clipboard_get response missing string data.text");
+                // The parsed arena is freed on return; copy into the
+                // result's allocator (the per-call arena in production).
+                const owned = try allocator.dupe(u8, text.?);
+                return textContent(allocator, owned);
+            },
+            .unknown_command => {},
+            .rejected => {
+                const msg = try std.fmt.allocPrint(allocator, "Helper rejected clipboard_get: {s}", .{response});
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            },
+            .invalid => return errorTextContent(allocator, "ERROR: agent returned an unusable clipboard_get response"),
+        }
+    }
+
     const client = try getClient(arguments);
 
     // Flush pending server messages with multiple update cycles.
@@ -3668,6 +4698,462 @@ fn rfbDrainT(s: std.net.Stream) void {
     }
 }
 
+fn rfbTestReadExact(s: std.net.Stream, buf: []u8) !void {
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = try s.read(buf[total..]);
+        if (n == 0) return error.EndOfStream;
+        total += n;
+    }
+}
+
+/// Minimal RFB peer for scroll write-failure regression: handshakes, waits
+/// for the first complete wheel press+release, then resets the connection.
+const RfbNotchDropFixture = struct {
+    listener: std.net.Server,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+    notches: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    fn init() !RfbNotchDropFixture {
+        var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+        return .{ .listener = try addr.listen(.{}) };
+    }
+
+    fn start(self: *RfbNotchDropFixture) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn close(self: *RfbNotchDropFixture) void {
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.listener.deinit();
+    }
+
+    fn run(self: *RfbNotchDropFixture) void {
+        var conn: ?std.net.Stream = null;
+        while (!self.stop.load(.acquire)) {
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = self.listener.stream.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch break;
+            if (rc == 0) continue;
+            const accepted = self.listener.accept() catch break;
+            conn = accepted.stream;
+            break;
+        }
+        const s = conn orelse return;
+        defer s.close();
+        const tv = std.posix.timeval{ .sec = 5, .usec = 0 };
+        std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        rfbHandshakeT(s) catch return;
+
+        var button_down = false;
+        while (!self.stop.load(.acquire)) {
+            var typ: [1]u8 = undefined;
+            rfbTestReadExact(s, &typ) catch break;
+            switch (typ[0]) {
+                0 => {
+                    var rest: [19]u8 = undefined;
+                    rfbTestReadExact(s, &rest) catch break;
+                },
+                2 => {
+                    var hdr: [3]u8 = undefined;
+                    rfbTestReadExact(s, &hdr) catch break;
+                    const count = std.mem.readInt(u16, hdr[1..3], .big);
+                    var i: usize = 0;
+                    while (i < count) : (i += 1) {
+                        var enc: [4]u8 = undefined;
+                        rfbTestReadExact(s, &enc) catch break;
+                    }
+                },
+                5 => {
+                    var rest: [5]u8 = undefined;
+                    rfbTestReadExact(s, &rest) catch break;
+                    const mask = rest[0];
+                    if (!button_down and mask != 0) {
+                        button_down = true;
+                    } else if (button_down and mask == 0) {
+                        _ = self.notches.fetchAdd(1, .release);
+                        // Reset instead of graceful close so the next notch
+                        // write fails immediately.
+                        const Linger = extern struct { onoff: c_int, linger: c_int };
+                        var l = Linger{ .onoff = 1, .linger = 0 };
+                        std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&l)) catch {};
+                        return;
+                    }
+                },
+                else => break,
+            }
+        }
+    }
+};
+
+/// RFB peer that records pointer button masks and can arm the call's
+/// cancellation latch after the first complete click, for deterministic
+/// double-click deadline/pacing regressions.
+const RfbCallBlockHook = struct {
+    var block_at: u32 = 0;
+    var block_count: u32 = 0;
+    var cancel_at: u32 = 0;
+    var cancel_count: u32 = 0;
+    var cancel: ?*CallCancel = null;
+    var spawn_cancel: bool = false;
+    var calls: u32 = 0;
+    var entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var cancel_hits: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+
+    fn reset(at: u32, count: u32) void {
+        block_at = at;
+        block_count = count;
+        cancel_at = 0;
+        cancel_count = 0;
+        cancel = null;
+        spawn_cancel = false;
+        calls = 0;
+        entered.store(false, .release);
+        cancel_hits.store(0, .release);
+    }
+
+    fn resetCancel(cancel_ptr: *CallCancel, at: u32, count: u32, block: u32, block_n: u32) void {
+        block_at = block;
+        block_count = block_n;
+        cancel_at = at;
+        cancel_count = count;
+        cancel = cancel_ptr;
+        spawn_cancel = false;
+        calls = 0;
+        entered.store(false, .release);
+        cancel_hits.store(0, .release);
+    }
+
+    fn resetCancelThread(cancel_ptr: *CallCancel, at: u32, count: u32) void {
+        resetCancel(cancel_ptr, at, count, 0, 0);
+        spawn_cancel = true;
+    }
+
+    fn hook(fd: std.posix.fd_t, events: i16, deadline_ns: u64) io_deadline.WaitError!void {
+        calls += 1;
+        if (cancel) |c| {
+            if (cancel_count > 0 and calls >= cancel_at and calls < cancel_at + cancel_count) {
+                _ = cancel_hits.fetchAdd(1, .release);
+                if (spawn_cancel) {
+                    const t = std.Thread.spawn(.{}, struct {
+                        fn run(cancel_ptr: *CallCancel) void {
+                            cancel_ptr.shutdownAll();
+                        }
+                    }.run, .{c}) catch {
+                        c.shutdownAll();
+                        return;
+                    };
+                    t.join();
+                } else {
+                    c.shutdownAll();
+                }
+            }
+        }
+        if (block_count > 0 and calls >= block_at and calls < block_at + block_count) {
+            entered.store(true, .release);
+            while (monotonic.nowNs() < deadline_ns) std.Thread.sleep(1 * std.time.ns_per_ms);
+            return;
+        }
+        const saved = io_deadline.test_wait_hook;
+        io_deadline.test_wait_hook = null;
+        defer io_deadline.test_wait_hook = saved;
+        return io_deadline.waitReady(fd, events, deadline_ns);
+    }
+};
+
+/// Test hook at the Client write-gate admission/submission boundary for the
+/// V key down. The admitted call pauses after checks with the gate held and
+/// starts a concurrent cancellation thread, proving the transition waits for
+/// an already-admitted send; submission waits for that cancellation to
+/// finish after the send releases the gate.
+const RfbSendGateHook = struct {
+    var cancel: ?*CallCancel = null;
+    var thread: ?std.Thread = null;
+    var entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var blocked_while_admitted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var submitted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+    fn reset() void {
+        cancel = null;
+        thread = null;
+        entered.store(false, .release);
+        started.store(false, .release);
+        done.store(false, .release);
+        blocked_while_admitted.store(false, .release);
+        submitted.store(false, .release);
+    }
+
+    fn arm(c: *CallCancel) void {
+        reset();
+        cancel = c;
+    }
+
+    fn cancelThread(c: *CallCancel, started_flag: *std.atomic.Value(bool), done_flag: *std.atomic.Value(bool)) void {
+        started_flag.store(true, .release);
+        c.shutdownAll();
+        done_flag.store(true, .release);
+    }
+
+    fn hook(phase: rfb_client.TestSendPhase, data: []const u8) void {
+        if (data.len != 8 or data[0] != 4 or data[1] != 1) return;
+        if (std.mem.readInt(u32, data[4..8], .big) != 0x0076) return;
+        switch (phase) {
+            .admitted => {
+                if (entered.swap(true, .acq_rel)) return;
+                const c = cancel orelse return;
+                thread = std.Thread.spawn(.{}, cancelThread, .{ c, &started, &done }) catch return;
+                var waited: usize = 0;
+                while (!started.load(.acquire) and waited < 500) : (waited += 1) {
+                    std.Thread.sleep(1 * std.time.ns_per_ms);
+                }
+                std.Thread.sleep(5 * std.time.ns_per_ms);
+                blocked_while_admitted.store(started.load(.acquire) and !done.load(.acquire), .release);
+            },
+            .submitted => {
+                var waited: usize = 0;
+                while (!done.load(.acquire) and waited < 1000) : (waited += 1) {
+                    std.Thread.sleep(1 * std.time.ns_per_ms);
+                }
+                if (thread) |t| {
+                    t.join();
+                    thread = null;
+                }
+                submitted.store(done.load(.acquire), .release);
+            },
+        }
+    }
+};
+
+const RfbReadyHook = struct {
+    var arm: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var allowed: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+    var entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+    fn reset() void {
+        arm.store(false, .release);
+        allowed.store(0, .release);
+        entered.store(false, .release);
+    }
+
+    fn hook(fd: std.posix.fd_t, events: i16, deadline_ns: u64) io_deadline.WaitError!void {
+        if (arm.load(.acquire) and allowed.swap(0, .acq_rel) == 0) {
+            entered.store(true, .release);
+            while (monotonic.nowNs() < deadline_ns) std.Thread.sleep(1 * std.time.ns_per_ms);
+            return;
+        }
+        const saved = io_deadline.test_wait_hook;
+        io_deadline.test_wait_hook = null;
+        defer io_deadline.test_wait_hook = saved;
+        return io_deadline.waitReady(fd, events, deadline_ns);
+    }
+};
+
+const RfbPointerRecordFixture = struct {
+    listener: std.net.Server,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+    cancel: ?*CallCancel = null,
+    cancel_after_first_click: bool = false,
+    arm_ready_hook_on_press: bool = false,
+    masks: [16]u8 = [_]u8{0} ** 16,
+    xs: [16]u16 = [_]u16{0} ** 16,
+    ys: [16]u16 = [_]u16{0} ** 16,
+    mask_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    fn init() !RfbPointerRecordFixture {
+        var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+        return .{ .listener = try addr.listen(.{}) };
+    }
+
+    fn start(self: *RfbPointerRecordFixture) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn close(self: *RfbPointerRecordFixture) void {
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.listener.deinit();
+    }
+
+    fn run(self: *RfbPointerRecordFixture) void {
+        var conn: ?std.net.Stream = null;
+        while (!self.stop.load(.acquire)) {
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = self.listener.stream.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch break;
+            if (rc == 0) continue;
+            const accepted = self.listener.accept() catch break;
+            conn = accepted.stream;
+            break;
+        }
+        const s = conn orelse return;
+        defer s.close();
+        const tv = std.posix.timeval{ .sec = 5, .usec = 0 };
+        std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        rfbHandshakeT(s) catch return;
+
+        var buf: [4096]u8 = undefined;
+        var plen: usize = 0;
+        var pressed = false;
+        while (!self.stop.load(.acquire)) {
+            while (plen > 0) {
+                const typ = buf[0];
+                const need: usize = switch (typ) {
+                    0 => 20,
+                    2 => blk: {
+                        if (plen < 4) break;
+                        const count = std.mem.readInt(u16, buf[2..4], .big);
+                        break :blk 4 + @as(usize, count) * 4;
+                    },
+                    5 => 6,
+                    else => 1,
+                };
+                if (plen < need) break;
+                if (typ == 5) {
+                    const mask = buf[1];
+                    const px = std.mem.readInt(u16, buf[2..4], .big);
+                    const py = std.mem.readInt(u16, buf[4..6], .big);
+                    const idx = self.mask_count.load(.monotonic);
+                    if (idx < self.masks.len) {
+                        self.masks[idx] = mask;
+                        self.xs[idx] = px;
+                        self.ys[idx] = py;
+                    }
+                    _ = self.mask_count.fetchAdd(1, .release);
+                    if (mask != 0) {
+                        if (!pressed and self.arm_ready_hook_on_press) {
+                            RfbReadyHook.allowed.store(1, .release);
+                            RfbReadyHook.arm.store(true, .release);
+                        }
+                        pressed = true;
+                    } else if (pressed) {
+                        pressed = false;
+                        if (self.cancel_after_first_click) {
+                            if (self.cancel) |c| c.cancelled.store(true, .release);
+                        }
+                    }
+                }
+                const rest = plen - need;
+                std.mem.copyForwards(u8, buf[0..rest], buf[need..plen]);
+                plen = rest;
+            }
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = s.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch break;
+            if (rc == 0) continue;
+            if (plen >= buf.len) break;
+            const n = s.read(buf[plen..]) catch break;
+            if (n == 0) break;
+            plen += n;
+        }
+    }
+};
+
+fn rfbServerFullHandshakeT(s: std.net.Stream) !void {
+    try rfbHandshakeT(s);
+    var pf: [20]u8 = undefined;
+    try rfbTestReadExact(s, &pf);
+    if (pf[0] != 0) return error.UnexpectedMessage;
+    var enc_hdr: [4]u8 = undefined;
+    try rfbTestReadExact(s, &enc_hdr);
+    if (enc_hdr[0] != 2) return error.UnexpectedMessage;
+    const count = std.mem.readInt(u16, enc_hdr[2..4], .big);
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        var enc: [4]u8 = undefined;
+        try rfbTestReadExact(s, &enc);
+    }
+}
+
+/// RFB peer accepting two sequential streams for pooled-retirement regression:
+/// consumes handshake plus initial format/encoding messages, then captures
+/// post-handshake bytes per connection until EOF.
+const RfbTwoClipboardFixture = struct {
+    listener: std.net.Server,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+    closed: bool = false,
+    accepted: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    progress: [2]std.atomic.Value(u32) = .{ std.atomic.Value(u32).init(0), std.atomic.Value(u32).init(0) },
+    wire: [2][256]u8 = undefined,
+    lens: [2]usize = [_]usize{0} ** 2,
+
+    fn init() !RfbTwoClipboardFixture {
+        var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+        return .{ .listener = try addr.listen(.{}) };
+    }
+
+    fn start(self: *RfbTwoClipboardFixture) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn close(self: *RfbTwoClipboardFixture) void {
+        if (self.closed) return;
+        self.closed = true;
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.thread = null;
+        self.listener.deinit();
+    }
+
+    fn run(self: *RfbTwoClipboardFixture) void {
+        var idx: usize = 0;
+        while (idx < 2 and !self.stop.load(.acquire)) {
+            var conn: ?std.net.Stream = null;
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.listener.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch return;
+                if (rc == 0) continue;
+                const accepted = self.listener.accept() catch return;
+                conn = accepted.stream;
+                break;
+            }
+            const s = conn orelse return;
+            _ = self.accepted.fetchAdd(1, .release);
+            const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
+            std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+            rfbServerFullHandshakeT(s) catch {
+                s.close();
+                return;
+            };
+            var len: usize = 0;
+            while (!self.stop.load(.acquire) and len < self.wire[idx].len) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = s.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch break;
+                if (rc == 0) continue;
+                const n = s.read(self.wire[idx][len..]) catch break;
+                if (n == 0) break;
+                len += n;
+                self.progress[idx].store(@intCast(len), .release);
+            }
+            self.lens[idx] = len;
+            s.close();
+            idx += 1;
+        }
+    }
+};
+
 /// Minimal RFB server: completes one handshake, then drains client
 /// messages until the client disconnects.
 fn fakeRfbThread(listener: std.net.Server) void {
@@ -3816,6 +5302,220 @@ fn fakeHelperThread(listener: std.net.Server) void {
     }
 }
 
+/// Scripted WinMCP agent for backend-routing tests. Bounded start/close:
+/// poll loops observe stop while idle or active so early test failures never
+/// strand the helper thread or block in accept/read.
+const TestAgent = struct {
+    const max_recorded_requests = 32;
+    const max_recorded_len = 512;
+
+    listener: std.net.Server,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+    old_unknown: bool = false,
+    reject_scroll: bool = false,
+    close_without_reply: bool = false,
+    close_on_scroll_call: u32 = 0,
+    cursor_reject: bool = false,
+    cursor_reject_resp: []const u8 = "{\"status\":\"error\",\"message\":\"Requested cursor mode requires native DLL cursor support\"}\n",
+    marker_reject: bool = false,
+    screenshot_resp: ?[]const u8 = null,
+    scroll_resp: ?[]const u8 = null,
+    scroll_responses: [12]?[]const u8 = .{ null, null, null, null, null, null, null, null, null, null, null, null },
+    clipboard_responses: [10]?[]const u8 = .{ null, null, null, null, null, null, null, null, null, null },
+    mouse_scroll_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    paste_text_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    clipboard_set_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    clipboard_get_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    mouse_click_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    click_marker_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    screenshot_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    scroll_amounts: [12]i32 = [_]i32{0} ** 12,
+    scroll_amount_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    screenshot_cursor_modes: [16]i32 = [_]i32{-1} ** 16,
+    screenshot_cursor_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    request_buf: [max_recorded_requests][max_recorded_len]u8 = undefined,
+    request_len: [max_recorded_requests]usize = [_]usize{0} ** max_recorded_requests,
+    request_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    fn hasCommand(req: []const u8, command: []const u8) bool {
+        var pat_buf: [128]u8 = undefined;
+        const pat = std.fmt.bufPrint(&pat_buf, "\"command\":\"{s}\"", .{command}) catch return false;
+        return std.mem.indexOf(u8, req, pat) != null;
+    }
+
+    fn recordRequest(self: *TestAgent, req: []const u8) void {
+        const idx = self.request_count.load(.monotonic);
+        if (idx < max_recorded_requests) {
+            const n = @min(req.len, max_recorded_len);
+            @memcpy(self.request_buf[idx][0..n], req[0..n]);
+            self.request_len[idx] = n;
+        }
+        _ = self.request_count.fetchAdd(1, .release);
+    }
+
+    fn requestCount(self: *TestAgent) usize {
+        return @intCast(self.request_count.load(.acquire));
+    }
+
+    fn recordedRequest(self: *TestAgent, idx: usize) []const u8 {
+        if (idx >= self.requestCount() or idx >= max_recorded_requests) return "";
+        return self.request_buf[idx][0..self.request_len[idx]];
+    }
+
+    fn findRequest(self: *TestAgent, needle: []const u8) ?[]const u8 {
+        var i: usize = 0;
+        while (i < self.requestCount()) : (i += 1) {
+            const req = self.recordedRequest(i);
+            if (std.mem.indexOf(u8, req, needle) != null) return req;
+        }
+        return null;
+    }
+
+    fn recordIntField(req: []const u8, key: []const u8, dst: []i32, count: *std.atomic.Value(u32)) void {
+        const pos = std.mem.indexOf(u8, req, key) orelse return;
+        var end = pos + key.len;
+        while (end < req.len and req[end] != ',' and req[end] != '}') : (end += 1) {}
+        const value = std.fmt.parseInt(i32, req[pos + key.len .. end], 10) catch return;
+        const idx = count.load(.monotonic);
+        if (idx < dst.len) dst[idx] = value;
+        _ = count.fetchAdd(1, .release);
+    }
+
+    fn recordScrollAmount(self: *TestAgent, req: []const u8) void {
+        recordIntField(req, "\"amount\":", &self.scroll_amounts, &self.scroll_amount_count);
+    }
+
+    fn recordScreenshotCursor(self: *TestAgent, req: []const u8) void {
+        recordIntField(req, "\"cursor\":", &self.screenshot_cursor_modes, &self.screenshot_cursor_count);
+    }
+
+    fn start(self: *TestAgent) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn close(self: *TestAgent) void {
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.listener.deinit();
+    }
+
+    fn run(self: *TestAgent) void {
+        var lst = self.listener;
+        var active: ?std.net.Stream = null;
+        defer if (active) |s| s.close();
+        var buf: [8192]u8 = undefined;
+        var plen: usize = 0;
+        while (!self.stop.load(.acquire)) {
+            if (active == null) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = lst.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch break;
+                if (rc == 0) continue;
+                const accepted = lst.accept() catch break;
+                const snd_tv = std.posix.timeval{ .sec = 5, .usec = 0 };
+                std.posix.setsockopt(accepted.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch |err| log.warn("test agent SNDTIMEO failed: {}", .{err});
+                active = accepted.stream;
+                continue;
+            }
+            const s = active.?;
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = s.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch break;
+            if (rc == 0) continue;
+            if (plen >= buf.len) break;
+            const n = s.read(buf[plen..]) catch {
+                s.close();
+                active = null;
+                plen = 0;
+                continue;
+            };
+            if (n == 0) {
+                s.close();
+                active = null;
+                plen = 0;
+                continue;
+            }
+            var line_start: usize = 0;
+            var i: usize = plen;
+            plen += n;
+            while (i < plen) : (i += 1) {
+                if (buf[i] != '\n') continue;
+                const req = buf[line_start..i];
+                self.recordRequest(req);
+                var drop_reply = self.close_without_reply;
+                var resp: []const u8 = "{\"status\":\"ok\"}\n";
+                if (hasCommand(req, "mouse_scroll")) {
+                    const call_no = self.mouse_scroll_calls.fetchAdd(1, .monotonic) + 1;
+                    self.recordScrollAmount(req);
+                    if (self.close_on_scroll_call != 0 and call_no == self.close_on_scroll_call) drop_reply = true;
+                    if (self.old_unknown) {
+                        resp = "{\"status\":\"error\",\"message\":\"Unknown command: mouse_scroll\"}\n";
+                    } else if (self.reject_scroll) {
+                        resp = "{\"status\":\"error\",\"message\":\"custom scroll rejection\"}\n";
+                    } else if (call_no - 1 < self.scroll_responses.len and self.scroll_responses[call_no - 1] != null) {
+                        resp = self.scroll_responses[call_no - 1].?;
+                    } else if (self.scroll_resp) |r| {
+                        resp = r;
+                    }
+                } else if (hasCommand(req, "paste_text")) {
+                    _ = self.paste_text_calls.fetchAdd(1, .monotonic);
+                    if (self.old_unknown) {
+                        resp = "{\"status\":\"error\",\"message\":\"Unknown command: paste_text\"}\n";
+                    }
+                } else if (hasCommand(req, "clipboard_set")) {
+                    _ = self.clipboard_set_calls.fetchAdd(1, .monotonic);
+                    if (self.old_unknown) {
+                        resp = "{\"status\":\"error\",\"message\":\"Unknown command: clipboard_set\"}\n";
+                    }
+                } else if (hasCommand(req, "clipboard_get")) {
+                    const call_idx = self.clipboard_get_calls.fetchAdd(1, .monotonic);
+                    resp = if (call_idx < self.clipboard_responses.len and self.clipboard_responses[call_idx] != null)
+                        self.clipboard_responses[call_idx].?
+                    else
+                        "{\"status\":\"ok\",\"data\":{\"text\":\"agent clipboard\"}}\n";
+                } else if (hasCommand(req, "mouse_click")) {
+                    _ = self.mouse_click_calls.fetchAdd(1, .monotonic);
+                } else if (hasCommand(req, "click_marker")) {
+                    _ = self.click_marker_calls.fetchAdd(1, .monotonic);
+                    if (self.marker_reject) {
+                        resp = "{\"status\":\"error\",\"message\":\"marker request rejected\"}\n";
+                    }
+                } else if (hasCommand(req, "screenshot")) {
+                    _ = self.screenshot_calls.fetchAdd(1, .monotonic);
+                    self.recordScreenshotCursor(req);
+                    if (self.cursor_reject and std.mem.indexOf(u8, req, "\"cursor\":1") != null) {
+                        resp = self.cursor_reject_resp;
+                    } else {
+                        resp = self.screenshot_resp orelse "{\"status\":\"error\",\"message\":\"no screenshot\"}\n";
+                    }
+                } else if (hasCommand(req, "screen_info")) {
+                    resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true}],\"dpi\":96}}\n";
+                }
+                if (drop_reply) {
+                    s.close();
+                    active = null;
+                    plen = 0;
+                    break;
+                }
+                s.writeAll(resp) catch return;
+                line_start = i + 1;
+            }
+            if (active == null) continue;
+            if (line_start > 0) {
+                std.mem.copyForwards(u8, buf[0 .. plen - line_start], buf[line_start..plen]);
+                plen -= line_start;
+            }
+        }
+    }
+};
+
 fn resultText(v: JsonValue) []const u8 {
     if (v != .object) return "";
     const c = v.object.get("content") orelse return "";
@@ -3846,6 +5546,35 @@ fn freeTextResult(allocator: std.mem.Allocator, v: JsonValue) void {
         }
     }
     outer.deinit();
+}
+
+const TestJpeg = struct {
+    response: []u8,
+    b64_len: usize,
+    jpeg_len: usize,
+};
+
+/// Real 64x64 gradient JPEG (411 bytes) well below the removed 32 KiB
+/// compressed-size heuristic, used to prove agent screenshot routing accepts
+/// small valid captures.
+const test_jpeg_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCABAAEADASIAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAAAAQF/8QAFhABAQEAAAAAAAAAAAAAAAAAABNh/8QAFgEBAQEAAAAAAAAAAAAAAAAAAAUE/8QAFREBAQAAAAAAAAAAAAAAAAAAABP/2gAMAwEAAhEDEQA/AMiZNXPCeK1kuaSZNXPCeFiaSZNXPCeFiaSZNXPCeFiauZNXMmkWbppJk1cyZYmkmTVzJliaSZNXMmWJq54TxVMmk2bppZ4TxVMmWJpZ4TxVMmWJpZ4TxVMmWJq54TxXMmkWb5pJ4TxXMmWJpJ4TxXMmWJpJ4TxXMmWJv//Z";
+
+fn makeTestJpeg(allocator: std.mem.Allocator, width: i64, height: i64) !TestJpeg {
+    try std.testing.expect(std.mem.startsWith(u8, test_jpeg_b64, "/9j/"));
+    const jpeg_len = test_jpeg_b64.len * 3 / 4;
+    try std.testing.expectEqual(@as(usize, 411), jpeg_len);
+    try std.testing.expect(jpeg_len < 32768);
+    const response = try std.fmt.allocPrint(
+        allocator,
+        "{{\"status\":\"ok\",\"data\":{{\"width\":{d},\"height\":{d},\"jpeg_bytes\":{d},\"content\":\"{s}\"}}}}\n",
+        .{ width, height, jpeg_len, test_jpeg_b64 },
+    );
+    return .{ .response = response, .b64_len = test_jpeg_b64.len, .jpeg_len = jpeg_len };
+}
+
+fn expectJpegBase64(data: []const u8, expected_len: usize) !void {
+    try std.testing.expectEqual(expected_len, data.len);
+    try std.testing.expect(std.mem.startsWith(u8, data, "/9j/"));
 }
 
 test "helper move commits overlay estimate only on status ok" {
@@ -5748,6 +7477,1828 @@ test "agent-only endpoint refuses RFB acquisition" {
         .helper_port = 9800,
     };
     try std.testing.expectError(error.VncNotConfigured, pool.acquire(&ep, null));
+}
+
+fn agentOnlyConfig(a: std.mem.Allocator, helper_port: u16) ![]u8 {
+    return std.fmt.allocPrint(
+        a,
+        "{{\"endpoints\":[{{\"id\":\"agent\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"winmcp\":{{\"port\":" ++
+            "{d}" ++ "}}}}}}]}}",
+        .{helper_port},
+    );
+}
+
+test "agent-first scroll/paste/clipboard/click work on agent-only endpoint" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const jpeg = try makeTestJpeg(allocator, 0, 0);
+    defer allocator.free(jpeg.response);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .screenshot_resp = jpeg.response,
+    };
+    defer agent.close();
+    try agent.start();
+
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const scroll1 = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":3}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll1), "Scrolled up 3") != null);
+    const scroll2 = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":120}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll2), "Scrolled up 120") != null);
+    const scroll3 = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":-201}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll3), "Scrolled down 201") != null);
+    try std.testing.expectEqual(@as(u32, 6), agent.scroll_amount_count.load(.acquire));
+    const expected_amounts = [_]i32{ 3, 100, 20, -100, -100, -1 };
+    for (expected_amounts, 0..) |v, i| {
+        try std.testing.expectEqual(v, agent.scroll_amounts[i]);
+        const req = agent.recordedRequest(i);
+        try std.testing.expect(std.mem.indexOf(u8, req, "\"command\":\"mouse_scroll\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, req, "\"x\":10,\"y\":20,") != null);
+    }
+
+    const bad_min = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":-9223372036854775808}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(bad_min), "out of range") != null);
+    try std.testing.expect(bad_min.object.get("isError").?.bool);
+    const bad_max = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":501}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(bad_max), "out of range") != null);
+    try std.testing.expect(bad_max.object.get("isError").?.bool);
+    try std.testing.expectEqual(@as(u32, 6), agent.mouse_scroll_calls.load(.acquire));
+
+    const set_text = "agent \"set\"\nline\\caf\u{00e9}";
+    const set_escaped = try helper.jsonEscape(allocator, set_text);
+    defer allocator.free(set_escaped);
+    const set_args_json = try std.fmt.allocPrint(arena.allocator(), "{{\"text\":\"{s}\"}}", .{set_escaped});
+    const set_res = try toolClipboardSet(arena.allocator(), try testArgs(arena.allocator(), set_args_json));
+    try std.testing.expectEqualStrings("Clipboard set", resultText(set_res));
+    try std.testing.expectEqual(@as(u32, 1), agent.clipboard_set_calls.load(.acquire));
+    const set_expected = try std.fmt.allocPrint(allocator, "{{\"command\":\"clipboard_set\",\"text\":\"{s}\"}}", .{set_escaped});
+    defer allocator.free(set_expected);
+    try std.testing.expectEqualStrings(set_expected, agent.findRequest("\"command\":\"clipboard_set\"") orelse return error.TestUnexpectedResult);
+
+    const paste_text = "agent \"paste\"\ttab\n\u{65e5}\u{672c}\u{8a9e}";
+    const paste_escaped = try helper.jsonEscape(allocator, paste_text);
+    defer allocator.free(paste_escaped);
+    const paste_args_json = try std.fmt.allocPrint(arena.allocator(), "{{\"text\":\"{s}\"}}", .{paste_escaped});
+    const paste_res = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), paste_args_json));
+    try std.testing.expectEqualStrings("Text pasted", resultText(paste_res));
+    try std.testing.expectEqual(@as(u32, 1), agent.paste_text_calls.load(.acquire));
+    const paste_expected = try std.fmt.allocPrint(allocator, "{{\"command\":\"paste_text\",\"text\":\"{s}\"}}", .{paste_escaped});
+    defer allocator.free(paste_expected);
+    try std.testing.expectEqualStrings(paste_expected, agent.findRequest("\"command\":\"paste_text\"") orelse return error.TestUnexpectedResult);
+
+    const get_res = try toolClipboardGet(arena.allocator(), null);
+    try std.testing.expectEqualStrings("agent clipboard", resultText(get_res));
+    try std.testing.expectEqual(@as(u32, 1), agent.clipboard_get_calls.load(.acquire));
+
+    // Click confirmation uses agent screenshot (zero dims resolved through
+    // screen_info) instead of RFB; no VNC is configured for this endpoint.
+    const click_start = agent.requestCount();
+    const click_res = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Clicked at (10, 20)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Click marker requested at click location (agent acknowledged; painting not confirmed)") != null);
+    const content = click_res.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 2), content.items.len);
+    try std.testing.expectEqualStrings("image", content.items[1].object.get("type").?.string);
+    try expectJpegBase64(content.items[1].object.get("data").?.string, jpeg.b64_len);
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_click_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.click_marker_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+    try std.testing.expectEqual(click_start + 4, agent.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, agent.recordedRequest(click_start), "\"command\":\"mouse_click\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent.recordedRequest(click_start + 1), "\"command\":\"click_marker\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent.recordedRequest(click_start + 2), "\"command\":\"screenshot\",\"quality\":65,\"cursor\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent.recordedRequest(click_start + 3), "\"command\":\"screen_info\"") != null);
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_cursor_count.load(.acquire));
+    try std.testing.expectEqual(@as(i32, 1), agent.screenshot_cursor_modes[0]);
+}
+
+test "old agent unknown commands fall back to RFB" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var rfb = try RfbHoldFixture.init(1);
+    defer rfb.close();
+    try rfb.start();
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .old_unknown = true,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"old\",\"host\":\"127.0.0.1\",\"port\":{d},\"helper_port\":{d},\"default\":true}}]}}",
+        .{ rfb.listener.listen_address.getPort(), agent.listener.listen_address.getPort() },
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const scroll_res = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":2}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll_res), "Scrolled up 2") != null);
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_scroll_calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), pool.entries.count());
+
+    const paste_res = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"fallback\"}"));
+    try std.testing.expectEqualStrings("Text pasted", resultText(paste_res));
+    try std.testing.expectEqual(@as(u32, 1), agent.paste_text_calls.load(.acquire));
+
+    const set_res = try toolClipboardSet(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"via agent\"}"));
+    try std.testing.expectEqualStrings("Clipboard set", resultText(set_res));
+    try std.testing.expectEqual(@as(u32, 1), agent.clipboard_set_calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), pool.entries.count());
+}
+
+test "explicit agent rejection is surfaced without RFB fallback" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    // Configure a live RFB peer so any replay attempt would create a pooled
+    // connection; a rejection must return before touching it.
+    var rfb = try RfbHoldFixture.init(1);
+    defer rfb.close();
+    try rfb.start();
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .reject_scroll = true,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"helper_port\":{d},\"default\":true}}]}}",
+        .{ rfb.listener.listen_address.getPort(), agent.listener.listen_address.getPort() },
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const r = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":1}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "Helper rejected mouse_scroll") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "custom scroll rejection") != null);
+    try std.testing.expect(r.object.get("isError").?.bool);
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_scroll_calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), pool.entries.count());
+}
+
+test "scroll partial progress and nonconforming replies" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{ .listener = try h_addr.listen(.{}) };
+    agent.scroll_responses = .{
+        "{\"status\":\"ok\"}\n",
+        "{\"status\":\"error\",\"message\":\"second chunk failed\"}\n",
+        "not json\n",
+        "{\"status\":\"error\",\"message\":\"Unknown command: paste_text\"}\n",
+        "{\"status\":\"ok\",\"message\":\"Unknown command: mouse_scroll\"}\n",
+        "{\"status\":\"error\"}\n",
+        "{\"status\":\"ok\"}\n",
+        "not json\n",
+        null,
+        null,
+        null,
+        null,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const partial = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":150}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(partial), "100 of 150") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(partial), "second chunk failed") != null);
+    try std.testing.expect(partial.object.get("isError").?.bool);
+    try std.testing.expectEqual(@as(u32, 2), agent.scroll_amount_count.load(.acquire));
+    try std.testing.expectEqual(@as(i32, 100), agent.scroll_amounts[0]);
+    try std.testing.expectEqual(@as(i32, 50), agent.scroll_amounts[1]);
+
+    const malformed = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":1}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(malformed), "malformed or nonconforming") != null);
+    try std.testing.expect(malformed.object.get("isError").?.bool);
+
+    const wrong_cmd = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":1}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(wrong_cmd), "Helper rejected mouse_scroll") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(wrong_cmd), "Unknown command: paste_text") != null);
+    try std.testing.expect(wrong_cmd.object.get("isError").?.bool);
+
+    const status_ok = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":1}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(status_ok), "Scrolled up 1") != null);
+
+    const missing_msg = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":1}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(missing_msg), "malformed or nonconforming") != null);
+    try std.testing.expect(missing_msg.object.get("isError").?.bool);
+
+    // A lost/malformed reply after confirmed chunks reports the known
+    // progress and does not replay the scroll over RFB.
+    const partial_unknown = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":150}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(partial_unknown), "confirmed 100 of 150") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(partial_unknown), "outcome of the next 50 is unknown") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(partial_unknown), "Not replaying over RFB") != null);
+    try std.testing.expect(partial_unknown.object.get("isError").?.bool);
+    try std.testing.expectEqual(@as(u32, 8), agent.scroll_amount_count.load(.acquire));
+    try std.testing.expectEqual(@as(i32, 100), agent.scroll_amounts[6]);
+    try std.testing.expectEqual(@as(i32, 50), agent.scroll_amounts[7]);
+    try std.testing.expectEqual(@as(u32, 8), agent.mouse_scroll_calls.load(.acquire));
+}
+
+test "agent EOF transport failures are errors and never touch RFB" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var rfb = try RfbHoldFixture.init(1);
+    defer rfb.close();
+    try rfb.start();
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .close_without_reply = true,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"helper_port\":{d},\"default\":true}}]}}",
+        .{ rfb.listener.listen_address.getPort(), agent.listener.listen_address.getPort() },
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const scroll_r = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":1}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll_r), "reply was lost") != null);
+    try std.testing.expect(scroll_r.object.get("isError").?.bool);
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_scroll_calls.load(.acquire));
+
+    const get_r = try toolClipboardGet(arena.allocator(), null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(get_r), "reply was lost") != null);
+    try std.testing.expect(get_r.object.get("isError").?.bool);
+    try std.testing.expectEqual(@as(u32, 1), agent.clipboard_get_calls.load(.acquire));
+
+    const paste_r = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"once\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(paste_r), "reply was lost") != null);
+    try std.testing.expect(paste_r.object.get("isError").?.bool);
+    try std.testing.expectEqual(@as(u32, 1), agent.paste_text_calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), pool.entries.count());
+}
+
+test "scroll later-chunk EOF and unknown command do not touch configured RFB" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var rfb = try RfbHoldFixture.init(1);
+    defer rfb.close();
+    try rfb.start();
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .close_on_scroll_call = 2,
+    };
+    agent.scroll_responses = .{
+        "{\"status\":\"ok\"}\n",
+        null,
+        "{\"status\":\"ok\"}\n",
+        "{\"status\":\"error\",\"message\":\"Unknown command: mouse_scroll\"}\n",
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"helper_port\":{d},\"default\":true}}]}}",
+        .{ rfb.listener.listen_address.getPort(), agent.listener.listen_address.getPort() },
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const eof_r = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":150}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(eof_r), "confirmed 100 of 150") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(eof_r), "outcome of the next 50 is unknown") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(eof_r), "Not replaying over RFB") != null);
+    try std.testing.expect(eof_r.object.get("isError").?.bool);
+
+    const unknown_r = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":150}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(unknown_r), "confirmed 100 of 150") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(unknown_r), "did not run the next chunk") != null);
+    try std.testing.expect(unknown_r.object.get("isError").?.bool);
+
+    try std.testing.expectEqual(@as(u32, 4), agent.mouse_scroll_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 4), agent.scroll_amount_count.load(.acquire));
+    const expected_amounts = [_]i32{ 100, 50, 100, 50 };
+    for (expected_amounts, 0..) |v, i| try std.testing.expectEqual(v, agent.scroll_amounts[i]);
+    try std.testing.expectEqual(@as(usize, 0), pool.entries.count());
+}
+
+test "RFB scroll write failure preserves completed notches" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var fixture = try RfbNotchDropFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const r = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":2}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "RFB scroll confirmed 1 of 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "unknown") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "notches remain unsent") != null);
+    try std.testing.expect(r.object.get("isError") != null and r.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "Tool error") == null);
+    try std.testing.expectEqual(@as(u32, 1), fixture.notches.load(.acquire));
+}
+
+test "RFB double click rechecks cancellation after pacing before second press" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    var cancel = CallCancel{};
+    beginCallTracking(&cancel);
+
+    var fixture = try RfbPointerRecordFixture.init();
+    fixture.cancel = &cancel;
+    fixture.cancel_after_first_click = true;
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        beginCallTracking(null);
+        cancel.deinit();
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const r = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"double\":true}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "first RFB click completed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "second click was not sent") != null);
+    try std.testing.expect(r.object.get("isError") != null and r.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "Tool error") == null);
+    try std.testing.expectEqual(@as(u32, 2), fixture.mask_count.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 1), fixture.masks[0]);
+    try std.testing.expectEqual(@as(u8, 0), fixture.masks[1]);
+}
+
+test "RFB second press readiness across expiry is not sent" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    RfbReadyHook.reset();
+    io_deadline.test_wait_hook = RfbReadyHook.hook;
+    defer {
+        io_deadline.test_wait_hook = null;
+        RfbReadyHook.reset();
+    }
+
+    var cancel = CallCancel{};
+    cancel.deadline_ns = monotonic.nowNs() + 250 * std.time.ns_per_ms;
+    beginCallTracking(&cancel);
+
+    var fixture = try RfbPointerRecordFixture.init();
+    fixture.arm_ready_hook_on_press = true;
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        beginCallTracking(null);
+        cancel.deinit();
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const r = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"double\":true}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "first RFB click completed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "second click was not sent") != null);
+    try std.testing.expect(r.object.get("isError") != null and r.object.get("isError").?.bool);
+    try std.testing.expect(RfbReadyHook.entered.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), fixture.mask_count.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 1), fixture.masks[0]);
+    try std.testing.expectEqual(@as(u8, 0), fixture.masks[1]);
+}
+
+test "RFB click near deadline starts no press or completes its release" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    var cancel = CallCancel{};
+    cancel.deadline_ns = monotonic.nowNs() + 55 * std.time.ns_per_ms;
+    beginCallTracking(&cancel);
+
+    var fixture = try RfbPointerRecordFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        beginCallTracking(null);
+        cancel.deinit();
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const r = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
+    const text = resultText(r);
+    try std.testing.expect(std.mem.indexOf(u8, text, "release failed") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "button may still be held") == null);
+    if (std.mem.indexOf(u8, text, "Clicked at (10, 20)") != null) {
+        var waited: usize = 0;
+        while (fixture.mask_count.load(.acquire) < 2 and waited < 200) : (waited += 1) {
+            std.Thread.sleep(2 * std.time.ns_per_ms);
+        }
+        try std.testing.expectEqual(@as(u32, 2), fixture.mask_count.load(.acquire));
+        try std.testing.expectEqual(@as(u8, 1), fixture.masks[0]);
+        try std.testing.expectEqual(@as(u8, 0), fixture.masks[1]);
+    } else {
+        try std.testing.expect(std.mem.indexOf(u8, text, "click was not sent") != null);
+        std.Thread.sleep(20 * std.time.ns_per_ms);
+        try std.testing.expectEqual(@as(u32, 0), fixture.mask_count.load(.acquire));
+    }
+}
+
+test "RFB partial clipboard write retires stream so pool reconnects fresh" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var fixture = try RfbTwoClipboardFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    var pools_live = true;
+    var c1 = CallCancel{};
+    var c2 = CallCancel{};
+    var c1_live = false;
+    var c2_live = false;
+    defer {
+        beginCallTracking(null);
+        if (c2_live) c2.deinit();
+        if (c1_live) c1.deinit();
+        if (pools_live) {
+            h_pool.deinit();
+            pool.deinit();
+            connections = null;
+            helper_connections = null;
+            global_registry = null;
+        }
+    }
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    c1.deadline_ns = monotonic.nowNs() + 150 * std.time.ns_per_ms;
+    beginCallTracking(&c1);
+    c1_live = true;
+    const client1 = try pool.acquire(ep, &c1);
+    try std.testing.expect(client1.connected.load(.acquire));
+
+    {
+        io_deadline.test_wait_hook = RfbReadyHook.hook;
+        defer {
+            io_deadline.test_wait_hook = null;
+            RfbReadyHook.reset();
+        }
+        RfbReadyHook.reset();
+        RfbReadyHook.allowed.store(1, .release);
+        RfbReadyHook.arm.store(true, .release);
+        try std.testing.expectError(error.Disconnected, client1.sendClipboard("abc"));
+        try std.testing.expect(RfbReadyHook.entered.load(.acquire));
+    }
+    try std.testing.expect(!client1.connected.load(.acquire));
+    try std.testing.expect(client1.shut_down.load(.acquire));
+    try std.testing.expect(client1.torn_down);
+
+    beginCallTracking(null);
+    c1.deinit();
+    c1_live = false;
+
+    c2.deadline_ns = monotonic.nowNs() + std.time.ns_per_s;
+    beginCallTracking(&c2);
+    c2_live = true;
+    const client2 = try pool.acquire(ep, &c2);
+    try std.testing.expect(client2 != client1);
+    try std.testing.expect(client2.connected.load(.acquire));
+    try client2.sendClipboard("xyz");
+    var waited: usize = 0;
+    while (fixture.progress[1].load(.acquire) < 11 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[1].load(.acquire) >= 11);
+    beginCallTracking(null);
+    c2.deinit();
+    c2_live = false;
+
+    h_pool.deinit();
+    pool.deinit();
+    pools_live = false;
+    connections = null;
+    helper_connections = null;
+    global_registry = null;
+    fixture.close();
+
+    try std.testing.expectEqual(@as(u32, 2), fixture.accepted.load(.acquire));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 6, 0, 0, 0, 0, 0, 0, 3 }, fixture.wire[0][0..fixture.lens[0]]);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 6, 0, 0, 0, 0, 0, 0, 3, 'x', 'y', 'z' }, fixture.wire[1][0..fixture.lens[1]]);
+}
+
+test "RFB paste expiry after Control down releases Control and reports progress" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var fixture = try RfbTwoClipboardFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    var cancel = CallCancel{};
+    var cancel_live = false;
+    const pools_live = true;
+    defer {
+        beginCallTracking(null);
+        if (cancel_live) cancel.deinit();
+        if (pools_live) {
+            h_pool.deinit();
+            pool.deinit();
+            connections = null;
+            helper_connections = null;
+            global_registry = null;
+        }
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    const client = try pool.getOrConnect(ep);
+    try std.testing.expect(client.connected.load(.acquire));
+
+    cancel.deadline_ns = monotonic.nowNs() + 600 * std.time.ns_per_ms;
+    beginCallTracking(&cancel);
+    cancel_live = true;
+    RfbCallBlockHook.reset(4, 1);
+    io_deadline.test_wait_hook = RfbCallBlockHook.hook;
+    defer {
+        io_deadline.test_wait_hook = null;
+        RfbCallBlockHook.reset(0, 0);
+    }
+
+    const args = try testArgs(arena.allocator(), "{\"text\":\"xyz\"}");
+    const r = try toolPasteText(arena.allocator(), args);
+    const text = resultText(r);
+    try std.testing.expect(r.object.get("isError") != null and r.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, text, "clipboard was updated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "V down was not sent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "released in cleanup") != null);
+    try std.testing.expectEqual(@as(u32, 5), RfbCallBlockHook.calls);
+    try std.testing.expect(RfbCallBlockHook.entered.load(.acquire));
+    try std.testing.expect(client.connected.load(.acquire));
+
+    var waited: usize = 0;
+    while (fixture.progress[0].load(.acquire) < 27 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[0].load(.acquire) >= 27);
+    const expected = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x00\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected, fixture.wire[0][0..expected.len]);
+}
+
+test "RFB paste failed cleanup retires stream and next call gets fresh connection" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var fixture = try RfbTwoClipboardFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    var c1 = CallCancel{};
+    var c2 = CallCancel{};
+    var c1_live = false;
+    var c2_live = false;
+    const pools_live = true;
+    defer {
+        beginCallTracking(null);
+        if (c2_live) c2.deinit();
+        if (c1_live) c1.deinit();
+        if (pools_live) {
+            h_pool.deinit();
+            pool.deinit();
+            connections = null;
+            helper_connections = null;
+            global_registry = null;
+        }
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    const client1 = try pool.getOrConnect(ep);
+    try std.testing.expect(client1.connected.load(.acquire));
+
+    c1.deadline_ns = monotonic.nowNs() + 600 * std.time.ns_per_ms;
+    beginCallTracking(&c1);
+    c1_live = true;
+    RfbCallBlockHook.reset(4, 2);
+    io_deadline.test_wait_hook = RfbCallBlockHook.hook;
+    defer {
+        io_deadline.test_wait_hook = null;
+        RfbCallBlockHook.reset(0, 0);
+    }
+
+    const r1 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"xyz\"}"));
+    const text1 = resultText(r1);
+    try std.testing.expect(r1.object.get("isError") != null and r1.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "Cleanup release failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "RFB stream was retired") != null);
+    try std.testing.expect(!client1.connected.load(.acquire));
+    try std.testing.expect(client1.shut_down.load(.acquire));
+    try std.testing.expect(client1.torn_down);
+    try std.testing.expectEqual(@as(u32, 5), RfbCallBlockHook.calls);
+
+    io_deadline.test_wait_hook = null;
+    RfbCallBlockHook.reset(0, 0);
+    beginCallTracking(null);
+    c1.deinit();
+    c1_live = false;
+
+    c2.deadline_ns = monotonic.nowNs() + std.time.ns_per_s;
+    beginCallTracking(&c2);
+    c2_live = true;
+    const r2 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"ok\"}"));
+    try std.testing.expectEqualStrings("Text pasted", resultText(r2));
+    beginCallTracking(null);
+    c2.deinit();
+    c2_live = false;
+
+    var waited: usize = 0;
+    while (fixture.progress[1].load(.acquire) < 42 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[1].load(.acquire) >= 42);
+    try std.testing.expectEqual(@as(u32, 2), fixture.accepted.load(.acquire));
+    const expected1 = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected1, fixture.wire[0][0..expected1.len]);
+    const expected2 = "\x06\x00\x00\x00\x00\x00\x00\x02ok\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x01\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected2, fixture.wire[1][0..expected2.len]);
+}
+
+test "RFB paste hard cancel after Control down releases Control and retires generation" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var fixture = try RfbTwoClipboardFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    var c1 = CallCancel{};
+    var c2 = CallCancel{};
+    var c1_live = false;
+    var c2_live = false;
+    const pools_live = true;
+    defer {
+        beginCallTracking(null);
+        if (c2_live) c2.deinit();
+        if (c1_live) c1.deinit();
+        if (pools_live) {
+            h_pool.deinit();
+            pool.deinit();
+            connections = null;
+            helper_connections = null;
+            global_registry = null;
+        }
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    const client1 = try pool.getOrConnect(ep);
+    try std.testing.expect(client1.connected.load(.acquire));
+
+    c1.deadline_ns = monotonic.nowNs() + 600 * std.time.ns_per_ms;
+    beginCallTracking(&c1);
+    c1_live = true;
+    RfbCallBlockHook.resetCancel(&c1, 4, 1, 0, 0);
+    io_deadline.test_wait_hook = RfbCallBlockHook.hook;
+    defer {
+        io_deadline.test_wait_hook = null;
+        RfbCallBlockHook.reset(0, 0);
+    }
+
+    const r1 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"xyz\"}"));
+    const text1 = resultText(r1);
+    try std.testing.expect(r1.object.get("isError") != null and r1.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "clipboard was updated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "V down was not sent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "released in cleanup") != null);
+    try std.testing.expectEqual(@as(u32, 1), RfbCallBlockHook.cancel_hits.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 5), RfbCallBlockHook.calls);
+    try std.testing.expect(!client1.connected.load(.acquire));
+    try std.testing.expect(client1.shut_down.load(.acquire));
+    try std.testing.expect(client1.torn_down);
+
+    var waited: usize = 0;
+    while (fixture.progress[0].load(.acquire) < 27 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[0].load(.acquire) >= 27);
+    const expected1 = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x00\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected1, fixture.wire[0][0..expected1.len]);
+
+    io_deadline.test_wait_hook = null;
+    RfbCallBlockHook.reset(0, 0);
+    beginCallTracking(null);
+    c1.deinit();
+    c1_live = false;
+
+    c2.deadline_ns = monotonic.nowNs() + std.time.ns_per_s;
+    beginCallTracking(&c2);
+    c2_live = true;
+    const r2 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"ok\"}"));
+    try std.testing.expectEqualStrings("Text pasted", resultText(r2));
+    beginCallTracking(null);
+    c2.deinit();
+    c2_live = false;
+
+    waited = 0;
+    while (fixture.progress[1].load(.acquire) < 42 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[1].load(.acquire) >= 42);
+    try std.testing.expectEqual(@as(u32, 2), fixture.accepted.load(.acquire));
+    const expected2 = "\x06\x00\x00\x00\x00\x00\x00\x02ok\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x01\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected2, fixture.wire[1][0..expected2.len]);
+}
+
+test "RFB paste hard cancel failed cleanup retires stream and next call gets fresh connection" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var fixture = try RfbTwoClipboardFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    var c1 = CallCancel{};
+    var c2 = CallCancel{};
+    var c1_live = false;
+    var c2_live = false;
+    const pools_live = true;
+    defer {
+        beginCallTracking(null);
+        if (c2_live) c2.deinit();
+        if (c1_live) c1.deinit();
+        if (pools_live) {
+            h_pool.deinit();
+            pool.deinit();
+            connections = null;
+            helper_connections = null;
+            global_registry = null;
+        }
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    const client1 = try pool.getOrConnect(ep);
+    try std.testing.expect(client1.connected.load(.acquire));
+
+    c1.deadline_ns = monotonic.nowNs() + 600 * std.time.ns_per_ms;
+    beginCallTracking(&c1);
+    c1_live = true;
+    RfbCallBlockHook.resetCancel(&c1, 4, 1, 5, 1);
+    io_deadline.test_wait_hook = RfbCallBlockHook.hook;
+    defer {
+        io_deadline.test_wait_hook = null;
+        RfbCallBlockHook.reset(0, 0);
+    }
+
+    const r1 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"xyz\"}"));
+    const text1 = resultText(r1);
+    try std.testing.expect(r1.object.get("isError") != null and r1.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "clipboard was updated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "V down was not sent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "Cleanup release failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "keys may remain held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "RFB stream was retired") != null);
+    try std.testing.expectEqual(@as(u32, 1), RfbCallBlockHook.cancel_hits.load(.acquire));
+    try std.testing.expect(RfbCallBlockHook.entered.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 5), RfbCallBlockHook.calls);
+    try std.testing.expect(!client1.connected.load(.acquire));
+    try std.testing.expect(client1.shut_down.load(.acquire));
+    try std.testing.expect(client1.torn_down);
+
+    var waited: usize = 0;
+    while (fixture.progress[0].load(.acquire) < 19 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[0].load(.acquire) >= 19);
+    const expected1 = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected1, fixture.wire[0][0..expected1.len]);
+
+    io_deadline.test_wait_hook = null;
+    RfbCallBlockHook.reset(0, 0);
+    beginCallTracking(null);
+    c1.deinit();
+    c1_live = false;
+
+    c2.deadline_ns = monotonic.nowNs() + std.time.ns_per_s;
+    beginCallTracking(&c2);
+    c2_live = true;
+    const r2 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"ok\"}"));
+    try std.testing.expectEqualStrings("Text pasted", resultText(r2));
+    beginCallTracking(null);
+    c2.deinit();
+    c2_live = false;
+
+    waited = 0;
+    while (fixture.progress[1].load(.acquire) < 42 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[1].load(.acquire) >= 42);
+    try std.testing.expectEqual(@as(u32, 2), fixture.accepted.load(.acquire));
+    const expected2 = "\x06\x00\x00\x00\x00\x00\x00\x02ok\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x01\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected2, fixture.wire[1][0..expected2.len]);
+}
+
+test "RFB write gate serializes cancellation at V-down send boundary" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var fixture = try RfbTwoClipboardFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    var c1 = CallCancel{};
+    var c2 = CallCancel{};
+    var c1_live = false;
+    var c2_live = false;
+    const pools_live = true;
+    defer {
+        beginCallTracking(null);
+        io_deadline.test_wait_hook = null;
+        rfb_client.test_send_hook = null;
+        RfbCallBlockHook.reset(0, 0);
+        RfbSendGateHook.reset();
+        if (c2_live) c2.deinit();
+        if (c1_live) c1.deinit();
+        if (pools_live) {
+            h_pool.deinit();
+            pool.deinit();
+            connections = null;
+            helper_connections = null;
+            global_registry = null;
+        }
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+
+    // Ordering 1: cancellation completes before V-down admission. The
+    // worker is paused in readiness outside the write gate, so the
+    // cancellation transition acquires the gate, latches, and returns.
+    const client1 = try pool.getOrConnect(ep);
+    try std.testing.expect(client1.connected.load(.acquire));
+    c1.deadline_ns = monotonic.nowNs() + 600 * std.time.ns_per_ms;
+    beginCallTracking(&c1);
+    c1_live = true;
+    RfbCallBlockHook.resetCancelThread(&c1, 4, 1);
+    io_deadline.test_wait_hook = RfbCallBlockHook.hook;
+
+    const r1 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"xyz\"}"));
+    const text1 = resultText(r1);
+    try std.testing.expect(r1.object.get("isError") != null and r1.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "clipboard was updated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "V down was not sent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "released in cleanup") != null);
+    try std.testing.expectEqual(@as(u32, 1), RfbCallBlockHook.cancel_hits.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 5), RfbCallBlockHook.calls);
+    try std.testing.expect(!client1.connected.load(.acquire));
+    try std.testing.expect(client1.shut_down.load(.acquire));
+    try std.testing.expect(client1.torn_down);
+
+    var waited: usize = 0;
+    while (fixture.progress[0].load(.acquire) < 27 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[0].load(.acquire) >= 27);
+    const expected1 = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x00\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected1, fixture.wire[0][0..expected1.len]);
+
+    io_deadline.test_wait_hook = null;
+    RfbCallBlockHook.reset(0, 0);
+    beginCallTracking(null);
+    c1.deinit();
+    c1_live = false;
+
+    // Ordering 2: V-down wins admission before cancellation. The admit
+    // hook pauses with the write gate held and starts shutdownAll on
+    // another thread; cancellation cannot complete until this send submits
+    // and releases the gate. The later normal V release is refused, cleanup
+    // releases V and Control, and the cancelled stream is retired.
+    c2.deadline_ns = monotonic.nowNs() + std.time.ns_per_s;
+    beginCallTracking(&c2);
+    c2_live = true;
+    RfbSendGateHook.arm(&c2);
+    rfb_client.test_send_hook = RfbSendGateHook.hook;
+
+    const r2 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"xyz\"}"));
+    try std.testing.expect(r2.object.get("isError") == null);
+    try std.testing.expectEqualStrings("Text pasted", resultText(r2));
+    try std.testing.expect(RfbSendGateHook.entered.load(.acquire));
+    try std.testing.expect(RfbSendGateHook.blocked_while_admitted.load(.acquire));
+    try std.testing.expect(RfbSendGateHook.submitted.load(.acquire));
+    try std.testing.expect(RfbSendGateHook.done.load(.acquire));
+    try std.testing.expect(RfbSendGateHook.thread == null);
+
+    const client2 = pool.entries.get("t") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!client2.connected.load(.acquire));
+    try std.testing.expect(client2.shut_down.load(.acquire));
+    try std.testing.expect(client2.torn_down);
+
+    waited = 0;
+    while (fixture.progress[1].load(.acquire) < 43 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[1].load(.acquire) >= 43);
+    try std.testing.expectEqual(@as(u32, 2), fixture.accepted.load(.acquire));
+    const expected2 = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x01\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected2, fixture.wire[1][0..expected2.len]);
+}
+
+test "RFB type final release via cleanup reports completed text" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var fixture = try RfbTwoClipboardFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    var cancel = CallCancel{};
+    var cancel_live = false;
+    const pools_live = true;
+    defer {
+        beginCallTracking(null);
+        if (cancel_live) cancel.deinit();
+        if (pools_live) {
+            h_pool.deinit();
+            pool.deinit();
+            connections = null;
+            helper_connections = null;
+            global_registry = null;
+        }
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    const client = try pool.getOrConnect(ep);
+    try std.testing.expect(client.connected.load(.acquire));
+
+    cancel.deadline_ns = monotonic.nowNs() + 600 * std.time.ns_per_ms;
+    beginCallTracking(&cancel);
+    cancel_live = true;
+    RfbCallBlockHook.reset(2, 1);
+    io_deadline.test_wait_hook = RfbCallBlockHook.hook;
+    defer {
+        io_deadline.test_wait_hook = null;
+        RfbCallBlockHook.reset(0, 0);
+    }
+
+    const r = try toolTypeText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"a\"}"));
+    try std.testing.expect(r.object.get("isError") == null);
+    try std.testing.expectEqualStrings("Text typed", resultText(r));
+    try std.testing.expectEqual(@as(u32, 3), RfbCallBlockHook.calls);
+    try std.testing.expect(RfbCallBlockHook.entered.load(.acquire));
+    try std.testing.expect(client.connected.load(.acquire));
+    try std.testing.expect(!client.torn_down);
+
+    var waited: usize = 0;
+    while (fixture.progress[0].load(.acquire) < 16 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[0].load(.acquire) >= 16);
+    const expected = "\x04\x01\x00\x00\x00\x00\x00a\x04\x00\x00\x00\x00\x00\x00a";
+    try std.testing.expectEqualSlices(u8, expected, fixture.wire[0][0..expected.len]);
+}
+
+test "RFB drag hard cancel after button down releases at last position and retires" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var cancel = CallCancel{};
+    beginCallTracking(&cancel);
+    RfbCallBlockHook.resetCancel(&cancel, 3, 1, 0, 0);
+    io_deadline.test_wait_hook = RfbCallBlockHook.hook;
+
+    var fixture = try RfbPointerRecordFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        beginCallTracking(null);
+        io_deadline.test_wait_hook = null;
+        RfbCallBlockHook.reset(0, 0);
+        cancel.deinit();
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    const client = try pool.getOrConnect(ep);
+    try std.testing.expect(client.connected.load(.acquire));
+    cancel.deadline_ns = monotonic.nowNs() + 800 * std.time.ns_per_ms;
+
+    const r = try toolDrag(arena.allocator(), try testArgs(arena.allocator(), "{\"x1\":10,\"y1\":20,\"x2\":100,\"y2\":60}"));
+    const text = resultText(r);
+    try std.testing.expect(r.object.get("isError") != null and r.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, text, "drag moved 0 steps to (10,20)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "button release was sent at the last position in cleanup") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Not replaying over RFB") != null);
+    try std.testing.expectEqual(@as(u32, 1), RfbCallBlockHook.cancel_hits.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 4), RfbCallBlockHook.calls);
+    try std.testing.expect(!client.connected.load(.acquire));
+    try std.testing.expect(client.shut_down.load(.acquire));
+    try std.testing.expect(client.torn_down);
+
+    var waited: usize = 0;
+    while (fixture.mask_count.load(.acquire) < 3 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(u32, 3), fixture.mask_count.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 0), fixture.masks[0]);
+    try std.testing.expectEqual(@as(u8, 1), fixture.masks[1]);
+    try std.testing.expectEqual(@as(u8, 0), fixture.masks[2]);
+    for (0..3) |i| {
+        try std.testing.expectEqual(@as(u16, 10), fixture.xs[i]);
+        try std.testing.expectEqual(@as(u16, 20), fixture.ys[i]);
+    }
+}
+
+test "RFB drag hard cancel failed cleanup retires stream with button possibly held" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var cancel = CallCancel{};
+    beginCallTracking(&cancel);
+    RfbCallBlockHook.resetCancel(&cancel, 3, 1, 4, 1);
+    io_deadline.test_wait_hook = RfbCallBlockHook.hook;
+
+    var fixture = try RfbPointerRecordFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        beginCallTracking(null);
+        io_deadline.test_wait_hook = null;
+        RfbCallBlockHook.reset(0, 0);
+        cancel.deinit();
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    const client = try pool.getOrConnect(ep);
+    try std.testing.expect(client.connected.load(.acquire));
+    cancel.deadline_ns = monotonic.nowNs() + 800 * std.time.ns_per_ms;
+
+    const r = try toolDrag(arena.allocator(), try testArgs(arena.allocator(), "{\"x1\":10,\"y1\":20,\"x2\":100,\"y2\":60}"));
+    const text = resultText(r);
+    try std.testing.expect(r.object.get("isError") != null and r.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, text, "drag moved 0 steps to (10,20)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Cleanup button release failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "button may remain held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "RFB stream was retired") != null);
+    try std.testing.expectEqual(@as(u32, 1), RfbCallBlockHook.cancel_hits.load(.acquire));
+    try std.testing.expect(RfbCallBlockHook.entered.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 4), RfbCallBlockHook.calls);
+    try std.testing.expect(!client.connected.load(.acquire));
+    try std.testing.expect(client.shut_down.load(.acquire));
+    try std.testing.expect(client.torn_down);
+
+    var waited: usize = 0;
+    while (fixture.mask_count.load(.acquire) < 2 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(u32, 2), fixture.mask_count.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 0), fixture.masks[0]);
+    try std.testing.expectEqual(@as(u8, 1), fixture.masks[1]);
+}
+
+test "cursor-specific screenshot rejection retries raw on all capture consumers" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const jpeg = try makeTestJpeg(allocator, 0, 0);
+    defer allocator.free(jpeg.response);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .cursor_reject = true,
+        .screenshot_resp = jpeg.response,
+    };
+    defer agent.close();
+    try agent.start();
+
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const shot_res = try toolScreenshot(arena.allocator(), null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(shot_res), "Resolution: 1920x1080") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(shot_res), "WinMCP agent DXGI capture") != null);
+    const shot_content = shot_res.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 2), shot_content.items.len);
+    try std.testing.expectEqualStrings("image", shot_content.items[1].object.get("type").?.string);
+    try expectJpegBase64(shot_content.items[1].object.get("data").?.string, jpeg.b64_len);
+    try std.testing.expectEqual(@as(u32, 2), agent.screenshot_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), agent.screenshot_cursor_count.load(.acquire));
+    try std.testing.expectEqual(@as(i32, 1), agent.screenshot_cursor_modes[0]);
+    try std.testing.expectEqual(@as(i32, 0), agent.screenshot_cursor_modes[1]);
+
+    const resource = try readResource(arena.allocator(), "vnc://screenshot");
+    try expectJpegBase64(resource.blob, jpeg.b64_len);
+    try std.testing.expect(std.mem.indexOf(u8, resource.meta_text, "1920x1080") != null);
+    try std.testing.expectEqual(@as(u32, 4), agent.screenshot_calls.load(.acquire));
+    try std.testing.expectEqual(@as(i32, 1), agent.screenshot_cursor_modes[2]);
+    try std.testing.expectEqual(@as(i32, 0), agent.screenshot_cursor_modes[3]);
+
+    const click_start = agent.requestCount();
+    const click_res = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Clicked at (10, 20)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Click marker requested at click location") != null);
+    const click_content = click_res.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 2), click_content.items.len);
+    try expectJpegBase64(click_content.items[1].object.get("data").?.string, jpeg.b64_len);
+    try std.testing.expectEqual(@as(u32, 6), agent.screenshot_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_click_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.click_marker_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 6), agent.screenshot_cursor_count.load(.acquire));
+    const expected_modes = [_]i32{ 1, 0, 1, 0, 1, 0 };
+    for (expected_modes, 0..) |mode, i| try std.testing.expectEqual(mode, agent.screenshot_cursor_modes[i]);
+    // Clicking happens exactly once, before marker and capture retries.
+    try std.testing.expectEqual(click_start + 5, agent.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, agent.recordedRequest(click_start), "\"command\":\"mouse_click\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent.recordedRequest(click_start + 1), "\"command\":\"click_marker\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent.recordedRequest(click_start + 2), "\"command\":\"screenshot\",\"quality\":65,\"cursor\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent.recordedRequest(click_start + 3), "\"command\":\"screenshot\",\"quality\":65,\"cursor\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent.recordedRequest(click_start + 4), "\"command\":\"screen_info\"") != null);
+}
+
+test "non-cursor screenshot failure does not retry raw" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .screenshot_resp = "{\"status\":\"error\",\"message\":\"Native DLL not loaded — screenshot unavailable\"}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    try std.testing.expectError(error.VncNotConfigured, toolScreenshot(arena.allocator(), null));
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_cursor_count.load(.acquire));
+    try std.testing.expectEqual(@as(i32, 1), agent.screenshot_cursor_modes[0]);
+}
+
+test "cursor capture failure from rotation also retries raw" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const jpeg = try makeTestJpeg(allocator, 64, 64);
+    defer allocator.free(jpeg.response);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .cursor_reject = true,
+        .cursor_reject_resp = "{\"status\":\"error\",\"message\":\"Cursor capture request failed (DPI scope, rotation, or pointer shape error)\"}\n",
+        .screenshot_resp = jpeg.response,
+    };
+    defer agent.close();
+    try agent.start();
+
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const shot_res = try toolScreenshot(arena.allocator(), null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(shot_res), "Resolution: 64x64") != null);
+    const shot_content = shot_res.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 2), shot_content.items.len);
+    try expectJpegBase64(shot_content.items[1].object.get("data").?.string, jpeg.b64_len);
+    try std.testing.expectEqual(@as(u32, 2), agent.screenshot_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), agent.screenshot_cursor_count.load(.acquire));
+    try std.testing.expectEqual(@as(i32, 1), agent.screenshot_cursor_modes[0]);
+    try std.testing.expectEqual(@as(i32, 0), agent.screenshot_cursor_modes[1]);
+}
+
+test "click without confirmed marker does not claim marker visibility" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const jpeg = try makeTestJpeg(allocator, 64, 64);
+    defer allocator.free(jpeg.response);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .marker_reject = true,
+        .screenshot_resp = jpeg.response,
+    };
+    defer agent.close();
+    try agent.start();
+
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const click_res = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "marker request was not acknowledged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Click marker requested at click location") == null);
+    const click_content = click_res.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 2), click_content.items.len);
+    try expectJpegBase64(click_content.items[1].object.get("data").?.string, jpeg.b64_len);
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_click_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.click_marker_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+}
+
+test "click without confirmation image reports completed click and no image" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .screenshot_resp = "{\"status\":\"error\",\"message\":\"Screenshot capture failed (error -1)\"}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const click_res = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Clicked at (10, 20)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Click completed; no confirmation image was available") != null);
+    try std.testing.expect(click_res.object.get("isError") == null);
+    try std.testing.expectEqual(@as(usize, 1), click_res.object.get("content").?.array.items.len);
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_click_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.click_marker_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+}
+
+test "clipboard_get returns owned text and errors on malformed replies" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const unicode_text = "line1\n\"quoted\" caf\u{00e9} 日本語";
+    const escaped = try helper.jsonEscape(allocator, unicode_text);
+    defer allocator.free(escaped);
+    const resp_unicode = try std.fmt.allocPrint(allocator, "{{\"status\":\"ok\",\"data\":{{\"text\":\"{s}\"}}}}\n", .{escaped});
+    defer allocator.free(resp_unicode);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{ .listener = try h_addr.listen(.{}) };
+    agent.clipboard_responses = .{
+        resp_unicode,
+        "{\"status\":\"ok\",\"data\":{\"text\":\"\"}}\n",
+        "{\"status\":\"ok\",\"data\":{}}\n",
+        "not json\n",
+        "[]\n",
+        "{\"status\":\"error\",\"message\":\"clipboard busy\"}\n",
+        "{\"status\":\"error\",\"message\":\"Unknown command: clipboard_get\"}\n",
+        "{\"status\":\"error\",\"message\":\"Unknown command: paste_text\"}\n",
+        "{\"status\":\"error\"}\n",
+        null,
+    };
+    defer agent.close();
+    try agent.start();
+
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    // Unicode text: serialize the result after the parse/reply arenas are
+    // gone, then reparse the serialized MCP JSON to prove ownership.
+    {
+        const r = try toolClipboardGet(allocator, null);
+        defer freeTextResult(allocator, r);
+        try std.testing.expectEqualStrings(unicode_text, resultText(r));
+        const serialized = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(r, .{})});
+        defer allocator.free(serialized);
+        const reparsed = try std.json.parseFromSlice(JsonValue, allocator, serialized, .{});
+        defer reparsed.deinit();
+        const text = reparsed.value.object.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expectEqualStrings(unicode_text, text);
+    }
+    // Empty clipboard text is valid and survives serialization.
+    {
+        const r = try toolClipboardGet(allocator, null);
+        defer freeTextResult(allocator, r);
+        try std.testing.expectEqualStrings("", resultText(r));
+        const serialized = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(r, .{})});
+        defer allocator.free(serialized);
+        const reparsed = try std.json.parseFromSlice(JsonValue, allocator, serialized, .{});
+        defer reparsed.deinit();
+        const text = reparsed.value.object.get("content").?.array.items[0].object.get("text").?.string;
+        try std.testing.expectEqualStrings("", text);
+    }
+    // Missing text, malformed reply, explicit rejection, wrong-command unknown
+    // and message-less error are reported as errors (isError true); only the
+    // exact Unknown command: clipboard_get triggers RFB fallback (which fails
+    // with VncNotConfigured because this is an agent-only endpoint).
+    {
+        const r = try toolClipboardGet(allocator, null);
+        defer freeTextResult(allocator, r);
+        try std.testing.expect(std.mem.indexOf(u8, resultText(r), "missing string data.text") != null);
+        try std.testing.expect(r.object.get("isError").?.bool);
+    }
+    {
+        const r = try toolClipboardGet(allocator, null);
+        defer freeTextResult(allocator, r);
+        try std.testing.expect(std.mem.indexOf(u8, resultText(r), "unparseable") != null);
+        try std.testing.expect(r.object.get("isError").?.bool);
+    }
+    {
+        const r = try toolClipboardGet(allocator, null);
+        defer freeTextResult(allocator, r);
+        try std.testing.expect(std.mem.indexOf(u8, resultText(r), "non-object") != null);
+        try std.testing.expect(r.object.get("isError").?.bool);
+    }
+    {
+        const r = try toolClipboardGet(allocator, null);
+        defer freeTextResult(allocator, r);
+        try std.testing.expect(std.mem.indexOf(u8, resultText(r), "Helper rejected clipboard_get") != null);
+        try std.testing.expect(r.object.get("isError").?.bool);
+    }
+    try std.testing.expectError(error.VncNotConfigured, toolClipboardGet(allocator, null));
+    {
+        const r = try toolClipboardGet(allocator, null);
+        defer freeTextResult(allocator, r);
+        try std.testing.expect(std.mem.indexOf(u8, resultText(r), "Helper rejected clipboard_get") != null);
+        try std.testing.expect(r.object.get("isError").?.bool);
+    }
+    {
+        const r = try toolClipboardGet(allocator, null);
+        defer freeTextResult(allocator, r);
+        try std.testing.expect(std.mem.indexOf(u8, resultText(r), "unusable clipboard_get") != null);
+        try std.testing.expect(r.object.get("isError").?.bool);
+    }
+    try std.testing.expectEqual(@as(u32, 9), agent.clipboard_get_calls.load(.acquire));
 }
 
 test "configured WinMCP password files fail closed unless readable and non-empty" {

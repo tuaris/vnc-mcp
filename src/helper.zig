@@ -1,10 +1,90 @@
 const std = @import("std");
+const monotonic = @import("monotonic.zig");
+const resolve = @import("resolve.zig");
+const io_deadline = @import("io_deadline.zig");
 const VncAuth = @import("rfb/protocol.zig").VncAuth;
 
 const log = std.log.scoped(.helper);
 
 // EV_EOF is defined in FreeBSD sys/event.h but missing from Zig's std.c.EV
 const EV_EOF: u16 = 0x8000;
+
+/// Pre-send abort check: returns true when the call this request belongs to
+/// has been cancelled (for example by an R6 timeout that fired while the
+/// connection was still being established). Checked immediately before the
+/// request is written, so a cancelled call never delivers input after its
+/// timeout result.
+pub const AbortCheck = *const fn (?*anyopaque) bool;
+
+fn deadlineExpired(deadline_ns: u64) bool {
+    return deadline_ns != 0 and monotonic.nowNs() >= deadline_ns;
+}
+
+fn remainingDeadlineMs(deadline_ns: u64) ?u64 {
+    if (deadline_ns == 0) return null;
+    const now = monotonic.nowNs();
+    if (now >= deadline_ns) return 0;
+    return (deadline_ns - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+}
+
+fn shouldAbort(abort: ?AbortCheck, abort_ctx: ?*anyopaque, deadline_ns: u64) bool {
+    if (deadlineExpired(deadline_ns)) return true;
+    if (abort) |f| {
+        if (f(abort_ctx)) return true;
+    }
+    return false;
+}
+
+fn timevalFromMs(ms: u64) std.posix.timeval {
+    const clamped: u64 = if (ms > 3600 * 1000) 3600 * 1000 else ms;
+    return .{
+        .sec = @intCast(clamped / 1000),
+        .usec = @intCast((clamped % 1000) * @as(u64, 1000)),
+    };
+}
+
+fn setStreamReadTimeoutMs(stream: std.net.Stream, ms: u64) void {
+    const tv = timevalFromMs(ms);
+    std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch |err| {
+        log.warn("failed to set SO_RCVTIMEO: {}", .{err});
+    };
+}
+
+fn writeAllDeadline(
+    stream: std.net.Stream,
+    data: []const u8,
+    abort: ?AbortCheck,
+    abort_ctx: ?*anyopaque,
+    deadline_ns: u64,
+    wrote_any: *bool,
+) !void {
+    var off: usize = 0;
+    while (off < data.len) {
+        if (deadline_ns != 0) {
+            if (shouldAbort(abort, abort_ctx, deadline_ns)) {
+                return if (wrote_any.*) error.AmbiguousSend else error.CallCancelled;
+            }
+            if (monotonic.nowNs() >= deadline_ns) {
+                return if (wrote_any.*) error.AmbiguousSend else error.CallCancelled;
+            }
+            io_deadline.waitReady(stream.handle, std.posix.POLL.OUT, deadline_ns) catch {
+                return if (wrote_any.*) error.AmbiguousSend else error.CallCancelled;
+            };
+            // Recheck immediately before sending: the wait can round up or
+            // the thread can be scheduled after readiness past the deadline.
+            if (shouldAbort(abort, abort_ctx, deadline_ns) or monotonic.nowNs() >= deadline_ns) {
+                return if (wrote_any.*) error.AmbiguousSend else error.CallCancelled;
+            }
+        }
+        const n = std.posix.send(stream.handle, data[off..], std.posix.MSG.DONTWAIT) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => return error.AmbiguousSend,
+        };
+        if (n == 0) return error.AmbiguousSend;
+        wrote_any.* = true;
+        off += n;
+    }
+}
 
 /// Escape a string for embedding in a JSON string value.
 pub fn jsonEscape(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
@@ -36,32 +116,64 @@ pub fn jsonEscape(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     return owned;
 }
 
-/// Perform VNC DES challenge-response authentication with the helper.
-/// The helper sends a 16-byte challenge, we encrypt it with the VNC password
-/// and send back the 16-byte response, then read a 4-byte result.
-fn authenticate(stream: std.net.Stream, password: ?[]const u8) !void {
-    // Read 16-byte challenge
-    var challenge: [16]u8 = undefined;
+fn readExactDeadline(
+    stream: std.net.Stream,
+    buf: []u8,
+    abort: ?AbortCheck,
+    abort_ctx: ?*anyopaque,
+    deadline_ns: u64,
+) !void {
     var total: usize = 0;
-    while (total < 16) {
-        const n = stream.read(challenge[total..]) catch return error.ConnectionFailed;
+    while (total < buf.len) {
+        if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+        if (deadline_ns != 0) {
+            const rem = remainingDeadlineMs(deadline_ns) orelse 0;
+            if (rem == 0) return error.CallCancelled;
+            setStreamReadTimeoutMs(stream, rem);
+        }
+        const n = stream.read(buf[total..]) catch {
+            if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+            return error.ConnectionFailed;
+        };
         if (n == 0) return error.ConnectionFailed;
         total += n;
     }
+}
+
+/// Perform VNC DES challenge-response authentication with the helper.
+/// The helper sends a 16-byte challenge, we encrypt it with the VNC password
+/// and send back the 16-byte response, then read a 4-byte result.
+fn authenticate(
+    stream: std.net.Stream,
+    password: ?[]const u8,
+    abort: ?AbortCheck,
+    abort_ctx: ?*anyopaque,
+    deadline_ns: u64,
+) !void {
+    // Read 16-byte challenge
+    var challenge: [16]u8 = undefined;
+    try readExactDeadline(stream, &challenge, abort, abort_ctx, deadline_ns);
 
     // Encrypt with VNC DES
     const pw = password orelse "";
     const response = VncAuth.encrypt(&challenge, pw);
-    stream.writeAll(&response) catch return error.ConnectionFailed;
+    if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+    if (deadline_ns != 0) {
+        var wrote_any = false;
+        writeAllDeadline(stream, &response, abort, abort_ctx, deadline_ns, &wrote_any) catch |err| {
+            if (err == error.CallCancelled) return error.CallCancelled;
+            return error.ConnectionFailed;
+        };
+    } else {
+        stream.writeAll(&response) catch {
+            if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+            return error.ConnectionFailed;
+        };
+    }
 
     // Read 4-byte security result (big-endian u32: 0=OK, 1=failed)
     var result_buf: [4]u8 = undefined;
-    total = 0;
-    while (total < 4) {
-        const n = stream.read(result_buf[total..]) catch return error.ConnectionFailed;
-        if (n == 0) return error.ConnectionFailed;
-        total += n;
-    }
+    try readExactDeadline(stream, &result_buf, abort, abort_ctx, deadline_ns);
 
     const result = std.mem.readInt(u32, &result_buf, .big);
     if (result != 0) {
@@ -69,13 +181,6 @@ fn authenticate(stream: std.net.Stream, password: ?[]const u8) !void {
         return error.AuthFailed;
     }
 }
-
-/// Pre-send abort check: returns true when the call this request belongs to
-/// has been cancelled (for example by an R6 timeout that fired while the
-/// connection was still being established). Checked immediately before the
-/// request is written, so a cancelled call never delivers input after its
-/// timeout result.
-pub const AbortCheck = *const fn (?*anyopaque) bool;
 
 /// Persistent helper connection with auto-reconnect.
 /// Thread-safe: uses a mutex to serialize requests on the shared TCP stream.
@@ -162,12 +267,20 @@ pub const HelperConnection = struct {
     /// A blocked helper host (agent down, firewall drop) otherwise hangs
     /// connect() for the kernel's ~75s SYN retransmit stack — wedging the
     /// MCP server and the IDE's session with it.
-    fn connectWithTimeout(allocator: std.mem.Allocator, host: []const u8, port: u16, timeout_ms: u64) !std.net.Stream {
-        const list = try std.net.getAddressList(allocator, host, port);
+    fn connectWithTimeout(allocator: std.mem.Allocator, host: []const u8, port: u16, timeout_ms: u64, deadline_ns: u64) !std.net.Stream {
+        const list = try resolve.getAddressListDeadline(allocator, host, port, deadline_ns);
         defer list.deinit();
         if (list.addrs.len == 0) return error.UnknownHostName;
-        const addr = list.addrs[0];
 
+        var wait_ms = timeout_ms;
+        if (deadline_ns != 0) {
+            const rem = remainingDeadlineMs(deadline_ns) orelse 0;
+            if (rem == 0) return error.ConnectionFailed;
+            if (rem < wait_ms) wait_ms = rem;
+        }
+        if (wait_ms == 0) return error.ConnectionFailed;
+
+        const addr = list.addrs[0];
         const sock = try std.posix.socket(addr.any.family, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, std.posix.IPPROTO.TCP);
         errdefer std.posix.close(sock);
 
@@ -176,24 +289,12 @@ pub const HelperConnection = struct {
             else => return error.ConnectionFailed,
         };
 
-        const kq = std.posix.kqueue() catch return error.ConnectionFailed;
-        defer std.posix.close(kq);
-
-        var changelist = [_]std.posix.Kevent{.{
-            .ident = @intCast(sock),
-            .filter = std.c.EVFILT.WRITE,
-            .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
-            .fflags = 0,
-            .data = 0,
-            .udata = 0,
-        }};
-        var eventlist: [1]std.posix.Kevent = undefined;
-        const ts = std.posix.timespec{
-            .sec = @intCast(timeout_ms / 1000),
-            .nsec = @intCast((timeout_ms % 1000) * 1_000_000),
+        const own_deadline = monotonic.nowNs() + wait_ms * std.time.ns_per_ms;
+        const connect_deadline = if (deadline_ns != 0 and deadline_ns < own_deadline) deadline_ns else own_deadline;
+        io_deadline.waitReady(sock, std.posix.POLL.OUT, connect_deadline) catch |err| switch (err) {
+            error.Timeout => return error.ConnectTimeout,
+            error.WaitFailed => return error.ConnectionFailed,
         };
-        const n = std.posix.kevent(kq, &changelist, &eventlist, &ts) catch return error.ConnectionFailed;
-        if (n == 0) return error.ConnectTimeout;
 
         std.posix.getsockoptError(sock) catch |err| {
             return switch (err) {
@@ -214,11 +315,13 @@ pub const HelperConnection = struct {
     /// `abort`/`abort_ctx` are the calling call's cancellation check (see
     /// AbortCheck): a cancellation that fires while the connection is being
     /// established must not leave the call entering blocking authentication.
-    fn ensureConnected(self: *HelperConnection, abort: ?AbortCheck, abort_ctx: ?*anyopaque) !std.net.Stream {
+    fn ensureConnected(self: *HelperConnection, abort: ?AbortCheck, abort_ctx: ?*anyopaque, deadline_ns: u64) !std.net.Stream {
+        if (deadlineExpired(deadline_ns)) return error.CallCancelled;
         self.stream_mutex.lock();
         if (self.stream) |s| {
             if (isSocketAlive(s.handle)) {
                 self.stream_mutex.unlock();
+                if (deadlineExpired(deadline_ns)) return error.CallCancelled;
                 return s;
             }
             log.info("stale helper socket detected, reconnecting", .{});
@@ -227,15 +330,21 @@ pub const HelperConnection = struct {
         }
         self.stream_mutex.unlock();
 
-        const stream = connectWithTimeout(self.allocator, self.host, self.port, 5000) catch |err| {
+        var connect_timeout_ms: u64 = 5000;
+        if (deadline_ns != 0) {
+            const rem = remainingDeadlineMs(deadline_ns) orelse 0;
+            if (rem == 0) return error.CallCancelled;
+            if (rem < connect_timeout_ms) connect_timeout_ms = rem;
+        }
+        const stream = connectWithTimeout(self.allocator, self.host, self.port, connect_timeout_ms, deadline_ns) catch |err| {
             log.warn("helper connection to {s}:{d} failed: {}", .{ self.host, self.port, err });
+            if (deadlineExpired(deadline_ns)) return error.CallCancelled;
             return error.ConnectionFailed;
         };
 
         // Set a default read timeout: every request re-applies the effective
         // timeout (see effectiveReadTimeoutSecs).
-        const timeout = std.posix.timeval{ .sec = DEFAULT_READ_TIMEOUT_SECS, .usec = 0 };
-        std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch {};
+        setStreamReadTimeoutMs(stream, DEFAULT_READ_TIMEOUT_SECS * 1000);
 
         // Publish the stream before authenticating: a cancellation shutdown
         // arriving mid-handshake must still be able to reach this socket.
@@ -256,19 +365,22 @@ pub const HelperConnection = struct {
         // authenticate on a socket its call no longer owns and hold the
         // connection's request mutex for the full read timeout. The socket
         // is closed and un-published so it does not linger.
-        if (abort) |f| {
-            if (f(abort_ctx)) {
-                self.closePublished(stream);
-                return error.CallCancelled;
-            }
+        if (shouldAbort(abort, abort_ctx, deadline_ns)) {
+            self.closePublished(stream);
+            return error.CallCancelled;
         }
 
         if (self.password != null and self.password.?.len > 0) {
-            authenticate(stream, self.password) catch |err| {
+            authenticate(stream, self.password, abort, abort_ctx, deadline_ns) catch |err| {
                 self.disconnect();
+                if (err == error.CallCancelled or deadlineExpired(deadline_ns)) return error.CallCancelled;
                 log.warn("helper auth handshake failed: {}", .{err});
                 return error.AuthFailed;
             };
+        }
+        if (deadlineExpired(deadline_ns)) {
+            self.closePublished(stream);
+            return error.CallCancelled;
         }
 
         log.info("helper connected to {s}:{d}", .{ self.host, self.port });
@@ -288,16 +400,6 @@ pub const HelperConnection = struct {
                 s.close();
                 self.stream = null;
             }
-        }
-    }
-
-    /// Adjust SO_RCVTIMEO on the live socket. Call after ensureConnected().
-    fn setReadTimeout(self: *HelperConnection, seconds: u32) void {
-        self.stream_mutex.lock();
-        defer self.stream_mutex.unlock();
-        if (self.stream) |s| {
-            const tv = std.posix.timeval{ .sec = @intCast(seconds), .usec = 0 };
-            std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
         }
     }
 
@@ -345,23 +447,30 @@ pub const HelperConnection = struct {
         }
     }
 
-    /// Read one newline-delimited response from the stream.
-    /// Returns error.ReadTimeout if SO_RCVTIMEO fires (EAGAIN/WouldBlock).
-    /// Returns error.AmbiguousReply for any other connection loss, including
-    /// EOF before the newline: the request was delivered and the agent may
-    /// have run it, so the caller must not replay it. Returns
-    /// error.ResponseTooLarge past max_response. Every error path drops the
-    /// connection.
-    fn readResponse(self: *HelperConnection, stream: std.net.Stream) ![]u8 {
+    /// Read one newline-delimited response from the stream before the
+    /// absolute read deadline. Returns error.ReadTimeout when a receive or
+    /// the deadline elapses before a complete line; returns
+    /// error.AmbiguousReply for any other connection loss, including EOF
+    /// before the newline. The request was delivered, so callers must never
+    /// replay it. Returns error.ResponseTooLarge past max_response. Every
+    /// error path drops the connection.
+    fn readResponse(self: *HelperConnection, stream: std.net.Stream, read_deadline_ns: u64) ![]u8 {
         var response: std.ArrayList(u8) = .empty;
         defer response.deinit(self.allocator);
 
         var buf: [8192]u8 = undefined;
         while (true) {
+            const now = monotonic.nowNs();
+            if (now >= read_deadline_ns) {
+                self.disconnect();
+                return error.ReadTimeout;
+            }
+            const remaining_ns = read_deadline_ns - now;
+            const remaining_ms = @max(@as(u64, 1), (remaining_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
+            setStreamReadTimeoutMs(stream, remaining_ms);
             const n = stream.read(&buf) catch |err| {
                 self.disconnect();
-                // Distinguish SO_RCVTIMEO timeout from real connection loss
-                if (err == error.WouldBlock) return error.ReadTimeout;
+                if (err == error.WouldBlock or monotonic.nowNs() >= read_deadline_ns) return error.ReadTimeout;
                 return error.AmbiguousReply;
             };
             if (n == 0) {
@@ -393,8 +502,8 @@ pub const HelperConnection = struct {
     }
 
     /// Like call(), but sets SO_RCVTIMEO to `timeout_secs` for this request.
-    /// Pass 0 to use the default (30s). The effective timeout is applied to
-    /// every request, so a pooled socket never keeps a previous call's value.
+    /// Pass 0 to use the default (30s). The receive deadline is absolute from
+    /// request write, so fragmented replies cannot extend it.
     pub fn callWithTimeout(self: *HelperConnection, request_json: []const u8, timeout_secs: u32) ![]u8 {
         return self.callAbort(request_json, timeout_secs, null, null);
     }
@@ -405,16 +514,36 @@ pub const HelperConnection = struct {
     /// written, including on the retry path, so it never delivers input
     /// after its timeout result.
     pub fn callAbort(self: *HelperConnection, request_json: []const u8, timeout_secs: u32, abort: ?AbortCheck, abort_ctx: ?*anyopaque) ![]u8 {
-        self.mutex.lock();
+        return self.callAbortWithDeadline(request_json, timeout_secs, abort, abort_ctx, 0);
+    }
+
+    /// Deadline-aware call: the absolute monotonic deadline bounds mutex
+    /// wait, connect, authentication, pre-send checks, and the receive
+    /// window. Expiry before the request write is pre-send (CallCancelled);
+    /// expiry or fragmentation after the write is outcome-unknown
+    /// (ReadTimeout/AmbiguousReply) and is never replayed.
+    pub fn callAbortWithDeadline(
+        self: *HelperConnection,
+        request_json: []const u8,
+        timeout_secs: u32,
+        abort: ?AbortCheck,
+        abort_ctx: ?*anyopaque,
+        deadline_ns: u64,
+    ) ![]u8 {
+        if (deadline_ns == 0) {
+            self.mutex.lock();
+        } else {
+            while (!self.mutex.tryLock()) {
+                if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+                std.Thread.sleep(2 * std.time.ns_per_ms);
+            }
+        }
         defer self.mutex.unlock();
 
         // The wait for ownership above may have taken long enough for this
-        // call to be cancelled: observe the latch before taking the
-        // connection, so a cancelled call never sends after its timeout
-        // result.
-        if (abort) |f| {
-            if (f(abort_ctx)) return error.CallCancelled;
-        }
+        // call to be cancelled or its budget to expire: never send input
+        // after that point.
+        if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
 
         // Bind cancellation to this transaction: shutdownForCall reaches
         // this connection only while abort_ctx owns it and the stream is
@@ -425,19 +554,15 @@ pub const HelperConnection = struct {
         self.tx_generation = self.stream_generation;
         self.stream_mutex.unlock();
 
-        const first_result = self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx);
+        const first_result = self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx, deadline_ns);
         if (first_result) |resp| return resp else |err| {
             switch (err) {
                 // The request never reached the socket: safe to retry on a
-                // fresh connection.
+                // fresh connection only if the deadline has not expired.
                 error.ConnectionFailed => {
                     self.disconnect();
-                    // A cancelled call must not reconnect just to fail the
-                    // abort check after connecting.
-                    if (abort) |f| {
-                        if (f(abort_ctx)) return error.CallCancelled;
-                    }
-                    return self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx);
+                    if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+                    return self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx, deadline_ns);
                 },
                 // The helper is busy processing the command we sent: a retry
                 // would run it twice.
@@ -451,45 +576,53 @@ pub const HelperConnection = struct {
                 // Delivered, outcome unknown (send failure or incomplete
                 // reply): the command may have run, so it is never replayed.
                 error.AmbiguousSend, error.AmbiguousReply => return err,
-                // The call was cancelled before the request was written.
+                // The call was cancelled or its budget expired before the
+                // request was written.
                 error.CallCancelled => return err,
                 else => return err,
             }
         }
     }
 
-    fn sendAndReceive(self: *HelperConnection, request_json: []const u8, timeout_secs: u32, abort: ?AbortCheck, abort_ctx: ?*anyopaque) ![]u8 {
-        // The call may have been cancelled before the connection attempt:
-        // fail without connecting, so a cancelled call never establishes a
-        // socket just to discard it.
-        if (abort) |f| {
-            if (f(abort_ctx)) return error.CallCancelled;
+    fn sendAndReceive(self: *HelperConnection, request_json: []const u8, timeout_secs: u32, abort: ?AbortCheck, abort_ctx: ?*anyopaque, deadline_ns: u64) ![]u8 {
+        // The call may have been cancelled or the deadline may have expired
+        // before the connection attempt: fail without connecting, so no
+        // socket is opened for input that will not be sent.
+        if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+
+        const stream = try self.ensureConnected(abort, abort_ctx, deadline_ns);
+
+        // Recheck after acquisition (connect/auth can consume the budget)
+        // before writing the request: expiry here is pre-send, not ambiguous.
+        if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+
+        if (deadline_ns != 0) {
+            if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+            var wrote_any = false;
+            writeAllDeadline(stream, request_json, abort, abort_ctx, deadline_ns, &wrote_any) catch |err| {
+                if (err == error.AmbiguousSend) self.disconnect();
+                return err;
+            };
+            writeAllDeadline(stream, "\n", abort, abort_ctx, deadline_ns, &wrote_any) catch |err| {
+                if (err == error.AmbiguousSend) self.disconnect();
+                return err;
+            };
+        } else {
+            stream.writeAll(request_json) catch {
+                self.disconnect();
+                // The bytes may have reached the agent before the socket died.
+                return error.AmbiguousSend;
+            };
+            stream.writeAll("\n") catch {
+                self.disconnect();
+                return error.AmbiguousSend;
+            };
         }
 
-        const stream = try self.ensureConnected(abort, abort_ctx);
-
-        // Always apply the effective read timeout for this request: a
-        // previous call's override must not persist on the pooled socket,
-        // and a default call must not inherit a longer one.
-        self.setReadTimeout(effectiveReadTimeoutSecs(timeout_secs));
-
-        // The call may have been cancelled while the connection was being
-        // established: fail before the request reaches the agent.
-        if (abort) |f| {
-            if (f(abort_ctx)) return error.CallCancelled;
-        }
-
-        stream.writeAll(request_json) catch {
-            self.disconnect();
-            // The bytes may have reached the agent before the socket died.
-            return error.AmbiguousSend;
-        };
-        stream.writeAll("\n") catch {
-            self.disconnect();
-            return error.AmbiguousSend;
-        };
-
-        return self.readResponse(stream);
+        const write_time = monotonic.nowNs();
+        var read_deadline_ns = write_time + @as(u64, effectiveReadTimeoutSecs(timeout_secs)) * std.time.ns_per_s;
+        if (deadline_ns != 0 and deadline_ns < read_deadline_ns) read_deadline_ns = deadline_ns;
+        return self.readResponse(stream, read_deadline_ns);
     }
 };
 
@@ -643,6 +776,239 @@ test "a delivered request with an incomplete reply is never replayed" {
     try std.testing.expectError(error.AmbiguousReply, result);
     // No replay: the listener never saw a second connection.
     try std.testing.expect(!agent.replayed);
+}
+
+test "helper write backpressure respects the absolute deadline" {
+    const allocator = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{});
+    defer listener.deinit();
+
+    var stop = std.atomic.Value(bool).init(false);
+    var accepted = std.atomic.Value(bool).init(false);
+    const HoldAgent = struct {
+        fn run(server: *std.net.Server, stop_flag: *std.atomic.Value(bool), accepted_flag: *std.atomic.Value(bool)) void {
+            var conn: ?std.net.Stream = null;
+            while (!stop_flag.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = server.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch return;
+                if (rc == 0) continue;
+                const c = server.accept() catch return;
+                conn = c.stream;
+                accepted_flag.store(true, .release);
+                break;
+            }
+            const s = conn orelse return;
+            defer s.close();
+            while (!stop_flag.load(.acquire)) std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+    };
+    const agent = try std.Thread.spawn(.{}, HoldAgent.run, .{ &listener, &stop, &accepted });
+    defer {
+        stop.store(true, .release);
+        agent.join();
+    }
+
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", listener.listen_address.getPort(), null);
+    defer conn.deinit();
+    const payload = try allocator.alloc(u8, 16 * 1024 * 1024);
+    defer allocator.free(payload);
+    @memset(payload, 'x');
+    const started = monotonic.nowNs();
+    const deadline = started + 200 * std.time.ns_per_ms;
+    const result = conn.callAbortWithDeadline(payload, 0, null, null, deadline);
+    const elapsed_ms = (monotonic.nowNs() - started) / std.time.ns_per_ms;
+    try std.testing.expectError(error.AmbiguousSend, result);
+    try std.testing.expect(elapsed_ms < 1000);
+}
+
+const HelperReadyHook = struct {
+    var block_call: u32 = 0;
+    var calls: u32 = 0;
+    var entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+    fn reset(block_at: u32) void {
+        block_call = block_at;
+        calls = 0;
+        entered.store(false, .release);
+        release.store(false, .release);
+    }
+
+    fn hook(fd: std.posix.fd_t, events: i16, deadline_ns: u64) io_deadline.WaitError!void {
+        calls += 1;
+        if (calls == block_call) {
+            entered.store(true, .release);
+            while (!release.load(.acquire)) std.Thread.sleep(1 * std.time.ns_per_ms);
+            return;
+        }
+        const saved = io_deadline.test_wait_hook;
+        io_deadline.test_wait_hook = null;
+        defer io_deadline.test_wait_hook = saved;
+        return io_deadline.waitReady(fd, events, deadline_ns);
+    }
+};
+
+const ReadBytesAgent = struct {
+    listener: std.net.Server,
+    thread: ?std.Thread = null,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    closed: bool = false,
+    received: [2048]u8 = undefined,
+    received_len: usize = 0,
+    saw_newline: bool = false,
+
+    fn start(self: *ReadBytesAgent) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn close(self: *ReadBytesAgent) void {
+        if (self.closed) return;
+        self.closed = true;
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.thread = null;
+        self.listener.deinit();
+    }
+
+    fn run(self: *ReadBytesAgent) void {
+        var conn: ?std.net.Stream = null;
+        while (!self.stop.load(.acquire)) {
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = self.listener.stream.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch return;
+            if (rc == 0) continue;
+            const accepted = self.listener.accept() catch return;
+            conn = accepted.stream;
+            break;
+        }
+        const s = conn orelse return;
+        defer s.close();
+        while (!self.stop.load(.acquire) and self.received_len < self.received.len) {
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = s.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch break;
+            if (rc == 0) continue;
+            const n = s.read(self.received[self.received_len..]) catch break;
+            if (n == 0) break;
+            self.received_len += n;
+            if (std.mem.indexOfScalar(u8, self.received[0..self.received_len], '\n') != null) self.saw_newline = true;
+        }
+    }
+};
+
+const HelperCallWorker = struct {
+    var result_outcome: u8 = 0; // 1 cancelled, 2 ambiguous, 3 other
+
+    fn run(conn: *HelperConnection, request: []const u8, deadline_ns: u64, out: *std.atomic.Value(u8), done: *std.atomic.Value(bool)) void {
+        const r = conn.callAbortWithDeadline(request, 30, null, null, deadline_ns);
+        const outcome: u8 = if (r) |resp| blk: {
+            conn.allocator.free(resp);
+            break :blk 3;
+        } else |err| switch (err) {
+            error.CallCancelled => 1,
+            error.AmbiguousSend => 2,
+            else => 3,
+        };
+        out.store(outcome, .release);
+        done.store(true, .release);
+    }
+};
+
+test "helper readiness across expiry blocks first byte pre-send" {
+    const allocator = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = ReadBytesAgent{ .listener = try addr.listen(.{}) };
+    defer agent.close();
+    try agent.start();
+
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", agent.listener.listen_address.getPort(), null);
+    defer conn.deinit();
+
+    io_deadline.test_wait_hook = HelperReadyHook.hook;
+    defer io_deadline.test_wait_hook = null;
+    // Call 1 is connect writability; call 2 is the request's first-byte write.
+    HelperReadyHook.reset(2);
+
+    var outcome = std.atomic.Value(u8).init(0);
+    var done = std.atomic.Value(bool).init(false);
+    const deadline = monotonic.nowNs() + 80 * std.time.ns_per_ms;
+    const worker = try std.Thread.spawn(.{}, HelperCallWorker.run, .{ &conn, "{\"command\":\"first\"}", deadline, &outcome, &done });
+    var joined = false;
+    defer {
+        HelperReadyHook.release.store(true, .release);
+        if (!joined) worker.join();
+    }
+    var waited: usize = 0;
+    while (!HelperReadyHook.entered.load(.acquire) and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(HelperReadyHook.entered.load(.acquire));
+    while (monotonic.nowNs() < deadline) std.Thread.sleep(1 * std.time.ns_per_ms);
+    HelperReadyHook.release.store(true, .release);
+    worker.join();
+    joined = true;
+    try std.testing.expect(done.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 1), outcome.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), HelperReadyHook.calls);
+
+    conn.deinit();
+    agent.close();
+    try std.testing.expectEqual(@as(usize, 0), agent.received_len);
+}
+
+test "helper readiness across expiry blocks delimiter after body sent" {
+    const allocator = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = ReadBytesAgent{ .listener = try addr.listen(.{}) };
+    defer agent.close();
+    try agent.start();
+
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", agent.listener.listen_address.getPort(), null);
+    defer conn.deinit();
+
+    io_deadline.test_wait_hook = HelperReadyHook.hook;
+    defer io_deadline.test_wait_hook = null;
+    // Call 1 connect, call 2 body, call 3 delimiter.
+    HelperReadyHook.reset(3);
+
+    const request = "{\"command\":\"second\"}";
+    var outcome = std.atomic.Value(u8).init(0);
+    var done = std.atomic.Value(bool).init(false);
+    const deadline = monotonic.nowNs() + 80 * std.time.ns_per_ms;
+    const worker = try std.Thread.spawn(.{}, HelperCallWorker.run, .{ &conn, request, deadline, &outcome, &done });
+    var joined = false;
+    defer {
+        HelperReadyHook.release.store(true, .release);
+        if (!joined) worker.join();
+    }
+    var waited: usize = 0;
+    while (!HelperReadyHook.entered.load(.acquire) and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(HelperReadyHook.entered.load(.acquire));
+    while (monotonic.nowNs() < deadline) std.Thread.sleep(1 * std.time.ns_per_ms);
+    HelperReadyHook.release.store(true, .release);
+    worker.join();
+    joined = true;
+    try std.testing.expect(done.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 2), outcome.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 3), HelperReadyHook.calls);
+
+    conn.deinit();
+    agent.close();
+    try std.testing.expectEqualStrings(request, agent.received[0..agent.received_len]);
+    try std.testing.expect(!agent.saw_newline);
 }
 
 test "effective read timeout always applies the default" {
