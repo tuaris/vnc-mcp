@@ -27,14 +27,14 @@ Built in **Zig**. The MCP server runs on FreeBSD or Linux and communicates with 
 | `vnc_capture_burst` | Capture a rapid frame sequence (1–30 frames, 50–5000 ms apart) in one call for transient UI states. Optional region crop, downscale, quality; per-frame timestamps included. |
 | `vnc_probe` | Place a yellow marker at coordinates on a screenshot *without* clicking or moving the mouse. |
 | `vnc_grid` | Overlay a labeled coordinate grid (A1–P12) on a screenshot with cell center coordinates. |
-| `vnc_click` | Click at (x,y) with visual confirmation screenshot. Left/right/middle, double-click. |
+| `vnc_click` | Click at (x,y) with visual confirmation screenshot. Left/right/middle, double-click. Prefers the WinMCP agent (SendInput click, click marker, DXGI confirmation capture with cursor) and falls back to RFB. |
 | `vnc_drag` | Click-and-drag from (x1,y1) to (x2,y2) with interpolated movement. |
 | `vnc_move_mouse` | Move cursor without clicking. |
 | `vnc_key_press` | Press key or combo (`ctrl+c`, `alt+F4`, `shift+a`). X11 keysym names. |
 | `vnc_type_text` | Type a string via direct Unicode keysym events. |
-| `vnc_clipboard_set` | Send text to remote clipboard via VNC ClientCutText (Latin-1). |
-| `vnc_clipboard_get` | Read the last clipboard text received from the remote desktop via VNC ServerCutText. |
-| `vnc_paste_text` | Set clipboard + Ctrl+V — reliable text entry for URLs and special characters. |
+| `vnc_clipboard_set` | Set remote clipboard. Prefers the WinMCP agent (Unicode CF_UNICODETEXT) and falls back to VNC ClientCutText (Latin-1). |
+| `vnc_clipboard_get` | Read remote clipboard. Prefers the WinMCP agent's current Unicode clipboard text and falls back to VNC ServerCutText. |
+| `vnc_paste_text` | Set clipboard + Ctrl+V. Prefers the WinMCP agent's serialized `paste_text` (Unicode, held-modifier guard) and falls back to RFB. |
 | `vnc_list_endpoints` | List registered VNC endpoints with connection status. |
 | `vnc_calibrate` | One-time per (client, endpoint, resolution): place numbered markers, report where they appear in your view, save the pixel transform to disk. |
 

@@ -640,7 +640,7 @@ pub fn readResource(allocator: std.mem.Allocator, uri: []const u8) !ResourceCont
 }
 
 fn tryAgentScreenshotResource(allocator: std.mem.Allocator) ?ResourceContent {
-    const params = std.fmt.allocPrint(allocator, "\"quality\":90", .{}) catch return null;
+    const params = std.fmt.allocPrint(allocator, "\"quality\":90,\"cursor\":1", .{}) catch return null;
     defer allocator.free(params);
 
     const response = callHelper(allocator, null, "screenshot", params) catch return null;
@@ -1056,12 +1056,22 @@ fn isSuspiciouslyBlack(content_b64: []const u8) bool {
     return decoded_len < 32768;
 }
 
-fn tryAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8) ?JsonValue {
-    const params = std.fmt.allocPrint(allocator, "\"quality\":{d}", .{quality}) catch return null;
+const AgentScreenshotData = struct {
+    content_b64: []u8,
+    width: i64,
+    height: i64,
+};
+
+/// Capture through the WinMCP agent's native DXGI backend. Requests cursor
+/// composition (new agents honor cursor=1; older agents ignore the unknown
+/// field) and returns null for unavailable/error/black frames so callers can
+/// fall back to RFB.
+fn fetchAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8) ?AgentScreenshotData {
+    const params = std.fmt.allocPrint(allocator, "\"quality\":{d},\"cursor\":1", .{quality}) catch return null;
     defer allocator.free(params);
 
     const response = callHelper(allocator, arguments, "screenshot", params) catch return null;
-    // response is allocator-owned, not freed here (same pattern as other tools)
+    defer allocator.free(response);
 
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{
         .ignore_unknown_fields = true,
@@ -1079,7 +1089,6 @@ fn tryAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quali
     if (content_b64_ref == null) return null;
     if (isSuspiciouslyBlack(content_b64_ref.?)) return null;
 
-    // Copy base64 content out of the parse arena (freed by deferred parsed.deinit)
     const content_b64 = allocator.dupe(u8, content_b64_ref.?) catch return null;
 
     // Get resolution from agent response (w/h may be 0 for full-screen)
@@ -1091,11 +1100,21 @@ fn tryAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quali
         getScreenDims(allocator, arguments, &res_w, &res_h);
     }
 
+    return AgentScreenshotData{
+        .content_b64 = content_b64,
+        .width = res_w,
+        .height = res_h,
+    };
+}
+
+fn tryAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8) ?JsonValue {
+    const shot = fetchAgentScreenshot(allocator, arguments, quality) orelse return null;
+
     // Build MCP image content with pre-encoded base64 JPEG
     const ep = getEndpoint(arguments) catch return null;
-    const cal_status = cal.statusLine(allocator, ep.id, @intCast(@max(0, @min(res_w, 65535))), @intCast(@max(0, @min(res_h, 65535))));
+    const cal_status = cal.statusLine(allocator, ep.id, @intCast(@max(0, @min(shot.width, 65535))), @intCast(@max(0, @min(shot.height, 65535))));
     defer allocator.free(cal_status);
-    const meta = std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture)\n{s}", .{ res_w, res_h, cal_status }) catch return null;
+    const meta = std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture)\n{s}", .{ shot.width, shot.height, cal_status }) catch return null;
 
     var content_arr = std.json.Array.init(allocator);
 
@@ -1106,7 +1125,7 @@ fn tryAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quali
 
     var img_item = std.json.ObjectMap.init(allocator);
     img_item.put("type", JsonValue{ .string = "image" }) catch return null;
-    img_item.put("data", JsonValue{ .string = content_b64 }) catch return null;
+    img_item.put("data", JsonValue{ .string = shot.content_b64 }) catch return null;
     img_item.put("mimeType", JsonValue{ .string = "image/jpeg" }) catch return null;
     content_arr.append(JsonValue{ .object = img_item }) catch return null;
 
@@ -1332,7 +1351,33 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     // Wait for marker to render + screen to settle after click
     std.Thread.sleep(300 * std.time.ns_per_ms);
 
-    // Capture confirmation screenshot, cursor composited in
+    // Prefer the WinMCP agent's DXGI capture (with cursor composed) so click
+    // confirmation works on agent-only endpoints; fall back to RFB.
+    if (fetchAgentScreenshot(allocator, arguments, 65)) |shot| {
+        const ep = try getEndpoint(arguments);
+        const status = cal.statusLine(allocator, ep.id, @intCast(@max(0, @min(shot.width, 65535))), @intCast(@max(0, @min(shot.height, 65535))));
+        defer allocator.free(status);
+        const click_msg = try std.fmt.allocPrint(allocator, "Clicked at ({d}, {d}) \u{2014} Center of yellow marker shows click location{s}{s}\n{s}", .{
+            x,                                                                         y,
+            if (resolved.note.len > 0) @as([]const u8, "\n") else @as([]const u8, ""), resolved.note,
+            status,
+        });
+        var content_arr = std.json.Array.init(allocator);
+        var text_item = std.json.ObjectMap.init(allocator);
+        try text_item.put("type", JsonValue{ .string = "text" });
+        try text_item.put("text", JsonValue{ .string = click_msg });
+        try content_arr.append(JsonValue{ .object = text_item });
+        var img_item = std.json.ObjectMap.init(allocator);
+        try img_item.put("type", JsonValue{ .string = "image" });
+        try img_item.put("data", JsonValue{ .string = shot.content_b64 });
+        try img_item.put("mimeType", JsonValue{ .string = "image/jpeg" });
+        try content_arr.append(JsonValue{ .object = img_item });
+        var result = std.json.ObjectMap.init(allocator);
+        try result.put("content", JsonValue{ .array = content_arr });
+        return JsonValue{ .object = result };
+    }
+
+    // Capture confirmation screenshot via RFB fallback, cursor composited in
     const fb = (getClient(arguments) catch null);
     var frame: ?rfb_client.Framebuffer = null;
     if (fb) |c| frame = (c.screenshotComposited(allocator) catch null);
@@ -1692,18 +1737,74 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
 
     if (amount == 0) return textContent(allocator, "No scroll (amount=0)");
 
-    const client = try getClient(arguments);
-
-    // RFB button mask: bit 3 (value 8) = wheel up, bit 4 (value 16) = wheel down
-    const button_mask: u8 = if (amount > 0) 8 else 16;
     const notches: usize = @intCast(if (amount > 0) amount else -amount);
 
-    // Send one press+release per notch, with small delays between
-    for (0..notches) |_| {
-        try client.sendPointerEvent(x, y, button_mask);
-        std.Thread.sleep(20 * std.time.ns_per_ms);
-        try client.sendPointerEvent(x, y, 0);
-        std.Thread.sleep(30 * std.time.ns_per_ms);
+    // Try agent-based wheel first; the agent accepts signed chunks of up to
+    // 100 notches. Unknown-command rejections are classified pre-send so
+    // older agents fall back to RFB without replaying a delivered command.
+    var remaining: i64 = amount;
+    var agent_used = false;
+    var partial_rejection: ?[]u8 = null;
+    while (remaining != 0) {
+        const chunk: i64 = if (remaining > 100) 100 else if (remaining < -100) -100 else remaining;
+        const params = try std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"amount\":{d}", .{ x, y, chunk });
+        defer allocator.free(params);
+        switch (tryHelperInput(allocator, arguments, "mouse_scroll", params)) {
+            .confirmed => {
+                agent_used = true;
+                remaining -= chunk;
+                noteExternalPointerMove(arguments, x, y);
+            },
+            .rejected => |r| {
+                if (agent_used) {
+                    partial_rejection = r;
+                    break;
+                }
+                defer allocator.free(r);
+                return textContent(allocator, try std.fmt.allocPrint(
+                    allocator,
+                    "Helper rejected mouse_scroll: {s}",
+                    .{r},
+                ));
+            },
+            .pre_send_failure => {
+                if (agent_used) {
+                    const sent = notches - @as(usize, @intCast(if (remaining < 0) -remaining else remaining));
+                    return textContent(allocator, try std.fmt.allocPrint(
+                        allocator,
+                        "ERROR: WinMCP agent became unavailable after partial scroll ({d} of {d} notches submitted); not replaying over RFB. Verify the result before retrying.",
+                        .{ sent, notches },
+                    ));
+                }
+                break;
+            },
+            .unknown => |e| return helperErr(allocator, e),
+        }
+        if (partial_rejection != null) break;
+    }
+    if (partial_rejection) |r| {
+        defer allocator.free(r);
+        const sent = notches - @as(usize, @intCast(if (remaining < 0) -remaining else remaining));
+        return textContent(allocator, try std.fmt.allocPrint(
+            allocator,
+            "Helper rejected mouse_scroll after {d} of {d} notches were submitted: {s}",
+            .{ sent, notches, r },
+        ));
+    }
+
+    if (!agent_used) {
+        const client = try getClient(arguments);
+
+        // RFB button mask: bit 3 (value 8) = wheel up, bit 4 (value 16) = wheel down
+        const button_mask: u8 = if (amount > 0) 8 else 16;
+
+        // Send one press+release per notch, with small delays between
+        for (0..notches) |_| {
+            try client.sendPointerEvent(x, y, button_mask);
+            std.Thread.sleep(20 * std.time.ns_per_ms);
+            try client.sendPointerEvent(x, y, 0);
+            std.Thread.sleep(30 * std.time.ns_per_ms);
+        }
     }
 
     const msg = try std.fmt.allocPrint(allocator, "Scrolled {s} {d} notch(es) at ({d},{d}){s}{s}", .{
@@ -1721,6 +1822,29 @@ fn toolClipboardSet(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
     const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
     const text = getString(args, "text") orelse return error.InvalidArgument;
 
+    // Prefer the agent's Unicode CF_UNICODETEXT clipboard writer; fall back to
+    // RFB ClientCutText when no agent is available or an older agent rejects
+    // the command as unknown.
+    {
+        const escaped = helper.jsonEscape(allocator, text) catch return error.OutOfMemory;
+        defer allocator.free(escaped);
+        const params = std.fmt.allocPrint(allocator, "\"text\":\"{s}\"", .{escaped}) catch return error.OutOfMemory;
+        defer allocator.free(params);
+        switch (tryHelperInput(allocator, arguments, "clipboard_set", params)) {
+            .confirmed => return textContent(allocator, "Clipboard set"),
+            .rejected => |r| {
+                defer allocator.free(r);
+                return textContent(allocator, try std.fmt.allocPrint(
+                    allocator,
+                    "Helper rejected clipboard_set: {s}",
+                    .{r},
+                ));
+            },
+            .pre_send_failure => {},
+            .unknown => |e| return helperErr(allocator, e),
+        }
+    }
+
     const client = try getClient(arguments);
     try client.sendClipboard(text);
 
@@ -1730,6 +1854,29 @@ fn toolClipboardSet(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
 fn toolPasteText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
     const text = getString(args, "text") orelse return error.InvalidArgument;
+
+    // Preferred path: agent serializes clipboard write + Ctrl+V submission
+    // (full Unicode, held-modifier guard). Explicit agent rejection is
+    // surfaced; unknown command/unavailable agent falls back to RFB.
+    {
+        const escaped = helper.jsonEscape(allocator, text) catch return error.OutOfMemory;
+        defer allocator.free(escaped);
+        const params = std.fmt.allocPrint(allocator, "\"text\":\"{s}\"", .{escaped}) catch return error.OutOfMemory;
+        defer allocator.free(params);
+        switch (tryHelperInput(allocator, arguments, "paste_text", params)) {
+            .confirmed => return textContent(allocator, "Text pasted"),
+            .rejected => |r| {
+                defer allocator.free(r);
+                return textContent(allocator, try std.fmt.allocPrint(
+                    allocator,
+                    "Helper rejected paste_text: {s}",
+                    .{r},
+                ));
+            },
+            .pre_send_failure => {},
+            .unknown => |e| return helperErr(allocator, e),
+        }
+    }
 
     const client = try getClient(arguments);
 
@@ -1850,9 +1997,24 @@ const HelperInputOutcome = union(enum) {
     unknown: anyerror,
 };
 
+/// True when a helper error response says the command itself is unknown
+/// (an older WinMCP agent). The command was not executed, so falling back to
+/// another transport is safe, just like a pre-send failure.
+fn helperRejectedUnknownCommand(allocator: std.mem.Allocator, resp: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp, .{
+        .ignore_unknown_fields = true,
+    }) catch return false;
+    defer parsed.deinit();
+    const root = if (parsed.value == .object) parsed.value.object else return false;
+    const msg = if (root.get("message")) |m| (if (m == .string) m.string else null) else null;
+    return msg != null and std.mem.startsWith(u8, msg.?, "Unknown command:");
+}
+
 /// Send one input command to the helper agent. A delivered command with a
 /// lost or late reply is reported as .unknown so the caller surfaces it
-/// instead of replaying the input over RFB.
+/// instead of replaying the input over RFB. An explicit "Unknown command"
+/// rejection means the agent does not implement the command and did not run
+/// it; that is safe to treat as a pre-send failure for fallback.
 fn tryHelperInput(allocator: std.mem.Allocator, arguments: ?JsonValue, command: []const u8, params: []const u8) HelperInputOutcome {
     const resp = callHelper(allocator, arguments, command, params) catch |err| {
         return if (helperPreSendFailure(err)) .pre_send_failure else .{ .unknown = err };
@@ -1860,6 +2022,10 @@ fn tryHelperInput(allocator: std.mem.Allocator, arguments: ?JsonValue, command: 
     if (helperStatusOk(allocator, resp)) {
         allocator.free(resp);
         return .confirmed;
+    }
+    if (helperRejectedUnknownCommand(allocator, resp)) {
+        allocator.free(resp);
+        return .pre_send_failure;
     }
     return .{ .rejected = resp };
 }
@@ -2717,6 +2883,35 @@ fn toolListEndpoints(allocator: std.mem.Allocator) !JsonValue {
 }
 
 fn toolClipboardGet(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
+    // Prefer current Unicode clipboard text from the agent; fall back to the
+    // RFB ServerCutText cache when no agent is available/configured or an
+    // older agent reports the command unknown.
+    const helper_resp: ?[]u8 = callHelper(allocator, arguments, "clipboard_get", null) catch |err| blk: {
+        if (!helperPreSendFailure(err)) return helperErr(allocator, err);
+        break :blk null;
+    };
+    if (helper_resp) |response| {
+        defer allocator.free(response);
+        if (helperStatusOk(allocator, response)) {
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{
+                .ignore_unknown_fields = true,
+            }) catch return textContent(allocator, "ERROR: agent returned an unparseable clipboard_get response");
+            defer parsed.deinit();
+            const root = if (parsed.value == .object) parsed.value.object else return textContent(allocator, "ERROR: agent returned a non-object clipboard_get response");
+            const data = if (root.get("data")) |d| (if (d == .object) d.object else null) else null;
+            const text = if (data) |d| (if (d.get("text")) |t| (if (t == .string) t.string else null) else null) else null;
+            if (text) |t| return textContent(allocator, t);
+            return textContent(allocator, "ERROR: agent clipboard_get response missing data.text");
+        }
+        if (!helperRejectedUnknownCommand(allocator, response)) {
+            return textContent(allocator, try std.fmt.allocPrint(
+                allocator,
+                "Helper rejected clipboard_get: {s}",
+                .{response},
+            ));
+        }
+    }
+
     const client = try getClient(arguments);
 
     // Flush pending server messages with multiple update cycles.
@@ -3815,6 +4010,79 @@ fn fakeHelperThread(listener: std.net.Server) void {
         }
     }
 }
+
+/// Scripted WinMCP agent for backend-routing tests.
+const TestAgent = struct {
+    listener: std.net.Server,
+    old_unknown: bool = false,
+    reject_scroll: bool = false,
+    screenshot_resp: ?[]const u8 = null,
+    mouse_scroll_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    paste_text_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    clipboard_set_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    clipboard_get_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    mouse_click_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    click_marker_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    screenshot_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    fn hasCommand(req: []const u8, command: []const u8) bool {
+        var pat_buf: [128]u8 = undefined;
+        const pat = std.fmt.bufPrint(&pat_buf, "\"command\":\"{s}\"", .{command}) catch return false;
+        return std.mem.indexOf(u8, req, pat) != null;
+    }
+
+    fn run(self: *TestAgent) void {
+        var lst = self.listener;
+        const accepted = lst.accept() catch return;
+        defer accepted.stream.close();
+        const s = accepted.stream;
+        var buf: [8192]u8 = undefined;
+        var plen: usize = 0;
+        while (true) {
+            const n = s.read(buf[plen..]) catch break;
+            if (n == 0) break;
+            var start: usize = 0;
+            var i: usize = plen;
+            plen += n;
+            while (i < plen) : (i += 1) {
+                if (buf[i] != '\n') continue;
+                const req = buf[start..i];
+                var resp: []const u8 = "{\"status\":\"ok\"}\n";
+                if (hasCommand(req, "mouse_scroll")) {
+                    _ = self.mouse_scroll_calls.fetchAdd(1, .monotonic);
+                    if (self.old_unknown) {
+                        resp = "{\"status\":\"error\",\"message\":\"Unknown command: mouse_scroll\"}\n";
+                    } else if (self.reject_scroll) {
+                        resp = "{\"status\":\"error\",\"message\":\"custom scroll rejection\"}\n";
+                    }
+                } else if (hasCommand(req, "paste_text")) {
+                    _ = self.paste_text_calls.fetchAdd(1, .monotonic);
+                    if (self.old_unknown) {
+                        resp = "{\"status\":\"error\",\"message\":\"Unknown command: paste_text\"}\n";
+                    }
+                } else if (hasCommand(req, "clipboard_set")) {
+                    _ = self.clipboard_set_calls.fetchAdd(1, .monotonic);
+                } else if (hasCommand(req, "clipboard_get")) {
+                    _ = self.clipboard_get_calls.fetchAdd(1, .monotonic);
+                    resp = "{\"status\":\"ok\",\"data\":{\"text\":\"agent clipboard\"}}\n";
+                } else if (hasCommand(req, "mouse_click")) {
+                    _ = self.mouse_click_calls.fetchAdd(1, .monotonic);
+                } else if (hasCommand(req, "click_marker")) {
+                    _ = self.click_marker_calls.fetchAdd(1, .monotonic);
+                } else if (hasCommand(req, "screenshot")) {
+                    _ = self.screenshot_calls.fetchAdd(1, .monotonic);
+                    resp = self.screenshot_resp orelse "{\"status\":\"error\",\"message\":\"no screenshot\"}\n";
+                }
+                s.writeAll(resp) catch return;
+                start = i + 1;
+            }
+            if (start > 0) {
+                std.mem.copyForwards(u8, buf[0 .. plen - start], buf[start..plen]);
+                plen -= start;
+            }
+        }
+    }
+};
 
 fn resultText(v: JsonValue) []const u8 {
     if (v != .object) return "";
@@ -5748,6 +6016,187 @@ test "agent-only endpoint refuses RFB acquisition" {
         .helper_port = 9800,
     };
     try std.testing.expectError(error.VncNotConfigured, pool.acquire(&ep, null));
+}
+
+test "agent-first scroll/paste/clipboard/click work on agent-only endpoint" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var h_listener = try h_addr.listen(.{});
+    const b64 = try allocator.alloc(u8, 44000);
+    defer allocator.free(b64);
+    @memset(b64, 'A');
+    const shot_resp = try std.fmt.allocPrint(
+        allocator,
+        "{{\"status\":\"ok\",\"data\":{{\"width\":1920,\"height\":1080,\"jpeg_bytes\":33000,\"content\":\"{s}\"}}}}\n",
+        .{b64},
+    );
+    defer allocator.free(shot_resp);
+
+    var agent = TestAgent{ .listener = h_listener, .screenshot_resp = shot_resp };
+    const h_thread = try std.Thread.spawn(.{}, TestAgent.run, .{&agent});
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"agent\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"winmcp\":{{\"port\":{d}}}}}}}]}}",
+        .{h_listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        h_thread.join();
+        pool.deinit();
+        h_listener.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const scroll1 = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":3}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll1), "Scrolled up 3") != null);
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_scroll_calls.load(.acquire));
+
+    // Amounts above the agent's per-call range are split into <=100 chunks.
+    const scroll2 = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":120}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll2), "Scrolled up 120") != null);
+    try std.testing.expectEqual(@as(u32, 3), agent.mouse_scroll_calls.load(.acquire));
+
+    const set_res = try toolClipboardSet(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"agent set\"}"));
+    try std.testing.expectEqualStrings("Clipboard set", resultText(set_res));
+    try std.testing.expectEqual(@as(u32, 1), agent.clipboard_set_calls.load(.acquire));
+
+    const paste_res = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"agent paste\"}"));
+    try std.testing.expectEqualStrings("Text pasted", resultText(paste_res));
+    try std.testing.expectEqual(@as(u32, 1), agent.paste_text_calls.load(.acquire));
+
+    const get_res = try toolClipboardGet(arena.allocator(), null);
+    try std.testing.expectEqualStrings("agent clipboard", resultText(get_res));
+    try std.testing.expectEqual(@as(u32, 1), agent.clipboard_get_calls.load(.acquire));
+
+    // Click confirmation uses agent screenshot instead of RFB (no RFB is
+    // configured for this endpoint).
+    const click_res = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Clicked at (10, 20)") != null);
+    const content = click_res.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 2), content.items.len);
+    try std.testing.expectEqualStrings("image", content.items[1].object.get("type").?.string);
+    try std.testing.expectEqual(@as(usize, 44000), content.items[1].object.get("data").?.string.len);
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_click_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.click_marker_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+}
+
+test "old agent unknown commands fall back to RFB" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var rfb_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var rfb_listener = try rfb_addr.listen(.{});
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var h_listener = try h_addr.listen(.{});
+    var agent = TestAgent{ .listener = h_listener, .old_unknown = true };
+    const rfb_thread = try std.Thread.spawn(.{}, fakeRfbThread, .{rfb_listener});
+    const h_thread = try std.Thread.spawn(.{}, TestAgent.run, .{&agent});
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"old\",\"host\":\"127.0.0.1\",\"port\":{d},\"helper_port\":{d},\"default\":true}}]}}",
+        .{ rfb_listener.listen_address.getPort(), h_listener.listen_address.getPort() },
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        h_thread.join();
+        pool.deinit();
+        rfb_thread.join();
+        rfb_listener.deinit();
+        h_listener.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const scroll_res = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":2}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll_res), "Scrolled up 2") != null);
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_scroll_calls.load(.acquire));
+
+    const paste_res = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"fallback\"}"));
+    try std.testing.expectEqualStrings("Text pasted", resultText(paste_res));
+    try std.testing.expectEqual(@as(u32, 1), agent.paste_text_calls.load(.acquire));
+
+    const set_res = try toolClipboardSet(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"via agent\"}"));
+    try std.testing.expectEqualStrings("Clipboard set", resultText(set_res));
+    try std.testing.expectEqual(@as(u32, 1), agent.clipboard_set_calls.load(.acquire));
+}
+
+test "explicit agent rejection is surfaced without RFB fallback" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var h_listener = try h_addr.listen(.{});
+    var agent = TestAgent{ .listener = h_listener, .reject_scroll = true };
+    const h_thread = try std.Thread.spawn(.{}, TestAgent.run, .{&agent});
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"agent\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"winmcp\":{{\"port\":{d}}}}}}}]}}",
+        .{h_listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        h_thread.join();
+        pool.deinit();
+        h_listener.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const r = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":1}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "Helper rejected mouse_scroll") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "custom scroll rejection") != null);
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_scroll_calls.load(.acquire));
 }
 
 test "configured WinMCP password files fail closed unless readable and non-empty" {

@@ -132,7 +132,7 @@
   },
   {
     "name": "vnc_scroll",
-    "description": "Scroll the mouse wheel at (x, y). Works without the helper agent.",
+    "description": "Scroll the mouse wheel at (x, y). Uses the WinMCP agent when available (validated SendInput wheel path), falling back to VNC RFB.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -147,7 +147,7 @@
   },
   {
     "name": "vnc_clipboard_set",
-    "description": "Set the remote clipboard via VNC ClientCutText (Latin-1 only).",
+    "description": "Set the remote clipboard. Uses the WinMCP agent's Unicode clipboard writer when available (CF_UNICODETEXT), falling back to VNC ClientCutText (Latin-1 only).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -159,7 +159,7 @@
   },
   {
     "name": "vnc_paste_text",
-    "description": "Set the remote clipboard, then send Ctrl+V. Reliable entry for special characters, URLs, or text vnc_type_text might mangle.",
+    "description": "Set the remote clipboard, then send Ctrl+V. Uses the WinMCP agent's serialized paste_text (Unicode clipboard + held-modifier guard) when available, falling back to VNC ClientCutText + Ctrl+V.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -534,7 +534,7 @@
   },
   {
     "name": "vnc_clipboard_get",
-    "description": "Return the latest clipboard text the VNC server sent (ServerCutText, sent when the remote user copies), or a note if none has arrived.",
+    "description": "Read the remote clipboard. Uses the WinMCP agent's current Unicode clipboard text when available, falling back to the latest VNC ServerCutText (sent when the remote user copies) or a note if none has arrived.",
     "inputSchema": {
       "type": "object",
       "properties": {
