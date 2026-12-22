@@ -1,6 +1,7 @@
 const std = @import("std");
 const monotonic = @import("monotonic.zig");
 const resolve = @import("resolve.zig");
+const io_deadline = @import("io_deadline.zig");
 const VncAuth = @import("rfb/protocol.zig").VncAuth;
 
 const log = std.log.scoped(.helper);
@@ -63,26 +64,21 @@ fn writeAllDeadline(
             if (shouldAbort(abort, abort_ctx, deadline_ns)) {
                 return if (wrote_any.*) error.AmbiguousSend else error.CallCancelled;
             }
-            const now = monotonic.nowNs();
-            if (now >= deadline_ns) {
+            if (monotonic.nowNs() >= deadline_ns) {
                 return if (wrote_any.*) error.AmbiguousSend else error.CallCancelled;
             }
-            const remaining_ms = @max(@as(u64, 1), (deadline_ns - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
-            var pfd = [_]std.posix.pollfd{.{
-                .fd = stream.handle,
-                .events = std.posix.POLL.OUT,
-                .revents = 0,
-            }};
-            const rc = std.posix.poll(&pfd, @intCast(@min(remaining_ms, @as(u64, std.math.maxInt(i32))))) catch {
+            io_deadline.waitReady(stream.handle, std.posix.POLL.OUT, deadline_ns) catch {
                 return if (wrote_any.*) error.AmbiguousSend else error.CallCancelled;
             };
-            if (rc == 0) {
+            // Recheck immediately before sending: the wait can round up or
+            // the thread can be scheduled after readiness past the deadline.
+            if (shouldAbort(abort, abort_ctx, deadline_ns) or monotonic.nowNs() >= deadline_ns) {
                 return if (wrote_any.*) error.AmbiguousSend else error.CallCancelled;
             }
         }
         const n = std.posix.send(stream.handle, data[off..], std.posix.MSG.DONTWAIT) catch |err| switch (err) {
             error.WouldBlock => continue,
-            else => return error.AmbiguousSend,
+            else => return if (wrote_any.*) error.AmbiguousSend else error.ConnectionFailed,
         };
         if (n == 0) return error.AmbiguousSend;
         wrote_any.* = true;
@@ -293,24 +289,12 @@ pub const HelperConnection = struct {
             else => return error.ConnectionFailed,
         };
 
-        const kq = std.posix.kqueue() catch return error.ConnectionFailed;
-        defer std.posix.close(kq);
-
-        var changelist = [_]std.posix.Kevent{.{
-            .ident = @intCast(sock),
-            .filter = std.c.EVFILT.WRITE,
-            .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
-            .fflags = 0,
-            .data = 0,
-            .udata = 0,
-        }};
-        var eventlist: [1]std.posix.Kevent = undefined;
-        const ts = std.posix.timespec{
-            .sec = @intCast(wait_ms / 1000),
-            .nsec = @intCast((wait_ms % 1000) * 1_000_000),
+        const own_deadline = monotonic.nowNs() + wait_ms * std.time.ns_per_ms;
+        const connect_deadline = if (deadline_ns != 0 and deadline_ns < own_deadline) deadline_ns else own_deadline;
+        io_deadline.waitReady(sock, std.posix.POLL.OUT, connect_deadline) catch |err| switch (err) {
+            error.Timeout => return error.ConnectTimeout,
+            error.WaitFailed => return error.ConnectionFailed,
         };
-        const n = std.posix.kevent(kq, &changelist, &eventlist, &ts) catch return error.ConnectionFailed;
-        if (n == 0) return error.ConnectTimeout;
 
         std.posix.getsockoptError(sock) catch |err| {
             return switch (err) {
@@ -840,6 +824,156 @@ test "helper write backpressure respects the absolute deadline" {
     const elapsed_ms = (monotonic.nowNs() - started) / std.time.ns_per_ms;
     try std.testing.expectError(error.AmbiguousSend, result);
     try std.testing.expect(elapsed_ms < 1000);
+}
+
+const HelperReadyHook = struct {
+    var block_call: u32 = 0;
+    var calls: u32 = 0;
+    var entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+    fn reset(block_at: u32) void {
+        block_call = block_at;
+        calls = 0;
+        entered.store(false, .release);
+        release.store(false, .release);
+    }
+
+    fn hook(fd: std.posix.fd_t, events: i16, deadline_ns: u64) io_deadline.WaitError!void {
+        calls += 1;
+        if (calls == block_call) {
+            entered.store(true, .release);
+            while (!release.load(.acquire)) std.Thread.sleep(1 * std.time.ns_per_ms);
+            return;
+        }
+        const saved = io_deadline.test_wait_hook;
+        io_deadline.test_wait_hook = null;
+        defer io_deadline.test_wait_hook = saved;
+        return io_deadline.waitReady(fd, events, deadline_ns);
+    }
+};
+
+const ReadBytesAgent = struct {
+    listener: std.net.Server,
+    thread: ?std.Thread = null,
+    received: [2048]u8 = undefined,
+    received_len: usize = 0,
+    saw_newline: bool = false,
+
+    fn start(self: *ReadBytesAgent) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn close(self: *ReadBytesAgent) void {
+        if (self.thread) |t| t.join();
+        self.listener.deinit();
+    }
+
+    fn run(self: *ReadBytesAgent) void {
+        const accepted = self.listener.accept() catch return;
+        defer accepted.stream.close();
+        const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
+        std.posix.setsockopt(accepted.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        while (self.received_len < self.received.len) {
+            const n = accepted.stream.read(self.received[self.received_len..]) catch break;
+            if (n == 0) break;
+            self.received_len += n;
+            if (std.mem.indexOfScalar(u8, self.received[0..self.received_len], '\n') != null) self.saw_newline = true;
+        }
+    }
+};
+
+const HelperCallWorker = struct {
+    var result_outcome: u8 = 0; // 1 cancelled, 2 ambiguous, 3 other
+
+    fn run(conn: *HelperConnection, request: []const u8, deadline_ns: u64, out: *std.atomic.Value(u8), done: *std.atomic.Value(bool)) void {
+        const r = conn.callAbortWithDeadline(request, 30, null, null, deadline_ns);
+        const outcome: u8 = if (r) |resp| blk: {
+            conn.allocator.free(resp);
+            break :blk 3;
+        } else |err| switch (err) {
+            error.CallCancelled => 1,
+            error.AmbiguousSend => 2,
+            else => 3,
+        };
+        out.store(outcome, .release);
+        done.store(true, .release);
+    }
+};
+
+test "helper readiness across expiry blocks first byte pre-send" {
+    const allocator = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{});
+    var agent = ReadBytesAgent{ .listener = listener };
+    // Agent and helper share the listener by value; capture local for cleanup.
+    try agent.start();
+
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", listener.listen_address.getPort(), null);
+    defer conn.deinit();
+
+    io_deadline.test_wait_hook = HelperReadyHook.hook;
+    defer io_deadline.test_wait_hook = null;
+    // Call 1 is connect writability; call 2 is the request's first-byte write.
+    HelperReadyHook.reset(2);
+
+    var outcome = std.atomic.Value(u8).init(0);
+    var done = std.atomic.Value(bool).init(false);
+    const deadline = monotonic.nowNs() + 80 * std.time.ns_per_ms;
+    const worker = try std.Thread.spawn(.{}, HelperCallWorker.run, .{ &conn, "{\"command\":\"first\"}", deadline, &outcome, &done });
+    var waited: usize = 0;
+    while (!HelperReadyHook.entered.load(.acquire) and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(HelperReadyHook.entered.load(.acquire));
+    while (monotonic.nowNs() < deadline) std.Thread.sleep(1 * std.time.ns_per_ms);
+    HelperReadyHook.release.store(true, .release);
+    worker.join();
+    try std.testing.expect(done.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 1), outcome.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), HelperReadyHook.calls);
+
+    conn.deinit();
+    agent.close();
+    try std.testing.expectEqual(@as(usize, 0), agent.received_len);
+}
+
+test "helper readiness across expiry blocks delimiter after body sent" {
+    const allocator = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    const listener = try addr.listen(.{});
+    var agent = ReadBytesAgent{ .listener = listener };
+    try agent.start();
+
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", listener.listen_address.getPort(), null);
+    defer conn.deinit();
+
+    io_deadline.test_wait_hook = HelperReadyHook.hook;
+    defer io_deadline.test_wait_hook = null;
+    // Call 1 connect, call 2 body, call 3 delimiter.
+    HelperReadyHook.reset(3);
+
+    const request = "{\"command\":\"second\"}";
+    var outcome = std.atomic.Value(u8).init(0);
+    var done = std.atomic.Value(bool).init(false);
+    const deadline = monotonic.nowNs() + 80 * std.time.ns_per_ms;
+    const worker = try std.Thread.spawn(.{}, HelperCallWorker.run, .{ &conn, request, deadline, &outcome, &done });
+    var waited: usize = 0;
+    while (!HelperReadyHook.entered.load(.acquire) and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(HelperReadyHook.entered.load(.acquire));
+    while (monotonic.nowNs() < deadline) std.Thread.sleep(1 * std.time.ns_per_ms);
+    HelperReadyHook.release.store(true, .release);
+    worker.join();
+    try std.testing.expect(done.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 2), outcome.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 3), HelperReadyHook.calls);
+
+    conn.deinit();
+    agent.close();
+    try std.testing.expectEqualStrings(request, agent.received[0..agent.received_len]);
+    try std.testing.expect(!agent.saw_newline);
 }
 
 test "effective read timeout always applies the default" {

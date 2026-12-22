@@ -1,5 +1,6 @@
 const std = @import("std");
 const monotonic = @import("monotonic.zig");
+const io_deadline = @import("io_deadline.zig");
 
 const log = std.log.scoped(.registry);
 
@@ -219,18 +220,11 @@ pub const Registry = struct {
         defer content.deinit(allocator);
         var buf: [256]u8 = undefined;
         while (content.items.len < 4096) {
-            const now = monotonic.nowNs();
-            if (now >= deadline_ns) return error.ReadTimeout;
-            const remaining = deadline_ns - now;
-            const remaining_ms = (remaining + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
-            const wait_ms: i32 = @intCast(@min(@as(u64, 100), @max(@as(u64, 1), remaining_ms)));
-            var pfd = [_]std.posix.pollfd{.{
-                .fd = fd,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            }};
-            const rc = std.posix.poll(&pfd, wait_ms) catch return error.PollFailed;
-            if (rc == 0) continue;
+            io_deadline.waitReady(fd, std.posix.POLL.IN, deadline_ns) catch |err| switch (err) {
+                error.Timeout => return error.ReadTimeout,
+                error.WaitFailed => return error.PollFailed,
+            };
+            if (monotonic.nowNs() >= deadline_ns) return error.ReadTimeout;
             const n = std.posix.read(fd, &buf) catch |err| switch (err) {
                 error.WouldBlock => continue,
                 else => return err,

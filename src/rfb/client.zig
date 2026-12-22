@@ -1,6 +1,7 @@
 const std = @import("std");
 const monotonic = @import("../monotonic.zig");
 const resolve = @import("../resolve.zig");
+const io_deadline = @import("../io_deadline.zig");
 const protocol = @import("protocol.zig");
 const encodings = @import("encodings.zig");
 
@@ -327,16 +328,11 @@ pub const Client = struct {
                 else => continue,
             };
 
-            const now = monotonic.nowNs();
-            if (now >= deadline_ns) return error.Timeout;
-            const remaining_ms = @max(@as(u64, 1), (deadline_ns - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
-            var pfd = [_]std.posix.pollfd{.{
-                .fd = sock,
-                .events = std.posix.POLL.OUT,
-                .revents = 0,
-            }};
-            const rc = std.posix.poll(&pfd, @intCast(@min(remaining_ms, @as(u64, std.math.maxInt(i32))))) catch continue;
-            if (rc == 0) return error.Timeout;
+            io_deadline.waitReady(sock, std.posix.POLL.OUT, deadline_ns) catch |err| switch (err) {
+                error.Timeout => return error.Timeout,
+                error.WaitFailed => continue,
+            };
+            if (monotonic.nowNs() >= deadline_ns) return error.Timeout;
 
             std.posix.getsockoptError(sock) catch {
                 if (monotonic.nowNs() >= deadline_ns) return error.Timeout;
@@ -517,22 +513,24 @@ pub const Client = struct {
         }
         var off: usize = 0;
         while (off < data.len) {
-            const now = monotonic.nowNs();
-            if (now >= self.read_deadline_ns) {
+            if (monotonic.nowNs() >= self.read_deadline_ns) {
+                if (off == 0) return error.Timeout;
                 self.connected.store(false, .release);
                 return error.Disconnected;
             }
-            const remaining_ms = @max(@as(u64, 1), (self.read_deadline_ns - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
-            var pfd = [_]std.posix.pollfd{.{
-                .fd = s.handle,
-                .events = std.posix.POLL.OUT,
-                .revents = 0,
-            }};
-            const rc = std.posix.poll(&pfd, @intCast(@min(remaining_ms, @as(u64, std.math.maxInt(i32))))) catch {
+            io_deadline.waitReady(s.handle, std.posix.POLL.OUT, self.read_deadline_ns) catch {
+                if (off == 0) return error.Timeout;
                 self.connected.store(false, .release);
                 return error.Disconnected;
             };
-            if (rc == 0) {
+            // Recheck after readiness and immediately before every send.
+            if (self.shut_down.load(.acquire)) {
+                if (off == 0) return error.OperationAborted;
+                self.connected.store(false, .release);
+                return error.Disconnected;
+            }
+            if (monotonic.nowNs() >= self.read_deadline_ns) {
+                if (off == 0) return error.Timeout;
                 self.connected.store(false, .release);
                 return error.Disconnected;
             }
@@ -540,7 +538,7 @@ pub const Client = struct {
                 error.WouldBlock => continue,
                 else => {
                     self.connected.store(false, .release);
-                    return error.Disconnected;
+                    return if (off == 0) error.ConnectionFailed else error.Disconnected;
                 },
             };
             if (n == 0) {
@@ -1036,6 +1034,22 @@ pub const Client = struct {
         msg[3] = 0; // padding
         std.mem.writeInt(u32, msg[4..8], keysym, .big);
         try self.writeAll(&msg);
+    }
+
+    pub const release_cleanup_grace_ns: u64 = 100 * std.time.ns_per_ms;
+
+    /// Send the button-up release for a press already accepted on the wire,
+    /// with a separately bounded cleanup grace even if the tool deadline has
+    /// expired. Does not extend the caller's budget for new input.
+    pub fn sendPointerReleaseCleanup(self: *Client, x: u16, y: u16) ClientError!void {
+        const saved = self.read_deadline_ns;
+        if (saved == 0) {
+            try self.sendPointerEvent(x, y, 0);
+            return;
+        }
+        self.read_deadline_ns = monotonic.nowNs() + release_cleanup_grace_ns;
+        defer self.read_deadline_ns = saved;
+        try self.sendPointerEvent(x, y, 0);
     }
 
     /// Send a pointer (mouse) event
@@ -1687,7 +1701,7 @@ test "RFB write backpressure honors the absolute I/O deadline" {
     var i: usize = 0;
     while (i < 200_000) : (i += 1) {
         conn.client.sendPointerEvent(0, 0, 1) catch |err| {
-            try std.testing.expectEqual(error.Disconnected, err);
+            try std.testing.expect(err == error.Timeout or err == error.Disconnected);
             stopped = true;
             break;
         };

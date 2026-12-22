@@ -2,6 +2,7 @@ const std = @import("std");
 const mcp_server = @import("mcp/server.zig");
 const tools = @import("mcp/tools.zig");
 const registry_mod = @import("registry.zig");
+const resolve = @import("resolve.zig");
 
 // Re-export modules so tests can access them
 pub const rfb = struct {
@@ -120,6 +121,13 @@ pub fn main() !void {
     // the teardown below, which would free shared state under the worker.
     if (!tools.quiesceDetachedWorkers(10 * std.time.ns_per_s)) {
         log.warn("detached worker still running at shutdown; leaking connection state to avoid use-after-free", .{});
+        std.process.exit(0);
+    }
+    // Resolver workers own page_allocator state and clean themselves; stop
+    // accepting new lookups and wait for their cleanup before teardown.
+    resolve.shutdown();
+    if (!resolve.quiesce(10 * std.time.ns_per_s)) {
+        log.warn("resolver worker still running at shutdown; exiting without teardown", .{});
         std.process.exit(0);
     }
     reg.deinit();

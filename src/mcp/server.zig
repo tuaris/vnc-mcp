@@ -1058,8 +1058,9 @@ const McpRfbScrollFixture = struct {
                 };
                 if (plen < need) break;
                 if (typ == 5) {
-                    const idx = self.mask_count.fetchAdd(1, .release);
+                    const idx = self.mask_count.load(.monotonic);
                     if (idx < self.masks.len) self.masks[idx] = buf[1];
+                    _ = self.mask_count.fetchAdd(1, .release);
                 }
                 const rest = plen - need;
                 std.mem.copyForwards(u8, buf[0..rest], buf[need..plen]);
