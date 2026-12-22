@@ -260,7 +260,7 @@ pub const ConnectionPool = struct {
     /// acquisition are transactional: a tracking allocation failure rolls
     /// the lease back instead of stranding it.
     pub fn acquire(self: *ConnectionPool, ep: *const registry_mod.Endpoint, cancel: ?*CallCancel) !*rfb_client.Client {
-        if (!ep.has_vnc or ep.port == 0) return error.VncNotConfigured;
+        if (!ep.vncEnabled()) return error.VncNotConfigured;
         self.mutex.lock();
         if (self.entries.getPtr(ep.id)) |slot| {
             const client = slot.*;
@@ -1768,12 +1768,10 @@ fn callHelperWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, co
     const h_pool = helper_connections orelse return error.ConnectionFailed;
 
     // WinMCP auth password: protocols.winmcp override or top-level fallback.
-    var password: ?[]u8 = null;
+    // Fail closed when a credential path is configured but unusable: do not
+    // acquire or cache an unauthenticated pooled connection.
+    const password = try readHelperPassword(allocator, ep);
     defer if (password) |pw| allocator.free(pw);
-
-    if (ep.winmcp_password_file.len > 0) {
-        password = registry_mod.Registry.readPassword(allocator, ep.winmcp_password_file) catch null;
-    }
 
     const pw_slice: ?[]const u8 = if (password) |pw| pw else null;
 
@@ -1802,8 +1800,25 @@ fn callHelperWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, co
     return allocator.dupe(u8, reply);
 }
 
+/// Read the configured WinMCP auth password for an endpoint.
+/// No configured path means intentionally passwordless (null). A configured
+/// path must yield a readable, non-empty first line or the call fails closed.
+fn readHelperPassword(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint) !?[]u8 {
+    if (ep.winmcp_password_file.len == 0) return null;
+    const pw = registry_mod.Registry.readPassword(allocator, ep.winmcp_password_file) catch |err| {
+        log.warn("failed to read WinMCP password for {s}: {}", .{ ep.id, err });
+        return error.AuthFailed;
+    };
+    if (pw.len == 0) {
+        allocator.free(pw);
+        log.warn("WinMCP password file for {s} is empty", .{ep.id});
+        return error.AuthFailed;
+    }
+    return pw;
+}
+
 fn helperNotConfigured(allocator: std.mem.Allocator) !JsonValue {
-    return textContent(allocator, "Helper agent not configured for this endpoint. Set protocols.winmcp.port or helper_port in endpoints.json and run winmcp.exe on the target machine.");
+    return textContent(allocator, "Helper agent not configured for this endpoint. Set protocols.winmcp.port when a protocols object is present, or helper_port on a legacy endpoint, and run winmcp.exe on the target machine.");
 }
 
 fn helperNotAvailable(allocator: std.mem.Allocator) !JsonValue {
@@ -2661,12 +2676,12 @@ fn toolListEndpoints(allocator: std.mem.Allocator) !JsonValue {
 
     for (reg.endpoints) |ep| {
         const def = if (ep.default) " [default]" else "";
-        const line = if (ep.has_vnc) blk: {
+        const line = if (ep.vncEnabled()) blk: {
             const connected = pool.isConnected(ep.id);
             const status = if (connected) "connected" else "disconnected";
             break :blk try std.fmt.allocPrint(allocator, "  {s}: {s}:{d} ({s}){s}\n", .{ ep.id, ep.host, ep.port, status, def });
         } else blk: {
-            const proto = if (ep.helper_port != 0) "winmcp" else "no protocols";
+            const proto = if (ep.winmcpEnabled()) "winmcp" else "no protocols";
             break :blk try std.fmt.allocPrint(allocator, "  {s}: {s} ({s}, vnc disabled){s}\n", .{ ep.id, ep.host, proto, def });
         };
         const new_text = try std.fmt.allocPrint(allocator, "{s}{s}", .{ text, line });
@@ -5718,4 +5733,94 @@ test "agent-only endpoint refuses RFB acquisition" {
         .helper_port = 9800,
     };
     try std.testing.expectError(error.VncNotConfigured, pool.acquire(&ep, null));
+}
+
+test "configured WinMCP password files fail closed unless readable and non-empty" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(.{ .sub_path = "empty.pw", .data = "" });
+    try tmp.dir.writeFile(.{ .sub_path = "blank.pw", .data = "\r\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "valid.pw", .data = "secret\nignored\n" });
+
+    const abs = struct {
+        fn get(a: std.mem.Allocator, sub: []const u8, name: []const u8) ![]u8 {
+            const rel = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/{s}", .{ sub, name });
+            defer a.free(rel);
+            return try std.fs.realpathAlloc(a, rel);
+        }
+    }.get;
+
+    const sub: []const u8 = tmp.sub_path[0..];
+    const valid_path = try abs(allocator, sub, "valid.pw");
+    defer allocator.free(valid_path);
+    const empty_path = try abs(allocator, sub, "empty.pw");
+    defer allocator.free(empty_path);
+    const blank_path = try abs(allocator, sub, "blank.pw");
+    defer allocator.free(blank_path);
+
+    // Passwordless by configuration: no path means null, not an error.
+    const passwordless = registry_mod.Endpoint{ .id = "pwless", .host = "127.0.0.1", .helper_port = 9800 };
+    try std.testing.expect((try readHelperPassword(allocator, &passwordless)) == null);
+
+    // Configured but missing/unreadable -> fail closed.
+    const missing = registry_mod.Endpoint{
+        .id = "missing",
+        .host = "127.0.0.1",
+        .helper_port = 9800,
+        .winmcp_password_file = "/nonexistent/winmcp-password",
+    };
+    try std.testing.expectError(error.AuthFailed, readHelperPassword(allocator, &missing));
+
+    // Empty or whitespace-only first line -> fail closed.
+    const empty = registry_mod.Endpoint{
+        .id = "empty",
+        .host = "127.0.0.1",
+        .helper_port = 9800,
+        .winmcp_password_file = empty_path,
+    };
+    try std.testing.expectError(error.AuthFailed, readHelperPassword(allocator, &empty));
+    const blank = registry_mod.Endpoint{
+        .id = "blank",
+        .host = "127.0.0.1",
+        .helper_port = 9800,
+        .winmcp_password_file = blank_path,
+    };
+    try std.testing.expectError(error.AuthFailed, readHelperPassword(allocator, &blank));
+
+    // Readable non-empty first line -> trimmed password.
+    const valid = registry_mod.Endpoint{
+        .id = "valid",
+        .host = "127.0.0.1",
+        .helper_port = 9800,
+        .winmcp_password_file = valid_path,
+    };
+    const pw = (try readHelperPassword(allocator, &valid)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(pw);
+    try std.testing.expectEqualStrings("secret", pw);
+}
+
+test "protocol password overrides resolve independently for VNC and WinMCP" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+
+    const rel = try std.fmt.allocPrint(allocator, ".zig-cache/tmp/{s}/endpoints.json", .{tmp.sub_path});
+    defer allocator.free(rel);
+    const cfg =
+        \\{"endpoints":[{"id":"both","host":"127.0.0.1","password_file":"/top",
+        \\"protocols":{"vnc":{"port":5900,"password_file":"/vnc"},
+        \\"winmcp":{"port":9800,"password_file":"/winmcp"}}}]}
+    ;
+    try tmp.dir.writeFile(.{ .sub_path = "endpoints.json", .data = cfg });
+    const cfg_abs = try std.fs.realpathAlloc(allocator, rel);
+    defer allocator.free(cfg_abs);
+    var reg = try registry_mod.Registry.load(allocator, cfg_abs);
+    defer reg.deinit();
+    const ep = reg.getById("both") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ep.vncEnabled());
+    try std.testing.expect(ep.winmcpEnabled());
+    try std.testing.expectEqualStrings("/vnc", ep.password_file);
+    try std.testing.expectEqualStrings("/winmcp", ep.winmcp_password_file);
 }

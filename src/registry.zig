@@ -16,6 +16,15 @@ pub const Endpoint = struct {
     winmcp_password_file: []const u8 = "",
     has_vnc: bool = true,
     default: bool = false,
+
+    /// Availability predicates shared by acquisition and listing paths.
+    pub fn vncEnabled(self: Endpoint) bool {
+        return self.has_vnc and self.port != 0;
+    }
+
+    pub fn winmcpEnabled(self: Endpoint) bool {
+        return self.helper_port != 0;
+    }
 };
 
 pub const Registry = struct {
@@ -57,25 +66,47 @@ pub const Registry = struct {
             .default = je.default,
         };
         if (je.protocols) |protocols| {
+            // When protocols is present it is authoritative; top-level
+            // port/helper_port are ignored. Explicit port 0 disables a protocol.
             if (protocols.vnc) |vnc| {
-                ep.has_vnc = true;
-                ep.port = vnc.port orelse 5900;
-                ep.password_file = if (vnc.password_file.len > 0) vnc.password_file else je.password_file;
+                const vnc_port = vnc.port orelse 5900;
+                if (vnc_port == 0) {
+                    ep.has_vnc = false;
+                    ep.port = 0;
+                    ep.password_file = "";
+                } else {
+                    ep.has_vnc = true;
+                    ep.port = vnc_port;
+                    ep.password_file = if (vnc.password_file.len > 0) vnc.password_file else je.password_file;
+                }
             } else {
                 ep.has_vnc = false;
                 ep.port = 0;
                 ep.password_file = "";
             }
             if (protocols.winmcp) |winmcp| {
-                ep.helper_port = winmcp.port orelse 9800;
-                ep.winmcp_password_file = if (winmcp.password_file.len > 0) winmcp.password_file else je.password_file;
+                const winmcp_port = winmcp.port orelse 9800;
+                if (winmcp_port == 0) {
+                    ep.helper_port = 0;
+                    ep.winmcp_password_file = "";
+                } else {
+                    ep.helper_port = winmcp_port;
+                    ep.winmcp_password_file = if (winmcp.password_file.len > 0) winmcp.password_file else je.password_file;
+                }
             } else {
                 ep.helper_port = 0;
                 ep.winmcp_password_file = "";
             }
         } else {
-            ep.has_vnc = true;
-            ep.port = je.port;
+            // Legacy endpoint: explicit port 0 disables VNC, helper_port 0
+            // disables WinMCP.
+            if (je.port == 0) {
+                ep.has_vnc = false;
+                ep.port = 0;
+            } else {
+                ep.has_vnc = true;
+                ep.port = je.port;
+            }
             ep.password_file = je.password_file;
             ep.helper_port = je.helper_port;
             ep.winmcp_password_file = je.password_file;
@@ -225,6 +256,57 @@ test "protocols block resolves per-protocol passwords with top-level fallback" {
 
     const defaults = Registry.resolveEndpoint(parsed.value.endpoints[1]);
     try std.testing.expect(defaults.has_vnc);
+    try std.testing.expect(defaults.vncEnabled());
     try std.testing.expectEqual(@as(u16, 5900), defaults.port);
     try std.testing.expectEqual(@as(u16, 9800), defaults.helper_port);
+}
+
+test "protocols block edge cases and protocol precedence" {
+    const json =
+        \\{"endpoints":[
+        \\{"id":"vnc-zero","host":"10.0.0.5","protocols":{"vnc":{"port":0},"winmcp":{"port":9800}}},
+        \\{"id":"win-zero","host":"10.0.0.6","protocols":{"vnc":{"port":5900},"winmcp":{"port":0}}},
+        \\{"id":"empty","host":"10.0.0.7","protocols":{}},
+        \\{"id":"unknown","host":"10.0.0.8","protocols":{"webdriver":{"port":4444}}},
+        \\{"id":"partial","host":"10.0.0.9","helper_port":9999,"protocols":{"vnc":{"port":5902}}},
+        \\{"id":"legacy-zero","host":"10.0.0.10","port":0,"helper_port":9803}
+        \\]}
+    ;
+    const parsed = try std.json.parseFromSlice(Registry.Config, std.testing.allocator, json, .{
+        .ignore_unknown_fields = true,
+    });
+    defer parsed.deinit();
+
+    const vnc_zero = Registry.resolveEndpoint(parsed.value.endpoints[0]);
+    try std.testing.expect(!vnc_zero.has_vnc);
+    try std.testing.expect(!vnc_zero.vncEnabled());
+    try std.testing.expectEqual(@as(u16, 0), vnc_zero.port);
+    try std.testing.expect(vnc_zero.winmcpEnabled());
+    try std.testing.expectEqual(@as(u16, 9800), vnc_zero.helper_port);
+
+    const win_zero = Registry.resolveEndpoint(parsed.value.endpoints[1]);
+    try std.testing.expect(win_zero.vncEnabled());
+    try std.testing.expect(!win_zero.winmcpEnabled());
+    try std.testing.expectEqual(@as(u16, 0), win_zero.helper_port);
+
+    const empty = Registry.resolveEndpoint(parsed.value.endpoints[2]);
+    try std.testing.expect(!empty.vncEnabled());
+    try std.testing.expect(!empty.winmcpEnabled());
+
+    const unknown = Registry.resolveEndpoint(parsed.value.endpoints[3]);
+    try std.testing.expect(!unknown.vncEnabled());
+    try std.testing.expect(!unknown.winmcpEnabled());
+
+    // protocols is authoritative: top-level helper_port does not enable WinMCP.
+    const partial = Registry.resolveEndpoint(parsed.value.endpoints[4]);
+    try std.testing.expect(partial.vncEnabled());
+    try std.testing.expectEqual(@as(u16, 5902), partial.port);
+    try std.testing.expect(!partial.winmcpEnabled());
+    try std.testing.expectEqual(@as(u16, 0), partial.helper_port);
+
+    const legacy_zero = Registry.resolveEndpoint(parsed.value.endpoints[5]);
+    try std.testing.expect(!legacy_zero.vncEnabled());
+    try std.testing.expectEqual(@as(u16, 0), legacy_zero.port);
+    try std.testing.expect(legacy_zero.winmcpEnabled());
+    try std.testing.expectEqual(@as(u16, 9803), legacy_zero.helper_port);
 }

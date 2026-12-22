@@ -144,17 +144,33 @@ Create `~/.config/vnc-mcp/endpoints.json`:
       "id": "win11-dev",
       "description": "Windows 11 development VM",
       "host": "192.168.1.195",
-      "port": 5900,
+      "protocols": {
+        "vnc": { "port": 5900 },
+        "winmcp": { "port": 9800 }
+      },
       "password_file": "/home/user/.vnc-password",
-      "helper_port": 9800,
       "default": true
     }
   ]
 }
 ```
 
-- `password_file` — path to a file containing the VNC password (same password the VNC server uses)
-- `helper_port` — TCP port the helper agent listens on (0 or omit to disable helper tools)
+Legacy flat configuration is still accepted: `port` (VNC, default 5900),
+`helper_port` (WinMCP, default 0/disabled), and `password_file` used by both.
+
+- `protocols` — when present, it is authoritative; top-level `port` and `helper_port`
+  are ignored. Each protocol object may set `port` and an optional `password_file`.
+  A protocol object without `port` defaults to 5900 (VNC) or 9800 (WinMCP).
+  Explicit `port: 0` or omitting the protocol disables that transport. An endpoint
+  with only `protocols.winmcp` is valid and refuses RFB calls with
+  `VncNotConfigured`. Unknown protocol entries are ignored.
+- `password_file` — top-level fallback password path. Per-protocol `password_file`
+  overrides it. For WinMCP, a configured password file must be readable and have a
+  non-empty first line; otherwise helper calls fail closed with `AuthFailed` rather
+  than connecting unauthenticated. Omit the path for an intentionally passwordless
+  endpoint.
+- `helper_port` — legacy WinMCP port (0 or omit to disable helper tools) and only
+  applies when no `protocols` object is present.
 - `default` — this endpoint is used when tools are called without an explicit `endpoint` parameter
 
 Override the config path with `VNC_MCP_CONFIG=/path/to/config.json`.
