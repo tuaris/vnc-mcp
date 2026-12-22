@@ -163,12 +163,17 @@ Legacy flat configuration is still accepted: `port` (VNC, default 5900),
   A protocol object without `port` defaults to 5900 (VNC) or 9800 (WinMCP).
   Explicit `port: 0` or omitting the protocol disables that transport. An endpoint
   with only `protocols.winmcp` is valid and refuses RFB calls with
-  `VncNotConfigured`. Unknown protocol entries are ignored.
-- `password_file` — top-level fallback password path. Per-protocol `password_file`
-  overrides it. For WinMCP, a configured password file must be readable and have a
-  non-empty first line; otherwise helper calls fail closed with `AuthFailed` rather
-  than connecting unauthenticated. Omit the path for an intentionally passwordless
-  endpoint.
+  `VncNotConfigured`. An empty `{}` or unknown-only `protocols` object enables
+  neither transport; `protocols: null` is treated as absent and selects legacy
+  mode. Unknown protocol entries are ignored.
+- `password_file` — top-level fallback password path. A non-empty per-protocol
+  `password_file` overrides it; an empty per-protocol `password_file` inherits the
+  top-level value. Password paths must be absolute and contain no NUL. For WinMCP,
+  a configured password file must be readable and have a non-empty first line;
+  otherwise helper calls fail closed with `AuthFailed` rather than connecting
+  unauthenticated. Omit the path for an intentionally passwordless endpoint.
+- Legacy endpoints: an explicit `port: 0` disables VNC; `helper_port: 0` or omitted
+  disables WinMCP.
 - `helper_port` — legacy WinMCP port (0 or omit to disable helper tools) and only
   applies when no `protocols` object is present.
 - `default` — this endpoint is used when tools are called without an explicit `endpoint` parameter

@@ -1864,6 +1864,18 @@ fn tryHelperInput(allocator: std.mem.Allocator, arguments: ?JsonValue, command: 
     return .{ .rejected = resp };
 }
 
+fn errorTextContent(allocator: std.mem.Allocator, text: []const u8) !JsonValue {
+    var content_arr = std.json.Array.init(allocator);
+    var item = std.json.ObjectMap.init(allocator);
+    try item.put("type", JsonValue{ .string = "text" });
+    try item.put("text", JsonValue{ .string = try allocator.dupe(u8, text) });
+    try content_arr.append(JsonValue{ .object = item });
+    var result = std.json.ObjectMap.init(allocator);
+    try result.put("content", JsonValue{ .array = content_arr });
+    try result.put("isError", JsonValue{ .bool = true });
+    return JsonValue{ .object = result };
+}
+
 /// Map a helper-call failure to a user-facing result. An ambiguous failure
 /// (the request was delivered, the reply was lost) gets its own message:
 /// the command may have run, so a blind retry would run it twice.
@@ -1880,6 +1892,9 @@ fn helperErr(allocator: std.mem.Allocator, err: anyerror) !JsonValue {
         ),
         error.CallCancelled => textContent(allocator,
             \\ERROR: the call was cancelled (timed out) before the request could be sent. No action was taken on the target.
+        ),
+        error.AuthFailed => errorTextContent(allocator,
+            "ERROR: WinMCP authentication failed or its configured password file is unreadable, not absolute, or empty. Check protocols.winmcp.password_file (or the legacy password_file), the agent password, and retry. No request was sent.",
         ),
         else => helperNotAvailable(allocator),
     };
@@ -5741,7 +5756,7 @@ test "configured WinMCP password files fail closed unless readable and non-empty
     defer tmp.cleanup();
 
     try tmp.dir.writeFile(.{ .sub_path = "empty.pw", .data = "" });
-    try tmp.dir.writeFile(.{ .sub_path = "blank.pw", .data = "\r\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "crlf.pw", .data = "\r\n" });
     try tmp.dir.writeFile(.{ .sub_path = "valid.pw", .data = "secret\nignored\n" });
 
     const abs = struct {
@@ -5757,8 +5772,8 @@ test "configured WinMCP password files fail closed unless readable and non-empty
     defer allocator.free(valid_path);
     const empty_path = try abs(allocator, sub, "empty.pw");
     defer allocator.free(empty_path);
-    const blank_path = try abs(allocator, sub, "blank.pw");
-    defer allocator.free(blank_path);
+    const crlf_path = try abs(allocator, sub, "crlf.pw");
+    defer allocator.free(crlf_path);
 
     // Passwordless by configuration: no path means null, not an error.
     const passwordless = registry_mod.Endpoint{ .id = "pwless", .host = "127.0.0.1", .helper_port = 9800 };
@@ -5773,7 +5788,7 @@ test "configured WinMCP password files fail closed unless readable and non-empty
     };
     try std.testing.expectError(error.AuthFailed, readHelperPassword(allocator, &missing));
 
-    // Empty or whitespace-only first line -> fail closed.
+    // Empty file or CRLF-only first line -> fail closed.
     const empty = registry_mod.Endpoint{
         .id = "empty",
         .host = "127.0.0.1",
@@ -5781,13 +5796,29 @@ test "configured WinMCP password files fail closed unless readable and non-empty
         .winmcp_password_file = empty_path,
     };
     try std.testing.expectError(error.AuthFailed, readHelperPassword(allocator, &empty));
-    const blank = registry_mod.Endpoint{
-        .id = "blank",
+    const crlf = registry_mod.Endpoint{
+        .id = "crlf",
         .host = "127.0.0.1",
         .helper_port = 9800,
-        .winmcp_password_file = blank_path,
+        .winmcp_password_file = crlf_path,
     };
-    try std.testing.expectError(error.AuthFailed, readHelperPassword(allocator, &blank));
+    try std.testing.expectError(error.AuthFailed, readHelperPassword(allocator, &crlf));
+
+    // Relative and NUL-containing paths must fail recoverably, not assert.
+    const relative = registry_mod.Endpoint{
+        .id = "relative",
+        .host = "127.0.0.1",
+        .helper_port = 9800,
+        .winmcp_password_file = "relative.pw",
+    };
+    try std.testing.expectError(error.AuthFailed, readHelperPassword(allocator, &relative));
+    const nul = registry_mod.Endpoint{
+        .id = "nul",
+        .host = "127.0.0.1",
+        .helper_port = 9800,
+        .winmcp_password_file = "/tmp/bad\x00pw",
+    };
+    try std.testing.expectError(error.AuthFailed, readHelperPassword(allocator, &nul));
 
     // Readable non-empty first line -> trimmed password.
     const valid = registry_mod.Endpoint{
@@ -5799,6 +5830,48 @@ test "configured WinMCP password files fail closed unless readable and non-empty
     const pw = (try readHelperPassword(allocator, &valid)) orelse return error.TestUnexpectedResult;
     defer allocator.free(pw);
     try std.testing.expectEqualStrings("secret", pw);
+}
+
+test "helper authentication failures return an actionable error result" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try helperErr(arena.allocator(), error.AuthFailed);
+    try std.testing.expect(r == .object);
+    try std.testing.expectEqual(@as(bool, true), r.object.get("isError").?.bool);
+    const text = r.object.get("content").?.array.items[0].object.get("text").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, text, "authentication failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "No request was sent") != null);
+}
+
+test "relative WinMCP password path fails closed without acquiring a pool entry" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg =
+        \\{"endpoints":[{"id":"rel","host":"127.0.0.1","default":true,
+        \\"protocols":{"winmcp":{"port":9800,"password_file":"relative.pw"}}}]}
+    ;
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    defer pool.deinit();
+    defer h_pool.deinit();
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    try std.testing.expectError(error.AuthFailed, callHelperWithTimeout(allocator, null, "window_list", null, 0));
+    try std.testing.expectEqual(@as(usize, 0), h_pool.entries.count());
 }
 
 test "protocol password overrides resolve independently for VNC and WinMCP" {

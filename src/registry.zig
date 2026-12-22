@@ -173,9 +173,13 @@ pub const Registry = struct {
         return null;
     }
 
-    /// Read password from a password file (first line, trimmed)
+    /// Read password from a password file (first line, trimmed).
+    /// The path must be absolute and contain no NUL: openFileAbsolute asserts
+    /// both preconditions instead of returning an error.
     pub fn readPassword(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         if (path.len == 0) return error.FileNotFound;
+        if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+        if (!std.fs.path.isAbsolute(path)) return error.NotAbsolutePath;
 
         const file = try std.fs.openFileAbsolute(path, .{});
         defer file.close();
