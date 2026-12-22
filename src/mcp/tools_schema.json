@@ -139,7 +139,7 @@
         "x": {"type": "integer"},
         "y": {"type": "integer"},
         "coordinate_space": {"type": "string", "enum": ["framebuffer", "calibrated"], "description": "framebuffer (default): raw pixels matching the Resolution metadata. calibrated: positions as seen in the returned image, mapped via your saved vnc_calibrate record; errors without acting if no valid record exists."},
-        "amount": {"type": "integer", "description": "wheel notches; positive scrolls up, negative down; typically -10 to 10"},
+        "amount": {"type": "integer", "minimum": -500, "maximum": 500, "description": "wheel notches; positive scrolls up, negative down; typically -10 to 10, bounded to -500..500"},
         "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
       },
       "required": ["x", "y", "amount"]
