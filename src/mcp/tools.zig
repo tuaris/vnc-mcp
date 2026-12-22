@@ -260,6 +260,7 @@ pub const ConnectionPool = struct {
     /// acquisition are transactional: a tracking allocation failure rolls
     /// the lease back instead of stranding it.
     pub fn acquire(self: *ConnectionPool, ep: *const registry_mod.Endpoint, cancel: ?*CallCancel) !*rfb_client.Client {
+        if (!ep.has_vnc or ep.port == 0) return error.VncNotConfigured;
         self.mutex.lock();
         if (self.entries.getPtr(ep.id)) |slot| {
             const client = slot.*;
@@ -1766,12 +1767,12 @@ fn callHelperWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, co
 
     const h_pool = helper_connections orelse return error.ConnectionFailed;
 
-    // Read VNC password for helper auth (same password_file as VNC connection)
+    // WinMCP auth password: protocols.winmcp override or top-level fallback.
     var password: ?[]u8 = null;
     defer if (password) |pw| allocator.free(pw);
 
-    if (ep.password_file.len > 0) {
-        password = registry_mod.Registry.readPassword(allocator, ep.password_file) catch null;
+    if (ep.winmcp_password_file.len > 0) {
+        password = registry_mod.Registry.readPassword(allocator, ep.winmcp_password_file) catch null;
     }
 
     const pw_slice: ?[]const u8 = if (password) |pw| pw else null;
@@ -1802,7 +1803,7 @@ fn callHelperWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, co
 }
 
 fn helperNotConfigured(allocator: std.mem.Allocator) !JsonValue {
-    return textContent(allocator, "Helper agent not configured for this endpoint. Set helper_port in endpoints.json and run winmcp.exe on the target machine.");
+    return textContent(allocator, "Helper agent not configured for this endpoint. Set protocols.winmcp.port or helper_port in endpoints.json and run winmcp.exe on the target machine.");
 }
 
 fn helperNotAvailable(allocator: std.mem.Allocator) !JsonValue {
@@ -2659,11 +2660,15 @@ fn toolListEndpoints(allocator: std.mem.Allocator) !JsonValue {
     var text: []u8 = try allocator.dupe(u8, "Endpoints:\n");
 
     for (reg.endpoints) |ep| {
-        const connected = pool.isConnected(ep.id);
-        const status = if (connected) "connected" else "disconnected";
         const def = if (ep.default) " [default]" else "";
-
-        const line = try std.fmt.allocPrint(allocator, "  {s}: {s}:{d} ({s}){s}\n", .{ ep.id, ep.host, ep.port, status, def });
+        const line = if (ep.has_vnc) blk: {
+            const connected = pool.isConnected(ep.id);
+            const status = if (connected) "connected" else "disconnected";
+            break :blk try std.fmt.allocPrint(allocator, "  {s}: {s}:{d} ({s}){s}\n", .{ ep.id, ep.host, ep.port, status, def });
+        } else blk: {
+            const proto = if (ep.helper_port != 0) "winmcp" else "no protocols";
+            break :blk try std.fmt.allocPrint(allocator, "  {s}: {s} ({s}, vnc disabled){s}\n", .{ ep.id, ep.host, proto, def });
+        };
         const new_text = try std.fmt.allocPrint(allocator, "{s}{s}", .{ text, line });
         allocator.free(text);
         allocator.free(line);
@@ -5700,4 +5705,17 @@ test "devtools deadlines scale with timeout_ms and request count" {
     // schema-max html_max with selectors off: outerHTML plus 16 chunk
     // requests (the agent fetches at most 512 KiB per substring request).
     try std.testing.expectEqual(@as(?u32, 360), devtoolsTimeoutSecs("vnc_browser_dom", try testArgs(a, "{\"selector\":\"h1\",\"html\":true,\"selectors\":false,\"html_max\":8388608}")));
+}
+
+test "agent-only endpoint refuses RFB acquisition" {
+    var pool = ConnectionPool.init(std.testing.allocator);
+    defer pool.deinit();
+    const ep = registry_mod.Endpoint{
+        .id = "agentonly",
+        .host = "127.0.0.1",
+        .port = 0,
+        .has_vnc = false,
+        .helper_port = 9800,
+    };
+    try std.testing.expectError(error.VncNotConfigured, pool.acquire(&ep, null));
 }
