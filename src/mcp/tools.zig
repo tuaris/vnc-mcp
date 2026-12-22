@@ -32,6 +32,11 @@ pub const CallCancel = struct {
     /// handshake (when there is no socket to shut down yet) can never
     /// connect, register and send input after its timeout result.
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Absolute tool-budget deadline in nanoseconds (0 = none). The server
+    /// sets this before its hard timeout so multi-step input tools stop
+    /// between steps and return a partial outcome instead of losing progress
+    /// to a generic timeout.
+    deadline_ns: u64 = 0,
 
     pub fn isCancelled(self: *CallCancel) bool {
         return self.cancelled.load(.acquire);
@@ -79,6 +84,37 @@ fn callCancelled() bool {
     const c = tls_cancel orelse return false;
     return c.isCancelled();
 }
+
+fn nowNs() u64 {
+    return @intCast(std.time.nanoTimestamp());
+}
+
+/// Hard deadline for a bounded multi-step tool call: the server-provided
+/// budget when present, otherwise a local default. Multi-step input tools
+/// check this before each helper request so confirmed work is returned
+/// before the server's hard timeout.
+fn toolDeadlineNs(default_budget_ns: u64) u64 {
+    if (tls_cancel) |c| {
+        if (c.deadline_ns != 0) return c.deadline_ns;
+    }
+    return nowNs() + default_budget_ns;
+}
+
+fn deadlineRemainingNs(deadline_ns: u64) u64 {
+    const now = nowNs();
+    return if (deadline_ns > now) deadline_ns - now else 0;
+}
+
+/// Helper receive timeout in whole seconds that expires before the tool
+/// deadline. Null means less than one second remains; callers must not start
+/// new helper work.
+fn helperTimeoutForDeadline(deadline_ns: u64) ?u32 {
+    const secs = deadlineRemainingNs(deadline_ns) / std.time.ns_per_s;
+    if (secs == 0) return null;
+    return @intCast(@min(secs, @as(u64, helper.DEFAULT_READ_TIMEOUT_SECS)));
+}
+
+const multi_step_budget_ns: u64 = 55 * std.time.ns_per_s;
 
 /// True when the given cancellation record (if any) has latched. Pool code
 /// takes the record explicitly so it can check a call's latch without
@@ -596,8 +632,8 @@ fn helperCursorComposeRejected(allocator: std.mem.Allocator, resp: []const u8) b
     if (status == null or !std.mem.eql(u8, status.?, "error")) return false;
     const msg = if (root.get("message")) |m| (if (m == .string) m.string else null) else null;
     if (msg == null) return false;
-    return std.mem.startsWith(u8, msg.?, "Requested cursor mode requires") or
-        std.mem.startsWith(u8, msg.?, "Cursor capture request failed");
+    return std.mem.eql(u8, msg.?, "Requested cursor mode requires native DLL cursor support") or
+        std.mem.eql(u8, msg.?, "Cursor capture request failed (DPI scope, rotation, or pointer shape error)");
 }
 
 fn getBoolFlag(obj: std.json.ObjectMap, key: []const u8, default: bool) bool {
@@ -739,6 +775,22 @@ fn imageContent(allocator: std.mem.Allocator, jpeg_data: []const u8) !JsonValue 
 }
 
 /// Main tool dispatch — called by MCP server
+/// Test support: serialize access to the package globals and clear them
+/// after an external test tears down its registry and pools.
+pub fn lockTestGlobals() void {
+    tool_globals_mutex.lock();
+}
+
+pub fn unlockTestGlobals() void {
+    tool_globals_mutex.unlock();
+}
+
+pub fn clearTestGlobals() void {
+    connections = null;
+    helper_connections = null;
+    global_registry = null;
+}
+
 pub fn handleTool(allocator: std.mem.Allocator, name: []const u8, arguments: ?JsonValue) anyerror!JsonValue {
     if (std.mem.eql(u8, name, "vnc_screenshot")) {
         return toolScreenshot(allocator, arguments);
@@ -1093,15 +1145,30 @@ const ScreenshotAttempt = union(enum) {
     unavailable,
 };
 
-fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, cursor_mode: u8) ScreenshotAttempt {
+fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, cursor_mode: u8, timeout_secs: u32) ScreenshotAttempt {
     const params = std.fmt.allocPrint(allocator, "\"quality\":{d},\"cursor\":{d}", .{ quality, cursor_mode }) catch return .unavailable;
     defer allocator.free(params);
 
-    const response = callHelper(allocator, arguments, "screenshot", params) catch return .unavailable;
+    const response = callHelperWithTimeout(allocator, arguments, "screenshot", params, timeout_secs) catch return .unavailable;
     defer allocator.free(response);
     if (cursor_mode == 1 and helperCursorComposeRejected(allocator, response)) return .cursor_rejected;
     const data = parseAgentScreenshotResponse(allocator, arguments, response) orelse return .unavailable;
     return .{ .data = data };
+}
+
+fn fetchAgentScreenshotWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, deadline: ?u64) ?AgentScreenshotData {
+    const compose_timeout: u32 = if (deadline) |d| (helperTimeoutForDeadline(d) orelse return null) else 0;
+    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, compose_timeout)) {
+        .data => |shot| return shot,
+        .cursor_rejected => {
+            const raw_timeout: u32 = if (deadline) |d| (helperTimeoutForDeadline(d) orelse return null) else 0;
+            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, raw_timeout)) {
+                .data => |shot| return shot,
+                else => return null,
+            }
+        },
+        .unavailable => return null,
+    }
 }
 
 /// Capture through the WinMCP agent's native DXGI backend. Prefer cursor
@@ -1111,16 +1178,7 @@ fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonVal
 /// raw mode (cursor=0) before giving up; non-cursor capture errors are not
 /// retried. Returns null so callers can fall back to RFB.
 fn fetchAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8) ?AgentScreenshotData {
-    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1)) {
-        .data => |shot| return shot,
-        .cursor_rejected => {
-            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0)) {
-                .data => |shot| return shot,
-                else => return null,
-            }
-        },
-        .unavailable => return null,
-    }
+    return fetchAgentScreenshotWithDeadline(allocator, arguments, quality, null);
 }
 
 fn tryAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8) ?JsonValue {
@@ -1295,6 +1353,7 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
 
     const button_str = getString(args, "button") orelse "left";
     const double_click = getBool(args, "double");
+    const deadline = toolDeadlineNs(multi_step_budget_ns);
 
     // Provenance parameters — parsed but not acted on.
     // Their presence in the schema encourages the agent to validate
@@ -1310,9 +1369,12 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     var unknown_err: ?anyerror = null;
     var agent_click = false;
     {
+        const click_timeout = helperTimeoutForDeadline(deadline) orelse {
+            return errorTextContent(allocator, "ERROR: click was not sent because the tool deadline expired. No action was taken.");
+        };
         const click_params = std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"button\":\"{s}\",\"double\":{s}", .{ x, y, button_str, if (double_click) @as([]const u8, "1") else @as([]const u8, "0") }) catch return error.OutOfMemory;
         defer allocator.free(click_params);
-        switch (tryHelperInput(allocator, arguments, "mouse_click", click_params)) {
+        switch (tryHelperInputWithTimeout(allocator, arguments, "mouse_click", click_params, click_timeout)) {
             .confirmed => agent_click = true,
             .rejected => |r| rejection = r,
             .pre_send_failure => {},
@@ -1336,6 +1398,9 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         return errorTextContent(allocator, msg);
     } else {
         // Helper unreachable before send: fall back to VNC RFB pointer events
+        if (deadlineRemainingNs(deadline) == 0) {
+            return errorTextContent(allocator, "ERROR: click was not sent because the tool deadline expired before RFB fallback. No action was taken.");
+        }
         const button_mask: u8 = if (std.mem.eql(u8, button_str, "right"))
             4
         else if (std.mem.eql(u8, button_str, "middle"))
@@ -1357,28 +1422,35 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         }
     }
 
-    // Visual confirmation: request the click marker (best-effort; the agent
-    // only acknowledges posting the request, not painting the marker).
+    // Visual confirmation is optional after the confirmed click: it shares
+    // the call deadline and is skipped or allowed to expire without turning
+    // the completed click into a failure.
     const marker_params = try std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d}", .{ x, y });
     defer allocator.free(marker_params);
     var marker_posted = false;
-    switch (tryHelperInput(allocator, arguments, "click_marker", marker_params)) {
-        .confirmed => marker_posted = true,
-        .rejected => |r| allocator.free(r),
-        else => {},
+    if (helperTimeoutForDeadline(deadline)) |marker_timeout| {
+        switch (tryHelperInputWithTimeout(allocator, arguments, "click_marker", marker_params, marker_timeout)) {
+            .confirmed => marker_posted = true,
+            .rejected => |r| allocator.free(r),
+            else => {},
+        }
     }
     const marker_note: []const u8 = if (marker_posted)
         "Click marker requested at click location (agent acknowledged; painting not confirmed)"
     else
         "Click completed; marker request was not acknowledged";
 
-    // Wait for marker to render + screen to settle after click
-    std.Thread.sleep(300 * std.time.ns_per_ms);
+    // Wait for marker to render + screen to settle after click, but only if
+    // enough budget remains for at least a one-second capture attempt.
+    const settle_ns = 300 * std.time.ns_per_ms;
+    const capture_window = deadlineRemainingNs(deadline) > settle_ns + std.time.ns_per_s;
+    if (capture_window) std.Thread.sleep(settle_ns);
 
     // Prefer the WinMCP agent's DXGI capture (with cursor composed, raw
     // fallback on cursor-specific rejection) so click confirmation works on
     // agent-only endpoints; fall back to RFB.
-    if (fetchAgentScreenshot(allocator, arguments, 65)) |shot| {
+    const agent_capture = if (capture_window) fetchAgentScreenshotWithDeadline(allocator, arguments, 65, deadline) else null;
+    if (agent_capture) |shot| {
         const ep = try getEndpoint(arguments);
         const status = cal.statusLine(allocator, ep.id, @intCast(@max(0, @min(shot.width, 65535))), @intCast(@max(0, @min(shot.height, 65535))));
         defer allocator.free(status);
@@ -1403,7 +1475,7 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     }
 
     // Capture confirmation screenshot via RFB fallback, cursor composited in
-    const fb = (getClient(arguments) catch null);
+    const fb = if (capture_window and deadlineRemainingNs(deadline) > std.time.ns_per_s) (getClient(arguments) catch null) else null;
     var frame: ?rfb_client.Framebuffer = null;
     if (fb) |c| frame = (c.screenshotComposited(allocator) catch null);
     defer if (frame) |*f| f.deinit();
@@ -1772,14 +1844,28 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     // Try agent-based wheel first; the agent accepts signed chunks of up to
     // 100 notches. Unknown-command rejections are classified pre-send so
     // older agents fall back to RFB without replaying a delivered command.
+    // All chunks share one deadline so confirmed progress is returned before
+    // the server's hard timeout can discard it.
+    const deadline = toolDeadlineNs(multi_step_budget_ns);
     var remaining: i64 = amount;
     var agent_used = false;
     var partial_rejection: ?[]u8 = null;
     while (remaining != 0) {
         const chunk: i64 = if (remaining > 100) 100 else if (remaining < -100) -100 else remaining;
+        const timeout_secs = helperTimeoutForDeadline(deadline) orelse {
+            const remaining_abs: usize = @intCast(if (remaining < 0) -remaining else remaining);
+            const sent = notches - remaining_abs;
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "ERROR: WinMCP agent confirmed {d} of {d} notches; the remaining {d} notches were not sent because the tool deadline expired. Not replaying over RFB. Verify the result before retrying.",
+                .{ sent, notches, remaining_abs },
+            );
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        };
         const params = try std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"amount\":{d}", .{ x, y, chunk });
         defer allocator.free(params);
-        switch (tryHelperInput(allocator, arguments, "mouse_scroll", params)) {
+        switch (tryHelperInputWithTimeout(allocator, arguments, "mouse_scroll", params, timeout_secs)) {
             .confirmed => {
                 agent_used = true;
                 remaining -= chunk;
@@ -1797,11 +1883,12 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
             },
             .pre_send_failure => {
                 if (agent_used) {
-                    const sent = notches - @as(usize, @intCast(if (remaining < 0) -remaining else remaining));
+                    const unsent: usize = @intCast(if (remaining < 0) -remaining else remaining);
+                    const sent = notches - unsent;
                     const msg = try std.fmt.allocPrint(
                         allocator,
-                        "ERROR: WinMCP agent confirmed {d} of {d} notches and did not run the next chunk; not replaying the remainder over RFB. Verify the result before retrying.",
-                        .{ sent, notches },
+                        "ERROR: WinMCP agent confirmed {d} of {d} notches and did not run the next chunk; {d} notches remain unsent. Not replaying the remainder over RFB. Verify the result before retrying.",
+                        .{ sent, notches, unsent },
                     );
                     defer allocator.free(msg);
                     return errorTextContent(allocator, msg);
@@ -1809,46 +1896,87 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
                 break;
             },
             .unknown => |e| {
-                if (agent_used) {
-                    const sent = notches - @as(usize, @intCast(if (remaining < 0) -remaining else remaining));
-                    const next_chunk: usize = @intCast(if (chunk < 0) -chunk else chunk);
-                    const msg = try std.fmt.allocPrint(
-                        allocator,
-                        "ERROR: WinMCP agent confirmed {d} of {d} notches; outcome of the next {d} is unknown after a lost or unusable reply. Not replaying over RFB. Verify the result before retrying.",
-                        .{ sent, notches, next_chunk },
-                    );
+                const remaining_abs: usize = @intCast(if (remaining < 0) -remaining else remaining);
+                const sent = if (agent_used) notches - remaining_abs else 0;
+                if (e == error.CallCancelled) {
+                    const msg = if (agent_used)
+                        try std.fmt.allocPrint(
+                            allocator,
+                            "ERROR: WinMCP agent confirmed {d} of {d} notches; the next request was not sent because the call was cancelled; {d} notches remain unsent. Not replaying over RFB. Verify the result before retrying.",
+                            .{ sent, notches, remaining_abs },
+                        )
+                    else
+                        try std.fmt.allocPrint(
+                            allocator,
+                            "ERROR: scroll was not sent because the call was cancelled; {d} notches remain unsent. No action was taken.",
+                            .{notches},
+                        );
                     defer allocator.free(msg);
                     return errorTextContent(allocator, msg);
                 }
-                return helperErr(allocator, e);
+                const next_chunk: usize = @intCast(if (chunk < 0) -chunk else chunk);
+                const unsent = notches - sent - next_chunk;
+                const reason: []const u8 = switch (e) {
+                    error.InvalidHelperReply => "the reply was malformed or nonconforming",
+                    error.ReadTimeout => "no reply arrived within the timeout",
+                    else => "the reply was lost or unusable",
+                };
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: WinMCP agent confirmed {d} of {d} notches; outcome of the next {d} is unknown because {s}; {d} notches remain unsent. Not replaying over RFB. Verify the result before retrying.",
+                    .{ sent, notches, next_chunk, reason, unsent },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
             },
         }
         if (partial_rejection != null) break;
     }
     if (partial_rejection) |r| {
         defer allocator.free(r);
-        const sent = notches - @as(usize, @intCast(if (remaining < 0) -remaining else remaining));
+        const unsent: usize = @intCast(if (remaining < 0) -remaining else remaining);
+        const sent = notches - unsent;
         const msg = try std.fmt.allocPrint(
             allocator,
-            "Helper rejected mouse_scroll after {d} of {d} notches were confirmed; next chunk rejected: {s}",
-            .{ sent, notches, r },
+            "Helper rejected mouse_scroll after {d} of {d} notches were confirmed; {d} notches remain unsent; next chunk rejected: {s}",
+            .{ sent, notches, unsent, r },
         );
         defer allocator.free(msg);
         return errorTextContent(allocator, msg);
     }
 
     if (!agent_used) {
+        if (deadlineRemainingNs(deadline) == 0) {
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "ERROR: scroll was not sent because the tool deadline expired before RFB fallback ({d} notches unsent). Verify the result before retrying.",
+                .{notches},
+            );
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        }
         const client = try getClient(arguments);
 
         // RFB button mask: bit 3 (value 8) = wheel up, bit 4 (value 16) = wheel down
         const button_mask: u8 = if (amount > 0) 8 else 16;
 
         // Send one press+release per notch, with small delays between
+        var rfb_sent: usize = 0;
         for (0..notches) |_| {
+            if (deadlineRemainingNs(deadline) == 0) {
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "ERROR: RFB scroll sent {d} of {d} notches before the tool deadline expired; {d} notches unsent. Not replaying the remainder. Verify the result before retrying.",
+                    .{ rfb_sent, notches, notches - rfb_sent },
+                );
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            }
             try client.sendPointerEvent(x, y, button_mask);
             std.Thread.sleep(20 * std.time.ns_per_ms);
             try client.sendPointerEvent(x, y, 0);
             std.Thread.sleep(30 * std.time.ns_per_ms);
+            rfb_sent += 1;
         }
     }
 
@@ -2045,7 +2173,11 @@ const HelperInputOutcome = union(enum) {
 /// means the agent did not implement/run the command, which is safe to treat
 /// as a pre-send failure for fallback.
 fn tryHelperInput(allocator: std.mem.Allocator, arguments: ?JsonValue, command: []const u8, params: []const u8) HelperInputOutcome {
-    const resp = callHelper(allocator, arguments, command, params) catch |err| {
+    return tryHelperInputWithTimeout(allocator, arguments, command, params, 0);
+}
+
+fn tryHelperInputWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, command: []const u8, params: []const u8, timeout_secs: u32) HelperInputOutcome {
+    const resp = callHelperWithTimeout(allocator, arguments, command, params, timeout_secs) catch |err| {
         return if (helperPreSendFailure(err)) .pre_send_failure else .{ .unknown = err };
     };
     switch (helperClassifyReply(allocator, resp, command)) {
@@ -4174,7 +4306,7 @@ const TestAgent = struct {
                 if (rc == 0) continue;
                 const accepted = lst.accept() catch break;
                 const snd_tv = std.posix.timeval{ .sec = 5, .usec = 0 };
-                std.posix.setsockopt(accepted.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
+                std.posix.setsockopt(accepted.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch |err| log.warn("test agent SNDTIMEO failed: {}", .{err});
                 active = accepted.stream;
                 continue;
             }
