@@ -597,7 +597,6 @@ fn helperCursorComposeRejected(allocator: std.mem.Allocator, resp: []const u8) b
     const msg = if (root.get("message")) |m| (if (m == .string) m.string else null) else null;
     if (msg == null) return false;
     return std.mem.startsWith(u8, msg.?, "Requested cursor mode requires") or
-        std.mem.startsWith(u8, msg.?, "Cursor compositing unavailable") or
         std.mem.startsWith(u8, msg.?, "Cursor capture request failed");
 }
 
@@ -643,8 +642,8 @@ pub const ResourceContent = struct {
 pub fn readResource(allocator: std.mem.Allocator, uri: []const u8) !ResourceContent {
     // vnc://screenshot or vnc://screenshot/{endpoint}
     if (std.mem.startsWith(u8, uri, "vnc://screenshot")) {
-        // Prefer agent DXGI capture; fall back to RFB framebuffer (agent
-        // absent/error or black-frame guard).
+        // Prefer agent DXGI capture; fall back to RFB framebuffer when the
+        // agent is absent or its capture response is unusable.
         if (tryAgentScreenshotResource(allocator)) |agent_res| {
             return agent_res;
         }
@@ -869,8 +868,7 @@ fn toolScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
     }
 
     // Prefer the WinMCP agent's DXGI capture; fall back to RFB framebuffer
-    // when the agent is absent, errors, or returns a black frame (DXGI
-    // session-state pathology guard).
+    // when the agent is absent or its capture response is unusable.
     if (tryAgentScreenshot(allocator, arguments, quality)) |agent_result| {
         return agent_result;
     }
@@ -1048,16 +1046,7 @@ fn toolCaptureBurst(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
 
 /// Try to capture a screenshot via the WinMCP agent's native DXGI backend.
 /// Returns null if the agent is unavailable, has no DLL, or the response
-/// can't be parsed — the caller should fall back to VNC framebuffer.
-/// Heuristic guard for the DXGI session-state pathology: an all-black
-/// 1918×968 JPEG at q≤90 is a few KB, a real desktop never under 32KB.
-/// False positives (legit dark screens) merely fall back to RFB, which
-/// returns the same pixels — never a wrong image.
-fn isSuspiciouslyBlack(content_b64: []const u8) bool {
-    const decoded_len = content_b64.len * 3 / 4;
-    return decoded_len < 32768;
-}
-
+/// cannot be parsed — the caller should fall back to VNC framebuffer.
 const AgentScreenshotData = struct {
     content_b64: []u8,
     width: i64,
@@ -1078,8 +1067,7 @@ fn parseAgentScreenshotResponse(allocator: std.mem.Allocator, arguments: ?JsonVa
     if (data == null) return null;
 
     const content_b64_ref = if (data.?.get("content")) |c| (if (c == .string) c.string else null) else null;
-    if (content_b64_ref == null) return null;
-    if (isSuspiciouslyBlack(content_b64_ref.?)) return null;
+    if (content_b64_ref == null or content_b64_ref.?.len == 0) return null;
 
     const content_b64 = allocator.dupe(u8, content_b64_ref.?) catch return null;
 
@@ -1370,8 +1358,7 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     }
 
     // Visual confirmation: request the click marker (best-effort; the agent
-    // only acknowledges posting, not painting). Do not claim the marker is
-    // visible when its request was rejected or lost.
+    // only acknowledges posting the request, not painting the marker).
     const marker_params = try std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d}", .{ x, y });
     defer allocator.free(marker_params);
     var marker_posted = false;
@@ -1381,9 +1368,9 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         else => {},
     }
     const marker_note: []const u8 = if (marker_posted)
-        "Center of yellow marker shows click location"
+        "Click marker requested at click location (agent acknowledged; painting not confirmed)"
     else
-        "Click completed; visual marker request was not confirmed";
+        "Click completed; marker request was not acknowledged";
 
     // Wait for marker to render + screen to settle after click
     std.Thread.sleep(300 * std.time.ns_per_ms);
@@ -1463,7 +1450,7 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         return JsonValue{ .object = result };
     }
 
-    const msg = try std.fmt.allocPrint(allocator, "Clicked at ({d}, {d}){s}{s}", .{
+    const msg = try std.fmt.allocPrint(allocator, "Clicked at ({d}, {d}) \u{2014} Click completed; no confirmation image was available{s}{s}", .{
         x,                                                                         y,
         if (resolved.note.len > 0) @as([]const u8, "\n") else @as([]const u8, ""), resolved.note,
     });
@@ -1813,7 +1800,7 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
                     const sent = notches - @as(usize, @intCast(if (remaining < 0) -remaining else remaining));
                     const msg = try std.fmt.allocPrint(
                         allocator,
-                        "ERROR: WinMCP agent became unavailable after partial scroll ({d} of {d} notches submitted); not replaying over RFB. Verify the result before retrying.",
+                        "ERROR: WinMCP agent confirmed {d} of {d} notches and did not run the next chunk; not replaying the remainder over RFB. Verify the result before retrying.",
                         .{ sent, notches },
                     );
                     defer allocator.free(msg);
@@ -1824,10 +1811,11 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
             .unknown => |e| {
                 if (agent_used) {
                     const sent = notches - @as(usize, @intCast(if (remaining < 0) -remaining else remaining));
+                    const next_chunk: usize = @intCast(if (chunk < 0) -chunk else chunk);
                     const msg = try std.fmt.allocPrint(
                         allocator,
-                        "ERROR: WinMCP agent accepted {d} of {d} notches before the reply was lost or unusable; not replaying over RFB. Verify the result before retrying.",
-                        .{ sent, notches },
+                        "ERROR: WinMCP agent confirmed {d} of {d} notches; outcome of the next {d} is unknown after a lost or unusable reply. Not replaying over RFB. Verify the result before retrying.",
+                        .{ sent, notches, next_chunk },
                     );
                     defer allocator.free(msg);
                     return errorTextContent(allocator, msg);
@@ -1842,7 +1830,7 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         const sent = notches - @as(usize, @intCast(if (remaining < 0) -remaining else remaining));
         const msg = try std.fmt.allocPrint(
             allocator,
-            "Helper rejected mouse_scroll after {d} of {d} notches were submitted: {s}",
+            "Helper rejected mouse_scroll after {d} of {d} notches were confirmed; next chunk rejected: {s}",
             .{ sent, notches, r },
         );
         defer allocator.free(msg);
@@ -2094,21 +2082,25 @@ fn errorTextContent(allocator: std.mem.Allocator, text: []const u8) !JsonValue {
 /// the command may have run, so a blind retry would run it twice.
 fn helperErr(allocator: std.mem.Allocator, err: anyerror) !JsonValue {
     return switch (err) {
-        error.AmbiguousSend, error.AmbiguousReply => textContent(allocator,
-            \\ERROR: the request reached the agent but the reply was lost. The command may have run on the target; verify its effect before retrying.
+        error.AmbiguousSend, error.AmbiguousReply => errorTextContent(
+            allocator,
+            "ERROR: the request reached the agent but the reply was lost. The command may have run on the target; verify its effect before retrying.",
         ),
-        error.ReadTimeout => textContent(allocator,
-            \\ERROR: the request reached the agent but no reply arrived within the timeout. It may still be running on the target; verify its effect before retrying.
+        error.ReadTimeout => errorTextContent(
+            allocator,
+            "ERROR: the request reached the agent but no reply arrived within the timeout. It may still be running on the target; verify its effect before retrying.",
         ),
-        error.ResponseTooLarge => textContent(allocator,
-            \\ERROR: the agent replied but the response exceeded the size limit and was discarded. The command may have run; verify its effect before retrying.
+        error.ResponseTooLarge => errorTextContent(
+            allocator,
+            "ERROR: the agent replied but the response exceeded the size limit and was discarded. The command may have run; verify its effect before retrying.",
         ),
         error.InvalidHelperReply => errorTextContent(
             allocator,
             "ERROR: the request reached the agent but its reply was malformed or nonconforming. The command may have run on the target; verify its effect before retrying. No fallback was attempted.",
         ),
-        error.CallCancelled => textContent(allocator,
-            \\ERROR: the call was cancelled (timed out) before the request could be sent. No action was taken on the target.
+        error.CallCancelled => errorTextContent(
+            allocator,
+            "ERROR: the call was cancelled (timed out) before the request could be sent. No action was taken on the target.",
         ),
         error.AuthFailed => errorTextContent(allocator,
             "ERROR: WinMCP authentication failed or its configured password file is unreadable, not absolute, or empty. Check protocols.winmcp.password_file (or the legacy password_file), the agent password, and retry. No request was sent.",
@@ -4079,6 +4071,8 @@ const TestAgent = struct {
     thread: ?std.Thread = null,
     old_unknown: bool = false,
     reject_scroll: bool = false,
+    close_without_reply: bool = false,
+    close_on_scroll_call: u32 = 0,
     cursor_reject: bool = false,
     cursor_reject_resp: []const u8 = "{\"status\":\"error\",\"message\":\"Requested cursor mode requires native DLL cursor support\"}\n",
     marker_reject: bool = false,
@@ -4179,6 +4173,8 @@ const TestAgent = struct {
                 const rc = std.posix.poll(&pfd, 20) catch break;
                 if (rc == 0) continue;
                 const accepted = lst.accept() catch break;
+                const snd_tv = std.posix.timeval{ .sec = 5, .usec = 0 };
+                std.posix.setsockopt(accepted.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
                 active = accepted.stream;
                 continue;
             }
@@ -4210,10 +4206,12 @@ const TestAgent = struct {
                 if (buf[i] != '\n') continue;
                 const req = buf[line_start..i];
                 self.recordRequest(req);
+                var drop_reply = self.close_without_reply;
                 var resp: []const u8 = "{\"status\":\"ok\"}\n";
                 if (hasCommand(req, "mouse_scroll")) {
                     const call_no = self.mouse_scroll_calls.fetchAdd(1, .monotonic) + 1;
                     self.recordScrollAmount(req);
+                    if (self.close_on_scroll_call != 0 and call_no == self.close_on_scroll_call) drop_reply = true;
                     if (self.old_unknown) {
                         resp = "{\"status\":\"error\",\"message\":\"Unknown command: mouse_scroll\"}\n";
                     } else if (self.reject_scroll) {
@@ -4257,9 +4255,16 @@ const TestAgent = struct {
                 } else if (hasCommand(req, "screen_info")) {
                     resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true}],\"dpi\":96}}\n";
                 }
+                if (drop_reply) {
+                    s.close();
+                    active = null;
+                    plen = 0;
+                    break;
+                }
                 s.writeAll(resp) catch return;
                 line_start = i + 1;
             }
+            if (active == null) continue;
             if (line_start > 0) {
                 std.mem.copyForwards(u8, buf[0 .. plen - line_start], buf[line_start..plen]);
                 plen -= line_start;
@@ -4298,6 +4303,35 @@ fn freeTextResult(allocator: std.mem.Allocator, v: JsonValue) void {
         }
     }
     outer.deinit();
+}
+
+const TestJpeg = struct {
+    response: []u8,
+    b64_len: usize,
+    jpeg_len: usize,
+};
+
+/// Real 64x64 gradient JPEG (411 bytes) well below the removed 32 KiB
+/// compressed-size heuristic, used to prove agent screenshot routing accepts
+/// small valid captures.
+const test_jpeg_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCABAAEADASIAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAAAAQF/8QAFhABAQEAAAAAAAAAAAAAAAAAABNh/8QAFgEBAQEAAAAAAAAAAAAAAAAAAAUE/8QAFREBAQAAAAAAAAAAAAAAAAAAABP/2gAMAwEAAhEDEQA/AMiZNXPCeK1kuaSZNXPCeFiaSZNXPCeFiaSZNXPCeFiauZNXMmkWbppJk1cyZYmkmTVzJliaSZNXMmWJq54TxVMmk2bppZ4TxVMmWJpZ4TxVMmWJpZ4TxVMmWJq54TxXMmkWb5pJ4TxXMmWJpJ4TxXMmWJpJ4TxXMmWJv//Z";
+
+fn makeTestJpeg(allocator: std.mem.Allocator, width: i64, height: i64) !TestJpeg {
+    try std.testing.expect(std.mem.startsWith(u8, test_jpeg_b64, "/9j/"));
+    const jpeg_len = test_jpeg_b64.len * 3 / 4;
+    try std.testing.expectEqual(@as(usize, 411), jpeg_len);
+    try std.testing.expect(jpeg_len < 32768);
+    const response = try std.fmt.allocPrint(
+        allocator,
+        "{{\"status\":\"ok\",\"data\":{{\"width\":{d},\"height\":{d},\"jpeg_bytes\":{d},\"content\":\"{s}\"}}}}\n",
+        .{ width, height, jpeg_len, test_jpeg_b64 },
+    );
+    return .{ .response = response, .b64_len = test_jpeg_b64.len, .jpeg_len = jpeg_len };
+}
+
+fn expectJpegBase64(data: []const u8, expected_len: usize) !void {
+    try std.testing.expectEqual(expected_len, data.len);
+    try std.testing.expect(std.mem.startsWith(u8, data, "/9j/"));
 }
 
 test "helper move commits overlay estimate only on status ok" {
@@ -6220,20 +6254,13 @@ test "agent-first scroll/paste/clipboard/click work on agent-only endpoint" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const b64 = try allocator.alloc(u8, 44000);
-    defer allocator.free(b64);
-    @memset(b64, 'A');
-    const shot_resp = try std.fmt.allocPrint(
-        allocator,
-        "{{\"status\":\"ok\",\"data\":{{\"width\":0,\"height\":0,\"jpeg_bytes\":33000,\"content\":\"{s}\"}}}}\n",
-        .{b64},
-    );
-    defer allocator.free(shot_resp);
+    const jpeg = try makeTestJpeg(allocator, 0, 0);
+    defer allocator.free(jpeg.response);
 
     var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
     var agent = TestAgent{
         .listener = try h_addr.listen(.{}),
-        .screenshot_resp = shot_resp,
+        .screenshot_resp = jpeg.response,
     };
     defer agent.close();
     try agent.start();
@@ -6310,11 +6337,11 @@ test "agent-first scroll/paste/clipboard/click work on agent-only endpoint" {
     const click_start = agent.requestCount();
     const click_res = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
     try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Clicked at (10, 20)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Center of yellow marker shows click location") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Click marker requested at click location (agent acknowledged; painting not confirmed)") != null);
     const content = click_res.object.get("content").?.array;
     try std.testing.expectEqual(@as(usize, 2), content.items.len);
     try std.testing.expectEqualStrings("image", content.items[1].object.get("type").?.string);
-    try std.testing.expectEqual(@as(usize, 44000), content.items[1].object.get("data").?.string.len);
+    try expectJpegBase64(content.items[1].object.get("data").?.string, jpeg.b64_len);
     try std.testing.expectEqual(@as(u32, 1), agent.mouse_click_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), agent.click_marker_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
@@ -6510,13 +6537,147 @@ test "scroll partial progress and nonconforming replies" {
     // A lost/malformed reply after confirmed chunks reports the known
     // progress and does not replay the scroll over RFB.
     const partial_unknown = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":150}"));
-    try std.testing.expect(std.mem.indexOf(u8, resultText(partial_unknown), "accepted 100 of 150") != null);
-    try std.testing.expect(std.mem.indexOf(u8, resultText(partial_unknown), "not replaying over RFB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(partial_unknown), "confirmed 100 of 150") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(partial_unknown), "outcome of the next 50 is unknown") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(partial_unknown), "Not replaying over RFB") != null);
     try std.testing.expect(partial_unknown.object.get("isError").?.bool);
     try std.testing.expectEqual(@as(u32, 8), agent.scroll_amount_count.load(.acquire));
     try std.testing.expectEqual(@as(i32, 100), agent.scroll_amounts[6]);
     try std.testing.expectEqual(@as(i32, 50), agent.scroll_amounts[7]);
     try std.testing.expectEqual(@as(u32, 8), agent.mouse_scroll_calls.load(.acquire));
+}
+
+test "agent EOF transport failures are errors and never touch RFB" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var rfb = try RfbHoldFixture.init(1);
+    defer rfb.close();
+    try rfb.start();
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .close_without_reply = true,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"helper_port\":{d},\"default\":true}}]}}",
+        .{ rfb.listener.listen_address.getPort(), agent.listener.listen_address.getPort() },
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const scroll_r = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":1}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll_r), "reply was lost") != null);
+    try std.testing.expect(scroll_r.object.get("isError").?.bool);
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_scroll_calls.load(.acquire));
+
+    const get_r = try toolClipboardGet(arena.allocator(), null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(get_r), "reply was lost") != null);
+    try std.testing.expect(get_r.object.get("isError").?.bool);
+    try std.testing.expectEqual(@as(u32, 1), agent.clipboard_get_calls.load(.acquire));
+
+    const paste_r = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"once\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(paste_r), "reply was lost") != null);
+    try std.testing.expect(paste_r.object.get("isError").?.bool);
+    try std.testing.expectEqual(@as(u32, 1), agent.paste_text_calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), pool.entries.count());
+}
+
+test "scroll later-chunk EOF and unknown command do not touch configured RFB" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var rfb = try RfbHoldFixture.init(1);
+    defer rfb.close();
+    try rfb.start();
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .close_on_scroll_call = 2,
+    };
+    agent.scroll_responses = .{
+        "{\"status\":\"ok\"}\n",
+        null,
+        "{\"status\":\"ok\"}\n",
+        "{\"status\":\"error\",\"message\":\"Unknown command: mouse_scroll\"}\n",
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"helper_port\":{d},\"default\":true}}]}}",
+        .{ rfb.listener.listen_address.getPort(), agent.listener.listen_address.getPort() },
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const eof_r = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":150}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(eof_r), "confirmed 100 of 150") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(eof_r), "outcome of the next 50 is unknown") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(eof_r), "Not replaying over RFB") != null);
+    try std.testing.expect(eof_r.object.get("isError").?.bool);
+
+    const unknown_r = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":150}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(unknown_r), "confirmed 100 of 150") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(unknown_r), "did not run the next chunk") != null);
+    try std.testing.expect(unknown_r.object.get("isError").?.bool);
+
+    try std.testing.expectEqual(@as(u32, 4), agent.mouse_scroll_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 4), agent.scroll_amount_count.load(.acquire));
+    const expected_amounts = [_]i32{ 100, 50, 100, 50 };
+    for (expected_amounts, 0..) |v, i| try std.testing.expectEqual(v, agent.scroll_amounts[i]);
+    try std.testing.expectEqual(@as(usize, 0), pool.entries.count());
 }
 
 test "cursor-specific screenshot rejection retries raw on all capture consumers" {
@@ -6528,21 +6689,14 @@ test "cursor-specific screenshot rejection retries raw on all capture consumers"
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const b64 = try allocator.alloc(u8, 44000);
-    defer allocator.free(b64);
-    @memset(b64, 'A');
-    const shot_resp = try std.fmt.allocPrint(
-        allocator,
-        "{{\"status\":\"ok\",\"data\":{{\"width\":0,\"height\":0,\"jpeg_bytes\":33000,\"content\":\"{s}\"}}}}\n",
-        .{b64},
-    );
-    defer allocator.free(shot_resp);
+    const jpeg = try makeTestJpeg(allocator, 0, 0);
+    defer allocator.free(jpeg.response);
 
     var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
     var agent = TestAgent{
         .listener = try h_addr.listen(.{}),
         .cursor_reject = true,
-        .screenshot_resp = shot_resp,
+        .screenshot_resp = jpeg.response,
     };
     defer agent.close();
     try agent.start();
@@ -6568,13 +6722,17 @@ test "cursor-specific screenshot rejection retries raw on all capture consumers"
     const shot_res = try toolScreenshot(arena.allocator(), null);
     try std.testing.expect(std.mem.indexOf(u8, resultText(shot_res), "Resolution: 1920x1080") != null);
     try std.testing.expect(std.mem.indexOf(u8, resultText(shot_res), "WinMCP agent DXGI capture") != null);
+    const shot_content = shot_res.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 2), shot_content.items.len);
+    try std.testing.expectEqualStrings("image", shot_content.items[1].object.get("type").?.string);
+    try expectJpegBase64(shot_content.items[1].object.get("data").?.string, jpeg.b64_len);
     try std.testing.expectEqual(@as(u32, 2), agent.screenshot_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 2), agent.screenshot_cursor_count.load(.acquire));
     try std.testing.expectEqual(@as(i32, 1), agent.screenshot_cursor_modes[0]);
     try std.testing.expectEqual(@as(i32, 0), agent.screenshot_cursor_modes[1]);
 
     const resource = try readResource(arena.allocator(), "vnc://screenshot");
-    try std.testing.expectEqual(@as(usize, 44000), resource.blob.len);
+    try expectJpegBase64(resource.blob, jpeg.b64_len);
     try std.testing.expect(std.mem.indexOf(u8, resource.meta_text, "1920x1080") != null);
     try std.testing.expectEqual(@as(u32, 4), agent.screenshot_calls.load(.acquire));
     try std.testing.expectEqual(@as(i32, 1), agent.screenshot_cursor_modes[2]);
@@ -6583,6 +6741,10 @@ test "cursor-specific screenshot rejection retries raw on all capture consumers"
     const click_start = agent.requestCount();
     const click_res = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
     try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Clicked at (10, 20)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Click marker requested at click location") != null);
+    const click_content = click_res.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 2), click_content.items.len);
+    try expectJpegBase64(click_content.items[1].object.get("data").?.string, jpeg.b64_len);
     try std.testing.expectEqual(@as(u32, 6), agent.screenshot_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), agent.mouse_click_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), agent.click_marker_calls.load(.acquire));
@@ -6647,22 +6809,15 @@ test "cursor capture failure from rotation also retries raw" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const b64 = try allocator.alloc(u8, 44000);
-    defer allocator.free(b64);
-    @memset(b64, 'A');
-    const shot_resp = try std.fmt.allocPrint(
-        allocator,
-        "{{\"status\":\"ok\",\"data\":{{\"width\":1280,\"height\":720,\"jpeg_bytes\":33000,\"content\":\"{s}\"}}}}\n",
-        .{b64},
-    );
-    defer allocator.free(shot_resp);
+    const jpeg = try makeTestJpeg(allocator, 64, 64);
+    defer allocator.free(jpeg.response);
 
     var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
     var agent = TestAgent{
         .listener = try h_addr.listen(.{}),
         .cursor_reject = true,
         .cursor_reject_resp = "{\"status\":\"error\",\"message\":\"Cursor capture request failed (DPI scope, rotation, or pointer shape error)\"}\n",
-        .screenshot_resp = shot_resp,
+        .screenshot_resp = jpeg.response,
     };
     defer agent.close();
     try agent.start();
@@ -6685,7 +6840,10 @@ test "cursor capture failure from rotation also retries raw" {
     defer arena.deinit();
 
     const shot_res = try toolScreenshot(arena.allocator(), null);
-    try std.testing.expect(std.mem.indexOf(u8, resultText(shot_res), "Resolution: 1280x720") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(shot_res), "Resolution: 64x64") != null);
+    const shot_content = shot_res.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 2), shot_content.items.len);
+    try expectJpegBase64(shot_content.items[1].object.get("data").?.string, jpeg.b64_len);
     try std.testing.expectEqual(@as(u32, 2), agent.screenshot_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 2), agent.screenshot_cursor_count.load(.acquire));
     try std.testing.expectEqual(@as(i32, 1), agent.screenshot_cursor_modes[0]);
@@ -6701,21 +6859,14 @@ test "click without confirmed marker does not claim marker visibility" {
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const b64 = try allocator.alloc(u8, 44000);
-    defer allocator.free(b64);
-    @memset(b64, 'A');
-    const shot_resp = try std.fmt.allocPrint(
-        allocator,
-        "{{\"status\":\"ok\",\"data\":{{\"width\":1920,\"height\":1080,\"jpeg_bytes\":33000,\"content\":\"{s}\"}}}}\n",
-        .{b64},
-    );
-    defer allocator.free(shot_resp);
+    const jpeg = try makeTestJpeg(allocator, 64, 64);
+    defer allocator.free(jpeg.response);
 
     var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
     var agent = TestAgent{
         .listener = try h_addr.listen(.{}),
         .marker_reject = true,
-        .screenshot_resp = shot_resp,
+        .screenshot_resp = jpeg.response,
     };
     defer agent.close();
     try agent.start();
@@ -6738,9 +6889,55 @@ test "click without confirmed marker does not claim marker visibility" {
     defer arena.deinit();
 
     const click_res = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
-    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "visual marker request was not confirmed") != null);
-    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Center of yellow marker") == null);
-    try std.testing.expectEqual(@as(usize, 2), click_res.object.get("content").?.array.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "marker request was not acknowledged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Click marker requested at click location") == null);
+    const click_content = click_res.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 2), click_content.items.len);
+    try expectJpegBase64(click_content.items[1].object.get("data").?.string, jpeg.b64_len);
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_click_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.click_marker_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+}
+
+test "click without confirmation image reports completed click and no image" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .screenshot_resp = "{\"status\":\"error\",\"message\":\"Screenshot capture failed (error -1)\"}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const click_res = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Clicked at (10, 20)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Click completed; no confirmation image was available") != null);
+    try std.testing.expect(click_res.object.get("isError") == null);
+    try std.testing.expectEqual(@as(usize, 1), click_res.object.get("content").?.array.items.len);
     try std.testing.expectEqual(@as(u32, 1), agent.mouse_click_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), agent.click_marker_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
