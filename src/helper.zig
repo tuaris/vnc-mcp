@@ -1,5 +1,6 @@
 const std = @import("std");
 const monotonic = @import("monotonic.zig");
+const resolve = @import("resolve.zig");
 const VncAuth = @import("rfb/protocol.zig").VncAuth;
 
 const log = std.log.scoped(.helper);
@@ -34,10 +35,10 @@ fn shouldAbort(abort: ?AbortCheck, abort_ctx: ?*anyopaque, deadline_ns: u64) boo
 }
 
 fn timevalFromMs(ms: u64) std.posix.timeval {
-    const clamped = @min(ms, @as(u64, 3600 * 1000));
+    const clamped: u64 = if (ms > 3600 * 1000) 3600 * 1000 else ms;
     return .{
         .sec = @intCast(clamped / 1000),
-        .usec = @intCast((clamped % 1000) * 1000),
+        .usec = @intCast((clamped % 1000) * @as(u64, 1000)),
     };
 }
 
@@ -48,11 +49,45 @@ fn setStreamReadTimeoutMs(stream: std.net.Stream, ms: u64) void {
     };
 }
 
-fn setStreamSendTimeoutMs(stream: std.net.Stream, ms: u64) void {
-    const tv = timevalFromMs(ms);
-    std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch |err| {
-        log.warn("failed to set SO_SNDTIMEO: {}", .{err});
-    };
+fn writeAllDeadline(
+    stream: std.net.Stream,
+    data: []const u8,
+    abort: ?AbortCheck,
+    abort_ctx: ?*anyopaque,
+    deadline_ns: u64,
+    wrote_any: *bool,
+) !void {
+    var off: usize = 0;
+    while (off < data.len) {
+        if (deadline_ns != 0) {
+            if (shouldAbort(abort, abort_ctx, deadline_ns)) {
+                return if (wrote_any.*) error.AmbiguousSend else error.CallCancelled;
+            }
+            const now = monotonic.nowNs();
+            if (now >= deadline_ns) {
+                return if (wrote_any.*) error.AmbiguousSend else error.CallCancelled;
+            }
+            const remaining_ms = @max(@as(u64, 1), (deadline_ns - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = stream.handle,
+                .events = std.posix.POLL.OUT,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, @intCast(@min(remaining_ms, @as(u64, std.math.maxInt(i32))))) catch {
+                return if (wrote_any.*) error.AmbiguousSend else error.CallCancelled;
+            };
+            if (rc == 0) {
+                return if (wrote_any.*) error.AmbiguousSend else error.CallCancelled;
+            }
+        }
+        const n = std.posix.send(stream.handle, data[off..], std.posix.MSG.DONTWAIT) catch |err| switch (err) {
+            error.WouldBlock => continue,
+            else => return error.AmbiguousSend,
+        };
+        if (n == 0) return error.AmbiguousSend;
+        wrote_any.* = true;
+        off += n;
+    }
 }
 
 /// Escape a string for embedding in a JSON string value.
@@ -128,14 +163,17 @@ fn authenticate(
     const response = VncAuth.encrypt(&challenge, pw);
     if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
     if (deadline_ns != 0) {
-        const rem = remainingDeadlineMs(deadline_ns) orelse 0;
-        if (rem == 0) return error.CallCancelled;
-        setStreamSendTimeoutMs(stream, rem);
+        var wrote_any = false;
+        writeAllDeadline(stream, &response, abort, abort_ctx, deadline_ns, &wrote_any) catch |err| {
+            if (err == error.CallCancelled) return error.CallCancelled;
+            return error.ConnectionFailed;
+        };
+    } else {
+        stream.writeAll(&response) catch {
+            if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+            return error.ConnectionFailed;
+        };
     }
-    stream.writeAll(&response) catch {
-        if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
-        return error.ConnectionFailed;
-    };
 
     // Read 4-byte security result (big-endian u32: 0=OK, 1=failed)
     var result_buf: [4]u8 = undefined;
@@ -233,12 +271,20 @@ pub const HelperConnection = struct {
     /// A blocked helper host (agent down, firewall drop) otherwise hangs
     /// connect() for the kernel's ~75s SYN retransmit stack — wedging the
     /// MCP server and the IDE's session with it.
-    fn connectWithTimeout(allocator: std.mem.Allocator, host: []const u8, port: u16, timeout_ms: u64) !std.net.Stream {
-        const list = try std.net.getAddressList(allocator, host, port);
+    fn connectWithTimeout(allocator: std.mem.Allocator, host: []const u8, port: u16, timeout_ms: u64, deadline_ns: u64) !std.net.Stream {
+        const list = try resolve.getAddressListDeadline(allocator, host, port, deadline_ns);
         defer list.deinit();
         if (list.addrs.len == 0) return error.UnknownHostName;
-        const addr = list.addrs[0];
 
+        var wait_ms = timeout_ms;
+        if (deadline_ns != 0) {
+            const rem = remainingDeadlineMs(deadline_ns) orelse 0;
+            if (rem == 0) return error.ConnectionFailed;
+            if (rem < wait_ms) wait_ms = rem;
+        }
+        if (wait_ms == 0) return error.ConnectionFailed;
+
+        const addr = list.addrs[0];
         const sock = try std.posix.socket(addr.any.family, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, std.posix.IPPROTO.TCP);
         errdefer std.posix.close(sock);
 
@@ -260,8 +306,8 @@ pub const HelperConnection = struct {
         }};
         var eventlist: [1]std.posix.Kevent = undefined;
         const ts = std.posix.timespec{
-            .sec = @intCast(timeout_ms / 1000),
-            .nsec = @intCast((timeout_ms % 1000) * 1_000_000),
+            .sec = @intCast(wait_ms / 1000),
+            .nsec = @intCast((wait_ms % 1000) * 1_000_000),
         };
         const n = std.posix.kevent(kq, &changelist, &eventlist, &ts) catch return error.ConnectionFailed;
         if (n == 0) return error.ConnectTimeout;
@@ -306,7 +352,7 @@ pub const HelperConnection = struct {
             if (rem == 0) return error.CallCancelled;
             if (rem < connect_timeout_ms) connect_timeout_ms = rem;
         }
-        const stream = connectWithTimeout(self.allocator, self.host, self.port, connect_timeout_ms) catch |err| {
+        const stream = connectWithTimeout(self.allocator, self.host, self.port, connect_timeout_ms, deadline_ns) catch |err| {
             log.warn("helper connection to {s}:{d} failed: {}", .{ self.host, self.port, err });
             if (deadlineExpired(deadline_ns)) return error.CallCancelled;
             return error.ConnectionFailed;
@@ -567,20 +613,27 @@ pub const HelperConnection = struct {
         if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
 
         if (deadline_ns != 0) {
-            const rem = remainingDeadlineMs(deadline_ns) orelse 0;
-            if (rem == 0) return error.CallCancelled;
-            setStreamSendTimeoutMs(stream, rem);
+            if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+            var wrote_any = false;
+            writeAllDeadline(stream, request_json, abort, abort_ctx, deadline_ns, &wrote_any) catch |err| {
+                if (err == error.AmbiguousSend) self.disconnect();
+                return err;
+            };
+            writeAllDeadline(stream, "\n", abort, abort_ctx, deadline_ns, &wrote_any) catch |err| {
+                if (err == error.AmbiguousSend) self.disconnect();
+                return err;
+            };
+        } else {
+            stream.writeAll(request_json) catch {
+                self.disconnect();
+                // The bytes may have reached the agent before the socket died.
+                return error.AmbiguousSend;
+            };
+            stream.writeAll("\n") catch {
+                self.disconnect();
+                return error.AmbiguousSend;
+            };
         }
-
-        stream.writeAll(request_json) catch {
-            self.disconnect();
-            // The bytes may have reached the agent before the socket died.
-            return error.AmbiguousSend;
-        };
-        stream.writeAll("\n") catch {
-            self.disconnect();
-            return error.AmbiguousSend;
-        };
 
         const write_time = monotonic.nowNs();
         var read_deadline_ns = write_time + @as(u64, effectiveReadTimeoutSecs(timeout_secs)) * std.time.ns_per_s;
@@ -739,6 +792,54 @@ test "a delivered request with an incomplete reply is never replayed" {
     try std.testing.expectError(error.AmbiguousReply, result);
     // No replay: the listener never saw a second connection.
     try std.testing.expect(!agent.replayed);
+}
+
+test "helper write backpressure respects the absolute deadline" {
+    const allocator = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{});
+    defer listener.deinit();
+
+    var stop = std.atomic.Value(bool).init(false);
+    var accepted = std.atomic.Value(bool).init(false);
+    const HoldAgent = struct {
+        fn run(server: *std.net.Server, stop_flag: *std.atomic.Value(bool), accepted_flag: *std.atomic.Value(bool)) void {
+            var conn: ?std.net.Stream = null;
+            while (!stop_flag.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = server.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch return;
+                if (rc == 0) continue;
+                const c = server.accept() catch return;
+                conn = c.stream;
+                accepted_flag.store(true, .release);
+                break;
+            }
+            const s = conn orelse return;
+            defer s.close();
+            while (!stop_flag.load(.acquire)) std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+    };
+    const agent = try std.Thread.spawn(.{}, HoldAgent.run, .{ &listener, &stop, &accepted });
+    defer {
+        stop.store(true, .release);
+        agent.join();
+    }
+
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", listener.listen_address.getPort(), null);
+    defer conn.deinit();
+    const payload = try allocator.alloc(u8, 16 * 1024 * 1024);
+    defer allocator.free(payload);
+    @memset(payload, 'x');
+    const started = monotonic.nowNs();
+    const deadline = started + 200 * std.time.ns_per_ms;
+    const result = conn.callAbortWithDeadline(payload, 0, null, null, deadline);
+    const elapsed_ms = (monotonic.nowNs() - started) / std.time.ns_per_ms;
+    try std.testing.expectError(error.AmbiguousSend, result);
+    try std.testing.expect(elapsed_ms < 1000);
 }
 
 test "effective read timeout always applies the default" {

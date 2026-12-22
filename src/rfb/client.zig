@@ -1,5 +1,6 @@
 const std = @import("std");
 const monotonic = @import("../monotonic.zig");
+const resolve = @import("../resolve.zig");
 const protocol = @import("protocol.zig");
 const encodings = @import("encodings.zig");
 
@@ -259,7 +260,7 @@ pub const Client = struct {
     /// belonging to an earlier call, which must not be mistaken for a
     /// fresh baseline.
     pending_updates: std.ArrayList(bool) = .{},
-    /// Absolute monotonic read deadline for bounded acquisition/capture
+    /// Absolute monotonic I/O deadline for bounded acquisition/capture
     /// phases (0 = no deadline, preserve the socket's default timeout).
     read_deadline_ns: u64 = 0,
 
@@ -310,53 +311,57 @@ pub const Client = struct {
     pub fn connect_socket_deadline(allocator: std.mem.Allocator, host: []const u8, port: u16, deadline_ns: u64) ClientError!Client {
         if (deadline_ns == 0) return connect_socket(allocator, host, port);
         if (monotonic.nowNs() >= deadline_ns) return error.Timeout;
-        const list = std.net.getAddressList(allocator, host, port) catch return error.ConnectionFailed;
+        const list = resolve.getAddressListDeadline(allocator, host, port, deadline_ns) catch |err| {
+            return if (err == error.ResolutionTimeout) error.Timeout else error.ConnectionFailed;
+        };
         defer list.deinit();
         if (list.addrs.len == 0) return error.ConnectionFailed;
-        if (monotonic.nowNs() >= deadline_ns) return error.Timeout;
-        const addr = list.addrs[0];
 
-        const sock = std.posix.socket(addr.any.family, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, std.posix.IPPROTO.TCP) catch return error.ConnectionFailed;
-        errdefer std.posix.close(sock);
-        std.posix.connect(sock, &addr.any, addr.getOsSockLen()) catch |err| switch (err) {
-            error.WouldBlock => {},
-            else => return error.ConnectionFailed,
-        };
-
-        const now = monotonic.nowNs();
-        if (now >= deadline_ns) return error.Timeout;
-        const remaining_ms = @max(@as(u64, 1), (deadline_ns - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
-        var pfd = [_]std.posix.pollfd{.{
-            .fd = sock,
-            .events = std.posix.POLL.OUT,
-            .revents = 0,
-        }};
-        const rc = std.posix.poll(&pfd, @intCast(@min(remaining_ms, @as(u64, std.math.maxInt(i32))))) catch return error.ConnectionFailed;
-        if (rc == 0) return error.Timeout;
-
-        std.posix.getsockoptError(sock) catch |err| {
-            return switch (err) {
-                error.ConnectionRefused => error.ConnectionRefused,
-                else => error.ConnectionFailed,
+        for (list.addrs) |addr| {
+            if (monotonic.nowNs() >= deadline_ns) return error.Timeout;
+            const sock = std.posix.socket(addr.any.family, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, std.posix.IPPROTO.TCP) catch continue;
+            var keep = false;
+            defer if (!keep) std.posix.close(sock);
+            std.posix.connect(sock, &addr.any, addr.getOsSockLen()) catch |err| switch (err) {
+                error.WouldBlock => {},
+                else => continue,
             };
-        };
 
-        const flags = std.posix.fcntl(sock, std.posix.F.GETFL, 0) catch return error.ConnectionFailed;
-        const nonblock: u32 = @bitCast(std.posix.O{ .NONBLOCK = true });
-        _ = std.posix.fcntl(sock, std.posix.F.SETFL, flags & ~@as(@TypeOf(flags), nonblock)) catch return error.ConnectionFailed;
+            const now = monotonic.nowNs();
+            if (now >= deadline_ns) return error.Timeout;
+            const remaining_ms = @max(@as(u64, 1), (deadline_ns - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = sock,
+                .events = std.posix.POLL.OUT,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, @intCast(@min(remaining_ms, @as(u64, std.math.maxInt(i32))))) catch continue;
+            if (rc == 0) return error.Timeout;
 
-        const timeout = std.posix.timeval{ .sec = 15, .usec = 0 };
-        std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch |err| {
-            log.warn("failed to set SO_RCVTIMEO: {}", .{err});
-        };
+            std.posix.getsockoptError(sock) catch {
+                if (monotonic.nowNs() >= deadline_ns) return error.Timeout;
+                continue;
+            };
 
-        var self = Client{
-            .stream = std.net.Stream{ .handle = sock },
-            .allocator = allocator,
-            .read_deadline_ns = deadline_ns,
-        };
-        self.handshaking.store(true, .release);
-        return self;
+            const flags = std.posix.fcntl(sock, std.posix.F.GETFL, 0) catch continue;
+            const nonblock: u32 = @bitCast(std.posix.O{ .NONBLOCK = true });
+            _ = std.posix.fcntl(sock, std.posix.F.SETFL, flags & ~@as(@TypeOf(flags), nonblock)) catch continue;
+
+            const timeout = std.posix.timeval{ .sec = 15, .usec = 0 };
+            std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch |err| {
+                log.warn("failed to set SO_RCVTIMEO: {}", .{err});
+            };
+
+            keep = true;
+            var self = Client{
+                .stream = std.net.Stream{ .handle = sock },
+                .allocator = allocator,
+                .read_deadline_ns = deadline_ns,
+            };
+            self.handshaking.store(true, .release);
+            return self;
+        }
+        return error.ConnectionFailed;
     }
 
     /// Run the RFB handshake on a client from connect_socket and mark it
@@ -481,10 +486,10 @@ pub const Client = struct {
                     return error.Disconnected;
                 }
                 const remaining_ms = @max(@as(u64, 1), (self.read_deadline_ns - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
-                const wait_ms = @min(remaining_ms, @as(u64, 15000));
+                const wait_ms: u64 = if (remaining_ms > 15000) 15000 else remaining_ms;
                 const tv = std.posix.timeval{
                     .sec = @intCast(wait_ms / 1000),
-                    .usec = @intCast((wait_ms % 1000) * 1000),
+                    .usec = @intCast((wait_ms % 1000) * @as(u64, 1000)),
                 };
                 std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
             }
@@ -503,10 +508,47 @@ pub const Client = struct {
 
     fn writeAll(self: *Client, data: []const u8) ClientError!void {
         const s = self.stream orelse return error.Disconnected;
-        s.writeAll(data) catch {
-            self.connected.store(false, .release);
-            return error.Disconnected;
-        };
+        if (self.read_deadline_ns == 0) {
+            s.writeAll(data) catch {
+                self.connected.store(false, .release);
+                return error.Disconnected;
+            };
+            return;
+        }
+        var off: usize = 0;
+        while (off < data.len) {
+            const now = monotonic.nowNs();
+            if (now >= self.read_deadline_ns) {
+                self.connected.store(false, .release);
+                return error.Disconnected;
+            }
+            const remaining_ms = @max(@as(u64, 1), (self.read_deadline_ns - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = s.handle,
+                .events = std.posix.POLL.OUT,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, @intCast(@min(remaining_ms, @as(u64, std.math.maxInt(i32))))) catch {
+                self.connected.store(false, .release);
+                return error.Disconnected;
+            };
+            if (rc == 0) {
+                self.connected.store(false, .release);
+                return error.Disconnected;
+            }
+            const n = std.posix.send(s.handle, data[off..], std.posix.MSG.DONTWAIT) catch |err| switch (err) {
+                error.WouldBlock => continue,
+                else => {
+                    self.connected.store(false, .release);
+                    return error.Disconnected;
+                },
+            };
+            if (n == 0) {
+                self.connected.store(false, .release);
+                return error.Disconnected;
+            }
+            off += n;
+        }
     }
 
     fn handshake(self: *Client, password: ?[]const u8) ClientError!void {
@@ -1624,4 +1666,33 @@ test "client state transitions are cancellation-safe" {
         try std.testing.expect(!client.publishStream(p2.c));
         try std.testing.expect(!client.markReady());
     }
+}
+
+test "RFB write backpressure honors the absolute I/O deadline" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 4, 2);
+    defer conn.deinit();
+
+    const small: c_int = 4096;
+    if (conn.client.stream) |s| {
+        std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&small)) catch {};
+    }
+    std.posix.setsockopt(conn.server.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small)) catch {};
+
+    const started = monotonic.nowNs();
+    conn.client.setReadDeadline(started + 100 * std.time.ns_per_ms);
+    defer conn.client.setReadDeadline(0);
+
+    var stopped = false;
+    var i: usize = 0;
+    while (i < 200_000) : (i += 1) {
+        conn.client.sendPointerEvent(0, 0, 1) catch |err| {
+            try std.testing.expectEqual(error.Disconnected, err);
+            stopped = true;
+            break;
+        };
+    }
+    try std.testing.expect(stopped);
+    const elapsed_ms = (monotonic.nowNs() - started) / std.time.ns_per_ms;
+    try std.testing.expect(elapsed_ms < 1000);
 }

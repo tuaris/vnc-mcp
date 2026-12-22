@@ -972,6 +972,132 @@ fn serverTestCreateFifo(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir, 
     return path;
 }
 
+fn serverTestRfbReadExact(s: std.net.Stream, buf: []u8) !void {
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = try s.read(buf[total..]);
+        if (n == 0) return error.EndOfStream;
+        total += n;
+    }
+}
+
+fn serverTestRfbHandshake(s: std.net.Stream) !void {
+    try s.writeAll("RFB 003.008\n");
+    var ver: [12]u8 = undefined;
+    try serverTestRfbReadExact(s, &ver);
+    try s.writeAll(&[_]u8{ 1, 1 });
+    var chosen: [1]u8 = undefined;
+    try serverTestRfbReadExact(s, &chosen);
+    try s.writeAll(&[_]u8{ 0, 0, 0, 0 });
+    var client_init: [1]u8 = undefined;
+    try serverTestRfbReadExact(s, &client_init);
+    var init: [24]u8 = [_]u8{0} ** 24;
+    std.mem.writeInt(u16, init[0..2], 8, .big);
+    std.mem.writeInt(u16, init[2..4], 8, .big);
+    const pf_encoded = @import("../rfb/protocol.zig").PixelFormat.default_rgb888.encode();
+    @memcpy(init[4..20], &pf_encoded);
+    try s.writeAll(&init);
+}
+
+const McpRfbScrollFixture = struct {
+    listener: std.net.Server,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+    masks: [8]u8 = [_]u8{0} ** 8,
+    mask_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    fn init() !McpRfbScrollFixture {
+        var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+        return .{ .listener = try addr.listen(.{}) };
+    }
+
+    fn start(self: *McpRfbScrollFixture) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn close(self: *McpRfbScrollFixture) void {
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.listener.deinit();
+    }
+
+    fn run(self: *McpRfbScrollFixture) void {
+        var conn: ?std.net.Stream = null;
+        while (!self.stop.load(.acquire)) {
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = self.listener.stream.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch break;
+            if (rc == 0) continue;
+            const accepted = self.listener.accept() catch break;
+            conn = accepted.stream;
+            break;
+        }
+        const s = conn orelse return;
+        defer s.close();
+        const tv = std.posix.timeval{ .sec = 5, .usec = 0 };
+        std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        serverTestRfbHandshake(s) catch return;
+
+        var buf: [4096]u8 = undefined;
+        var plen: usize = 0;
+        while (!self.stop.load(.acquire)) {
+            while (plen > 0) {
+                const typ = buf[0];
+                const need: usize = switch (typ) {
+                    0 => 20,
+                    2 => blk: {
+                        if (plen < 4) break;
+                        const count = std.mem.readInt(u16, buf[2..4], .big);
+                        break :blk 4 + @as(usize, count) * 4;
+                    },
+                    5 => 6,
+                    else => 1,
+                };
+                if (plen < need) break;
+                if (typ == 5) {
+                    const idx = self.mask_count.fetchAdd(1, .release);
+                    if (idx < self.masks.len) self.masks[idx] = buf[1];
+                }
+                const rest = plen - need;
+                std.mem.copyForwards(u8, buf[0..rest], buf[need..plen]);
+                plen = rest;
+            }
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = s.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch break;
+            if (rc == 0) continue;
+            if (plen >= buf.len) break;
+            const n = s.read(buf[plen..]) catch break;
+            if (n == 0) break;
+            plen += n;
+        }
+    }
+};
+
+fn serverTestLoadEndpointHostRegistry(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    host: []const u8,
+    port: u16,
+) !registry_mod.Registry {
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"{s}\",\"port\":{d},\"default\":true}}]}}",
+        .{ host, port },
+    );
+    defer allocator.free(cfg);
+    try tmp.dir.writeFile(.{ .sub_path = "endpoints.json", .data = cfg });
+    const path = try tmp.dir.realpathAlloc(allocator, "endpoints.json");
+    defer allocator.free(path);
+    return registry_mod.Registry.load(allocator, path);
+}
+
 /// FIFO password writer: optionally serves the first reader with a valid
 /// password, then holds later opens open without writing so a deadline-bound
 /// reader must time out without submitting input.
@@ -1322,6 +1448,61 @@ test "MCP scroll fragmented reply expires at absolute deadline" {
     try std.testing.expectEqual(@as(u32, 1), agent.scroll_amount_count.load(.acquire));
     try std.testing.expectEqual(@as(i32, 100), agent.scroll_amounts[0]);
     try std.testing.expect(elapsed_ms < 1800);
+}
+
+test "MCP RFB acquisition falls back to the reachable resolved address" {
+    const allocator = std.testing.allocator;
+    tools_mod.lockTestGlobals();
+    defer tools_mod.unlockTestGlobals();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fixture = try McpRfbScrollFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    const probe = try std.net.getAddressList(allocator, "localhost", fixture.listener.listen_address.getPort());
+    defer probe.deinit();
+    try std.testing.expect(probe.addrs.len >= 2);
+    var has_v4 = false;
+    for (probe.addrs) |a| {
+        if (a.any.family == std.posix.AF.INET) has_v4 = true;
+    }
+    try std.testing.expect(has_v4);
+    // The IPv4 fixture is reachable only on the second resolved address.
+    try std.testing.expect(probe.addrs[0].any.family != std.posix.AF.INET);
+
+    var reg = try serverTestLoadEndpointHostRegistry(allocator, &tmp, "localhost", fixture.listener.listen_address.getPort());
+    defer reg.deinit();
+    var pool = tools_mod.ConnectionPool.init(allocator);
+    var h_pool = tools_mod.HelperPool.init(allocator);
+    tools_mod.setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        tools_mod.clearTestGlobals();
+    }
+
+    var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
+    defer out_file.close();
+    var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
+    server.tool_deadline_override_ns = 2 * std.time.ns_per_s;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"name\":\"vnc_scroll\",\"arguments\":{\"x\":10,\"y\":20,\"amount\":1}}", .{});
+    try server.handleToolsCall(JsonValue{ .integer = 1 }, params);
+    const resp = try readMcpToolResponse(arena.allocator(), &out_file);
+    try std.testing.expect(!resp.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "Scrolled up 1") != null);
+
+    var waited: usize = 0;
+    while (fixture.mask_count.load(.acquire) < 2 and waited < 200) : (waited += 1) {
+        std.Thread.sleep(5 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(u32, 2), fixture.mask_count.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 8), fixture.masks[0]);
+    try std.testing.expectEqual(@as(u8, 0), fixture.masks[1]);
 }
 
 test "MCP resource read frees its scoped allocations" {

@@ -1448,8 +1448,8 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
             defer allocator.free(msg);
             return errorTextContent(allocator, msg);
         };
-        if (deadlineRemainingNs(deadline) == 0) {
-            return errorTextContent(allocator, "ERROR: click was not sent because the tool deadline expired after RFB acquisition. No action was taken.");
+        if (deadlineRemainingNs(deadline) == 0 or callCancelled()) {
+            return errorTextContent(allocator, "ERROR: click was not sent because the tool deadline expired or the call was cancelled after RFB acquisition. No action was taken.");
         }
         client.sendPointerEvent(x, y, button_mask) catch |err| {
             const msg = try std.fmt.allocPrint(allocator, "ERROR: RFB click input failed after acquisition ({s}); the click may or may not have been delivered. Verify the result before retrying.", .{@errorName(err)});
@@ -1463,10 +1463,13 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
             return errorTextContent(allocator, msg);
         };
         if (double_click) {
-            if (deadlineRemainingNs(deadline) == 0) {
-                return errorTextContent(allocator, "ERROR: first RFB click completed; the second click was not sent because the tool deadline expired. Verify the result before retrying.");
+            if (deadlineRemainingNs(deadline) == 0 or callCancelled()) {
+                return errorTextContent(allocator, "ERROR: first RFB click completed; the second click was not sent because the tool deadline expired or the call was cancelled. Verify the result before retrying.");
             }
             std.Thread.sleep(50 * std.time.ns_per_ms);
+            if (deadlineRemainingNs(deadline) == 0 or callCancelled()) {
+                return errorTextContent(allocator, "ERROR: first RFB click completed; the second click was not sent because the tool deadline expired or the call was cancelled. Verify the result before retrying.");
+            }
             client.sendPointerEvent(x, y, button_mask) catch |err| {
                 const msg = try std.fmt.allocPrint(allocator, "ERROR: first RFB click completed; outcome of the second click is unknown after a press write failure ({s}). Verify the result before retrying.", .{@errorName(err)});
                 defer allocator.free(msg);
@@ -2040,10 +2043,10 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
             defer allocator.free(msg);
             return errorTextContent(allocator, msg);
         };
-        if (deadlineRemainingNs(deadline) == 0) {
+        if (deadlineRemainingNs(deadline) == 0 or callCancelled()) {
             const msg = try std.fmt.allocPrint(
                 allocator,
-                "ERROR: RFB scroll was not sent because the tool deadline expired after acquisition; {d} notches unsent. No action was taken.",
+                "ERROR: RFB scroll was not sent because the tool deadline expired or the call was cancelled after acquisition; {d} notches unsent. No action was taken.",
                 .{notches},
             );
             defer allocator.free(msg);
@@ -2059,10 +2062,10 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         // than calling it unsent.
         var rfb_sent: usize = 0;
         for (0..notches) |i| {
-            if (deadlineRemainingNs(deadline) == 0) {
+            if (deadlineRemainingNs(deadline) == 0 or callCancelled()) {
                 const msg = try std.fmt.allocPrint(
                     allocator,
-                    "ERROR: RFB scroll sent {d} of {d} notches before the tool deadline expired; {d} notches unsent. Not replaying the remainder. Verify the result before retrying.",
+                    "ERROR: RFB scroll sent {d} of {d} notches before the tool deadline expired or the call was cancelled; {d} notches unsent. Not replaying the remainder. Verify the result before retrying.",
                     .{ rfb_sent, notches, notches - rfb_sent },
                 );
                 defer allocator.free(msg);
@@ -2088,10 +2091,10 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
                 return errorTextContent(allocator, msg);
             };
             rfb_sent += 1;
-            if (rfb_sent < notches and deadlineRemainingNs(deadline) == 0) {
+            if (rfb_sent < notches and (deadlineRemainingNs(deadline) == 0 or callCancelled())) {
                 const msg = try std.fmt.allocPrint(
                     allocator,
-                    "ERROR: RFB scroll sent {d} of {d} notches before the tool deadline expired; {d} notches unsent. Not replaying the remainder. Verify the result before retrying.",
+                    "ERROR: RFB scroll sent {d} of {d} notches before the tool deadline expired or the call was cancelled; {d} notches unsent. Not replaying the remainder. Verify the result before retrying.",
                     .{ rfb_sent, notches, notches - rfb_sent },
                 );
                 defer allocator.free(msg);
@@ -4278,6 +4281,101 @@ const RfbNotchDropFixture = struct {
                 },
                 else => break,
             }
+        }
+    }
+};
+
+/// RFB peer that records pointer button masks and can arm the call's
+/// cancellation latch after the first complete click, for deterministic
+/// double-click deadline/pacing regressions.
+const RfbPointerRecordFixture = struct {
+    listener: std.net.Server,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+    cancel: ?*CallCancel = null,
+    cancel_after_first_click: bool = false,
+    masks: [8]u8 = [_]u8{0} ** 8,
+    mask_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    fn init() !RfbPointerRecordFixture {
+        var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+        return .{ .listener = try addr.listen(.{}) };
+    }
+
+    fn start(self: *RfbPointerRecordFixture) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn close(self: *RfbPointerRecordFixture) void {
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.listener.deinit();
+    }
+
+    fn run(self: *RfbPointerRecordFixture) void {
+        var conn: ?std.net.Stream = null;
+        while (!self.stop.load(.acquire)) {
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = self.listener.stream.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch break;
+            if (rc == 0) continue;
+            const accepted = self.listener.accept() catch break;
+            conn = accepted.stream;
+            break;
+        }
+        const s = conn orelse return;
+        defer s.close();
+        const tv = std.posix.timeval{ .sec = 5, .usec = 0 };
+        std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        rfbHandshakeT(s) catch return;
+
+        var buf: [4096]u8 = undefined;
+        var plen: usize = 0;
+        var pressed = false;
+        while (!self.stop.load(.acquire)) {
+            while (plen > 0) {
+                const typ = buf[0];
+                const need: usize = switch (typ) {
+                    0 => 20,
+                    2 => blk: {
+                        if (plen < 4) break;
+                        const count = std.mem.readInt(u16, buf[2..4], .big);
+                        break :blk 4 + @as(usize, count) * 4;
+                    },
+                    5 => 6,
+                    else => 1,
+                };
+                if (plen < need) break;
+                if (typ == 5) {
+                    const mask = buf[1];
+                    const idx = self.mask_count.fetchAdd(1, .release);
+                    if (idx < self.masks.len) self.masks[idx] = mask;
+                    if (mask != 0) {
+                        pressed = true;
+                    } else if (pressed) {
+                        if (self.cancel_after_first_click) {
+                            if (self.cancel) |c| c.cancelled.store(true, .release);
+                        }
+                    }
+                }
+                const rest = plen - need;
+                std.mem.copyForwards(u8, buf[0..rest], buf[need..plen]);
+                plen = rest;
+            }
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = s.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch break;
+            if (rc == 0) continue;
+            if (plen >= buf.len) break;
+            const n = s.read(buf[plen..]) catch break;
+            if (n == 0) break;
+            plen += n;
         }
     }
 };
@@ -7092,6 +7190,54 @@ test "RFB scroll write failure preserves completed notches" {
     try std.testing.expect(r.object.get("isError") != null and r.object.get("isError").?.bool);
     try std.testing.expect(std.mem.indexOf(u8, resultText(r), "Tool error") == null);
     try std.testing.expectEqual(@as(u32, 1), fixture.notches.load(.acquire));
+}
+
+test "RFB double click rechecks cancellation after pacing before second press" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    var cancel = CallCancel{};
+    beginCallTracking(&cancel);
+
+    var fixture = try RfbPointerRecordFixture.init();
+    fixture.cancel = &cancel;
+    fixture.cancel_after_first_click = true;
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        beginCallTracking(null);
+        cancel.deinit();
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const r = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"double\":true}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "first RFB click completed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "second click was not sent") != null);
+    try std.testing.expect(r.object.get("isError") != null and r.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(r), "Tool error") == null);
+    try std.testing.expectEqual(@as(u32, 2), fixture.mask_count.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 1), fixture.masks[0]);
+    try std.testing.expectEqual(@as(u8, 0), fixture.masks[1]);
 }
 
 test "cursor-specific screenshot rejection retries raw on all capture consumers" {
