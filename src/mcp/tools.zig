@@ -44,21 +44,22 @@ pub const CallCancel = struct {
         return self.cancelled.load(.acquire);
     }
 
-    /// Shut down every tracked socket (best effort, idempotent). Safe to
-    /// call while the worker is still using the connections: shutdown only
-    /// unblocks their I/O; closing happens on the worker's error path.
-    /// Latches cancellation first: anything this call acquires afterwards
-    /// fails closed instead of delivering input late. Helper connections are
-    /// pooled and shared between calls, so their shutdown is bound to this
-    /// call's transaction (shutdownForCall): a socket another call is
-    /// mid-request on is left alone. RFB clients are lease-exclusive, so a
-    /// tracked one belongs to this call and is shut down directly.
+    /// Cancel every tracked connection (best effort, idempotent). Safe to
+    /// call while the worker is still using them: cancellation latches
+    /// first, so anything this call acquires afterwards fails closed instead
+    /// of delivering input late. Helper connections are pooled and shared
+    /// between calls, so their shutdown is bound to this call's transaction
+    /// (shutdownForCall): a socket another call is mid-request on is left
+    /// alone. RFB clients are lease-exclusive; requestCancel stops new
+    /// normal input immediately while a stateful worker keeps a bounded,
+    /// release-only cleanup window on its still-framed socket before the
+    /// stream is retired. Non-stateful RFB work is shut down directly.
     pub fn shutdownAll(self: *CallCancel) void {
         self.cancelled.store(true, .release);
         self.mutex.lock();
         defer self.mutex.unlock();
         for (self.helpers.items) |c| c.shutdownForCall(@ptrCast(self));
-        for (self.rfbs.items) |c| c.shutdown();
+        for (self.rfbs.items) |c| c.requestCancel();
     }
 
     /// Release every pool lease this call took and free the record. Called
@@ -167,7 +168,9 @@ const RfbKeyTracker = struct {
             };
         }
         self.down_count = 0;
-        if (!all_ok) self.client.retire();
+        // A latched cancellation retires the stream even after successful
+        // releases so the cancelled generation is never handed out again.
+        if (!all_ok or self.client.isCancelRequested()) self.client.retire();
         return all_ok;
     }
 };
@@ -181,6 +184,7 @@ fn rfbPointerReleaseCleanup(client: *rfb_client.Client, x: u16, y: u16) bool {
         client.retire();
         return false;
     };
+    if (client.isCancelRequested()) client.retire();
     return true;
 }
 
@@ -1513,6 +1517,8 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         if (deadlineRemainingNs(deadline) <= rfb_click_pacing_ns or callCancelled()) {
             return errorTextContent(allocator, "ERROR: click was not sent because the tool deadline expired or the call was cancelled after RFB acquisition. No action was taken.");
         }
+        client.beginStatefulInput();
+        defer client.endStatefulInput();
         client.sendPointerEvent(x, y, button_mask) catch |err| {
             if (err == error.Timeout) {
                 return errorTextContent(allocator, "ERROR: click was not sent because the tool deadline expired while writing. No action was taken.");
@@ -1744,6 +1750,8 @@ fn toolTypeText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
             }
         }
 
+        client.beginStatefulInput();
+        defer client.endStatefulInput();
         var tracker = RfbKeyTracker{ .client = client };
         var typed_chars: usize = 0;
         var i: usize = 0;
@@ -1762,7 +1770,7 @@ fn toolTypeText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
             if (rfbPreInputExpired(deadline)) {
                 const msg = try std.fmt.allocPrint(
                     allocator,
-                    "ERROR: typed {d} of {d} characters before the tool deadline expired or too little time remained; {d} characters remain unsent. No key is held; not replaying over RFB.",
+                    "ERROR: typed {d} of {d} characters before the tool deadline expired, the call was cancelled, or too little time remained; {d} characters remain unsent. No key is held; not replaying over RFB.",
                     .{ typed_chars, total_chars, total_chars - typed_chars },
                 );
                 defer allocator.free(msg);
@@ -1794,9 +1802,10 @@ fn toolTypeText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
                 const cleanup_ok = tracker.cleanup();
                 if (cleanup_ok) {
                     typed_chars += 1;
+                    if (typed_chars == total_chars) return textContent(allocator, "Text typed");
                     const msg = try std.fmt.allocPrint(
                         allocator,
-                        "ERROR: typed {d} of {d} characters before the tool deadline expired; the last key release completed in cleanup and {d} characters remain unsent. Not replaying over RFB.",
+                        "ERROR: typed {d} of {d} characters before the tool deadline expired or the call was cancelled; the last key release completed in cleanup and {d} characters remain unsent. Not replaying over RFB.",
                         .{ typed_chars, total_chars, total_chars - typed_chars },
                     );
                     defer allocator.free(msg);
@@ -1899,9 +1908,11 @@ fn toolKeyPress(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
             return errorTextContent(allocator, msg);
         };
         if (rfbPreInputExpired(deadline)) {
-            return errorTextContent(allocator, "ERROR: key press was not sent because the tool deadline expired or too little time remained before starting RFB input. No keys were pressed.");
+            return errorTextContent(allocator, "ERROR: key press was not sent because the tool deadline expired, the call was cancelled, or too little time remained before starting RFB input. No keys were pressed.");
         }
 
+        client.beginStatefulInput();
+        defer client.endStatefulInput();
         var tracker = RfbKeyTracker{ .client = client };
         var pressed_mods: usize = 0;
         for (modifiers[0..mod_count]) |mod| {
@@ -1909,7 +1920,7 @@ fn toolKeyPress(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
                 const cleanup_ok = tracker.cleanup();
                 const msg = try std.fmt.allocPrint(
                     allocator,
-                    "ERROR: key press incomplete: {d} of {d} modifiers were pressed and the main key was not sent because the tool deadline expired or too little time remained. {s} Not replaying over RFB.",
+                    "ERROR: key press incomplete: {d} of {d} modifiers were pressed and the main key was not sent because the tool deadline expired, the call was cancelled, or too little time remained. {s} Not replaying over RFB.",
                     .{ pressed_mods, mod_count, if (cleanup_ok) "Outstanding modifiers were released in cleanup." else "Cleanup release failed; the RFB stream was retired and a modifier may remain held." },
                 );
                 defer allocator.free(msg);
@@ -1943,7 +1954,7 @@ fn toolKeyPress(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
             const cleanup_ok = tracker.cleanup();
             const msg = try std.fmt.allocPrint(
                 allocator,
-                "ERROR: key press incomplete: {d} of {d} modifiers were pressed and the main key was not sent because the tool deadline expired or too little time remained. {s} Not replaying over RFB.",
+                "ERROR: key press incomplete: {d} of {d} modifiers were pressed and the main key was not sent because the tool deadline expired, the call was cancelled, or too little time remained. {s} Not replaying over RFB.",
                 .{ pressed_mods, mod_count, if (cleanup_ok) "Outstanding modifiers were released in cleanup." else "Cleanup release failed; the RFB stream was retired and a modifier may remain held." },
             );
             defer allocator.free(msg);
@@ -2127,7 +2138,7 @@ fn toolDrag(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
             return errorTextContent(allocator, msg);
         };
         if (rfbPreInputExpired(deadline)) {
-            return errorTextContent(allocator, "ERROR: drag was not sent because the tool deadline expired or too little time remained before starting RFB input. No pointer input was sent.");
+            return errorTextContent(allocator, "ERROR: drag was not sent because the tool deadline expired, the call was cancelled, or too little time remained before starting RFB input. No pointer input was sent.");
         }
 
         client.sendPointerEvent(x1, y1, 0) catch |err| {
@@ -2140,9 +2151,11 @@ fn toolDrag(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         std.Thread.sleep(50 * std.time.ns_per_ms);
 
         if (rfbPreInputExpired(deadline)) {
-            return errorTextContent(allocator, "ERROR: drag did not start because the pointer was positioned at the start point but the tool deadline expired or too little time remained before the button press. No button was pressed.");
+            return errorTextContent(allocator, "ERROR: drag did not start because the pointer was positioned at the start point but the tool deadline expired, the call was cancelled, or too little time remained before the button press. No button was pressed.");
         }
 
+        client.beginStatefulInput();
+        defer client.endStatefulInput();
         client.sendPointerEvent(x1, y1, 1) catch |err| {
             if (err == error.Timeout or err == error.OperationAborted) {
                 return errorTextContent(allocator, "ERROR: drag did not start because the tool deadline expired or the call was cancelled before the button press. No button was pressed.");
@@ -2161,7 +2174,7 @@ fn toolDrag(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
                 const released = rfbPointerReleaseCleanup(client, last_x, last_y);
                 const msg = try std.fmt.allocPrint(
                     allocator,
-                    "ERROR: drag button was pressed at ({d},{d}) and moved {d} steps to ({d},{d}) before the tool deadline expired or too little time remained; remaining path was not sent. {s} Not replaying over RFB. Verify before retrying.",
+                    "ERROR: drag button was pressed at ({d},{d}) and moved {d} steps to ({d},{d}) before the tool deadline expired, the call was cancelled, or too little time remained; remaining path was not sent. {s} Not replaying over RFB. Verify before retrying.",
                     .{ x1, y1, moved_steps, last_x, last_y, if (released) "The button release was sent at the last position in cleanup." else "Cleanup button release failed; the RFB stream was retired and the button may remain held." },
                 );
                 defer allocator.free(msg);
@@ -2201,7 +2214,7 @@ fn toolDrag(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
             const released = rfbPointerReleaseCleanup(client, last_x, last_y);
             const msg = try std.fmt.allocPrint(
                 allocator,
-                "ERROR: drag button was pressed and moved {d} steps to ({d},{d}) before the tool deadline expired or too little time remained; the final move to ({d},{d}) was not sent. {s} Not replaying over RFB. Verify before retrying.",
+                "ERROR: drag button was pressed and moved {d} steps to ({d},{d}) before the tool deadline expired, the call was cancelled, or too little time remained; the final move to ({d},{d}) was not sent. {s} Not replaying over RFB. Verify before retrying.",
                 .{
                     moved_steps,
                     last_x,
@@ -2437,6 +2450,8 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         // Completed notches are preserved on write failure/cancellation; a
         // failed press/release leaves that notch's outcome unknown rather
         // than calling it unsent.
+        client.beginStatefulInput();
+        defer client.endStatefulInput();
         var rfb_sent: usize = 0;
         for (0..notches) |i| {
             if (deadlineRemainingNs(deadline) <= rfb_wheel_pacing_ns or callCancelled()) {
@@ -2611,9 +2626,11 @@ fn toolPasteText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue
     std.Thread.sleep(300 * std.time.ns_per_ms);
 
     if (rfbPreInputExpired(deadline)) {
-        return errorTextContent(allocator, "ERROR: the clipboard was updated, but Ctrl+V was not sent because the tool deadline expired or too little time remained before starting key input. No key input was submitted.");
+        return errorTextContent(allocator, "ERROR: the clipboard was updated, but Ctrl+V was not sent because the tool deadline expired, the call was cancelled, or too little time remained before starting key input. No key input was submitted.");
     }
 
+    client.beginStatefulInput();
+    defer client.endStatefulInput();
     var tracker = RfbKeyTracker{ .client = client };
     tracker.press(0xFFE3) catch |err| { // Control_L down
         if (err == error.Timeout or err == error.OperationAborted) {
@@ -2628,7 +2645,7 @@ fn toolPasteText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue
         const cleanup_ok = tracker.cleanup();
         const msg = try std.fmt.allocPrint(
             allocator,
-            "ERROR: the clipboard was updated; Control_L down was sent, but V down was not sent because the tool deadline expired or too little time remained. {s} Not replaying over RFB. Verify the result before retrying.",
+            "ERROR: the clipboard was updated; Control_L down was sent, but V down was not sent because the tool deadline expired, the call was cancelled, or too little time remained. {s} Not replaying over RFB. Verify the result before retrying.",
             .{if (cleanup_ok) "The outstanding Control_L release was sent in cleanup." else "Cleanup release failed; the RFB stream was retired and Control_L may remain held."},
         );
         defer allocator.free(msg);
@@ -4780,19 +4797,44 @@ const RfbNotchDropFixture = struct {
 const RfbCallBlockHook = struct {
     var block_at: u32 = 0;
     var block_count: u32 = 0;
+    var cancel_at: u32 = 0;
+    var cancel_count: u32 = 0;
+    var cancel: ?*CallCancel = null;
     var calls: u32 = 0;
     var entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var cancel_hits: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 
     fn reset(at: u32, count: u32) void {
         block_at = at;
         block_count = count;
+        cancel_at = 0;
+        cancel_count = 0;
+        cancel = null;
         calls = 0;
         entered.store(false, .release);
+        cancel_hits.store(0, .release);
+    }
+
+    fn resetCancel(cancel_ptr: *CallCancel, at: u32, count: u32, block: u32, block_n: u32) void {
+        block_at = block;
+        block_count = block_n;
+        cancel_at = at;
+        cancel_count = count;
+        cancel = cancel_ptr;
+        calls = 0;
+        entered.store(false, .release);
+        cancel_hits.store(0, .release);
     }
 
     fn hook(fd: std.posix.fd_t, events: i16, deadline_ns: u64) io_deadline.WaitError!void {
         calls += 1;
-        if (calls >= block_at and calls < block_at + block_count) {
+        if (cancel) |c| {
+            if (cancel_count > 0 and calls >= cancel_at and calls < cancel_at + cancel_count) {
+                _ = cancel_hits.fetchAdd(1, .release);
+                c.shutdownAll();
+            }
+        }
+        if (block_count > 0 and calls >= block_at and calls < block_at + block_count) {
             entered.store(true, .release);
             while (monotonic.nowNs() < deadline_ns) std.Thread.sleep(1 * std.time.ns_per_ms);
             return;
@@ -4835,7 +4877,9 @@ const RfbPointerRecordFixture = struct {
     cancel: ?*CallCancel = null,
     cancel_after_first_click: bool = false,
     arm_ready_hook_on_press: bool = false,
-    masks: [8]u8 = [_]u8{0} ** 8,
+    masks: [16]u8 = [_]u8{0} ** 16,
+    xs: [16]u16 = [_]u16{0} ** 16,
+    ys: [16]u16 = [_]u16{0} ** 16,
     mask_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     fn init() !RfbPointerRecordFixture {
@@ -4892,8 +4936,14 @@ const RfbPointerRecordFixture = struct {
                 if (plen < need) break;
                 if (typ == 5) {
                     const mask = buf[1];
+                    const px = std.mem.readInt(u16, buf[2..4], .big);
+                    const py = std.mem.readInt(u16, buf[4..6], .big);
                     const idx = self.mask_count.load(.monotonic);
-                    if (idx < self.masks.len) self.masks[idx] = mask;
+                    if (idx < self.masks.len) {
+                        self.masks[idx] = mask;
+                        self.xs[idx] = px;
+                        self.ys[idx] = py;
+                    }
                     _ = self.mask_count.fetchAdd(1, .release);
                     if (mask != 0) {
                         if (!pressed and self.arm_ready_hook_on_press) {
@@ -8249,6 +8299,422 @@ test "RFB paste failed cleanup retires stream and next call gets fresh connectio
     try std.testing.expectEqualSlices(u8, expected1, fixture.wire[0][0..expected1.len]);
     const expected2 = "\x06\x00\x00\x00\x00\x00\x00\x02ok\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x01\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\xff\xe3";
     try std.testing.expectEqualSlices(u8, expected2, fixture.wire[1][0..expected2.len]);
+}
+
+test "RFB paste hard cancel after Control down releases Control and retires generation" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var fixture = try RfbTwoClipboardFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    var c1 = CallCancel{};
+    var c2 = CallCancel{};
+    var c1_live = false;
+    var c2_live = false;
+    const pools_live = true;
+    defer {
+        beginCallTracking(null);
+        if (c2_live) c2.deinit();
+        if (c1_live) c1.deinit();
+        if (pools_live) {
+            h_pool.deinit();
+            pool.deinit();
+            connections = null;
+            helper_connections = null;
+            global_registry = null;
+        }
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    const client1 = try pool.getOrConnect(ep);
+    try std.testing.expect(client1.connected.load(.acquire));
+
+    c1.deadline_ns = monotonic.nowNs() + 600 * std.time.ns_per_ms;
+    beginCallTracking(&c1);
+    c1_live = true;
+    RfbCallBlockHook.resetCancel(&c1, 4, 1, 0, 0);
+    io_deadline.test_wait_hook = RfbCallBlockHook.hook;
+    defer {
+        io_deadline.test_wait_hook = null;
+        RfbCallBlockHook.reset(0, 0);
+    }
+
+    const r1 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"xyz\"}"));
+    const text1 = resultText(r1);
+    try std.testing.expect(r1.object.get("isError") != null and r1.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "clipboard was updated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "V down was not sent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "released in cleanup") != null);
+    try std.testing.expectEqual(@as(u32, 1), RfbCallBlockHook.cancel_hits.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 5), RfbCallBlockHook.calls);
+    try std.testing.expect(!client1.connected.load(.acquire));
+    try std.testing.expect(client1.shut_down.load(.acquire));
+    try std.testing.expect(client1.torn_down);
+
+    var waited: usize = 0;
+    while (fixture.progress[0].load(.acquire) < 27 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[0].load(.acquire) >= 27);
+    const expected1 = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x00\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected1, fixture.wire[0][0..expected1.len]);
+
+    io_deadline.test_wait_hook = null;
+    RfbCallBlockHook.reset(0, 0);
+    beginCallTracking(null);
+    c1.deinit();
+    c1_live = false;
+
+    c2.deadline_ns = monotonic.nowNs() + std.time.ns_per_s;
+    beginCallTracking(&c2);
+    c2_live = true;
+    const r2 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"ok\"}"));
+    try std.testing.expectEqualStrings("Text pasted", resultText(r2));
+    beginCallTracking(null);
+    c2.deinit();
+    c2_live = false;
+
+    waited = 0;
+    while (fixture.progress[1].load(.acquire) < 42 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[1].load(.acquire) >= 42);
+    try std.testing.expectEqual(@as(u32, 2), fixture.accepted.load(.acquire));
+    const expected2 = "\x06\x00\x00\x00\x00\x00\x00\x02ok\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x01\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected2, fixture.wire[1][0..expected2.len]);
+}
+
+test "RFB paste hard cancel failed cleanup retires stream and next call gets fresh connection" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var fixture = try RfbTwoClipboardFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    var c1 = CallCancel{};
+    var c2 = CallCancel{};
+    var c1_live = false;
+    var c2_live = false;
+    const pools_live = true;
+    defer {
+        beginCallTracking(null);
+        if (c2_live) c2.deinit();
+        if (c1_live) c1.deinit();
+        if (pools_live) {
+            h_pool.deinit();
+            pool.deinit();
+            connections = null;
+            helper_connections = null;
+            global_registry = null;
+        }
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    const client1 = try pool.getOrConnect(ep);
+    try std.testing.expect(client1.connected.load(.acquire));
+
+    c1.deadline_ns = monotonic.nowNs() + 600 * std.time.ns_per_ms;
+    beginCallTracking(&c1);
+    c1_live = true;
+    RfbCallBlockHook.resetCancel(&c1, 4, 1, 5, 1);
+    io_deadline.test_wait_hook = RfbCallBlockHook.hook;
+    defer {
+        io_deadline.test_wait_hook = null;
+        RfbCallBlockHook.reset(0, 0);
+    }
+
+    const r1 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"xyz\"}"));
+    const text1 = resultText(r1);
+    try std.testing.expect(r1.object.get("isError") != null and r1.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "clipboard was updated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "V down was not sent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "Cleanup release failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "keys may remain held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "RFB stream was retired") != null);
+    try std.testing.expectEqual(@as(u32, 1), RfbCallBlockHook.cancel_hits.load(.acquire));
+    try std.testing.expect(RfbCallBlockHook.entered.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 5), RfbCallBlockHook.calls);
+    try std.testing.expect(!client1.connected.load(.acquire));
+    try std.testing.expect(client1.shut_down.load(.acquire));
+    try std.testing.expect(client1.torn_down);
+
+    var waited: usize = 0;
+    while (fixture.progress[0].load(.acquire) < 19 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[0].load(.acquire) >= 19);
+    const expected1 = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected1, fixture.wire[0][0..expected1.len]);
+
+    io_deadline.test_wait_hook = null;
+    RfbCallBlockHook.reset(0, 0);
+    beginCallTracking(null);
+    c1.deinit();
+    c1_live = false;
+
+    c2.deadline_ns = monotonic.nowNs() + std.time.ns_per_s;
+    beginCallTracking(&c2);
+    c2_live = true;
+    const r2 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"ok\"}"));
+    try std.testing.expectEqualStrings("Text pasted", resultText(r2));
+    beginCallTracking(null);
+    c2.deinit();
+    c2_live = false;
+
+    waited = 0;
+    while (fixture.progress[1].load(.acquire) < 42 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[1].load(.acquire) >= 42);
+    try std.testing.expectEqual(@as(u32, 2), fixture.accepted.load(.acquire));
+    const expected2 = "\x06\x00\x00\x00\x00\x00\x00\x02ok\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x01\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected2, fixture.wire[1][0..expected2.len]);
+}
+
+test "RFB type final release via cleanup reports completed text" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var fixture = try RfbTwoClipboardFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    var cancel = CallCancel{};
+    var cancel_live = false;
+    const pools_live = true;
+    defer {
+        beginCallTracking(null);
+        if (cancel_live) cancel.deinit();
+        if (pools_live) {
+            h_pool.deinit();
+            pool.deinit();
+            connections = null;
+            helper_connections = null;
+            global_registry = null;
+        }
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    const client = try pool.getOrConnect(ep);
+    try std.testing.expect(client.connected.load(.acquire));
+
+    cancel.deadline_ns = monotonic.nowNs() + 600 * std.time.ns_per_ms;
+    beginCallTracking(&cancel);
+    cancel_live = true;
+    RfbCallBlockHook.reset(2, 1);
+    io_deadline.test_wait_hook = RfbCallBlockHook.hook;
+    defer {
+        io_deadline.test_wait_hook = null;
+        RfbCallBlockHook.reset(0, 0);
+    }
+
+    const r = try toolTypeText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"a\"}"));
+    try std.testing.expect(r.object.get("isError") == null);
+    try std.testing.expectEqualStrings("Text typed", resultText(r));
+    try std.testing.expectEqual(@as(u32, 3), RfbCallBlockHook.calls);
+    try std.testing.expect(RfbCallBlockHook.entered.load(.acquire));
+    try std.testing.expect(client.connected.load(.acquire));
+    try std.testing.expect(!client.torn_down);
+
+    var waited: usize = 0;
+    while (fixture.progress[0].load(.acquire) < 16 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[0].load(.acquire) >= 16);
+    const expected = "\x04\x01\x00\x00\x00\x00\x00a\x04\x00\x00\x00\x00\x00\x00a";
+    try std.testing.expectEqualSlices(u8, expected, fixture.wire[0][0..expected.len]);
+}
+
+test "RFB drag hard cancel after button down releases at last position and retires" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var cancel = CallCancel{};
+    beginCallTracking(&cancel);
+    RfbCallBlockHook.resetCancel(&cancel, 3, 1, 0, 0);
+    io_deadline.test_wait_hook = RfbCallBlockHook.hook;
+
+    var fixture = try RfbPointerRecordFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        beginCallTracking(null);
+        io_deadline.test_wait_hook = null;
+        RfbCallBlockHook.reset(0, 0);
+        cancel.deinit();
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    const client = try pool.getOrConnect(ep);
+    try std.testing.expect(client.connected.load(.acquire));
+    cancel.deadline_ns = monotonic.nowNs() + 800 * std.time.ns_per_ms;
+
+    const r = try toolDrag(arena.allocator(), try testArgs(arena.allocator(), "{\"x1\":10,\"y1\":20,\"x2\":100,\"y2\":60}"));
+    const text = resultText(r);
+    try std.testing.expect(r.object.get("isError") != null and r.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, text, "drag moved 0 steps to (10,20)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "button release was sent at the last position in cleanup") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Not replaying over RFB") != null);
+    try std.testing.expectEqual(@as(u32, 1), RfbCallBlockHook.cancel_hits.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 4), RfbCallBlockHook.calls);
+    try std.testing.expect(!client.connected.load(.acquire));
+    try std.testing.expect(client.shut_down.load(.acquire));
+    try std.testing.expect(client.torn_down);
+
+    var waited: usize = 0;
+    while (fixture.mask_count.load(.acquire) < 3 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(u32, 3), fixture.mask_count.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 0), fixture.masks[0]);
+    try std.testing.expectEqual(@as(u8, 1), fixture.masks[1]);
+    try std.testing.expectEqual(@as(u8, 0), fixture.masks[2]);
+    for (0..3) |i| {
+        try std.testing.expectEqual(@as(u16, 10), fixture.xs[i]);
+        try std.testing.expectEqual(@as(u16, 20), fixture.ys[i]);
+    }
+}
+
+test "RFB drag hard cancel failed cleanup retires stream with button possibly held" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var cancel = CallCancel{};
+    beginCallTracking(&cancel);
+    RfbCallBlockHook.resetCancel(&cancel, 3, 1, 4, 1);
+    io_deadline.test_wait_hook = RfbCallBlockHook.hook;
+
+    var fixture = try RfbPointerRecordFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        beginCallTracking(null);
+        io_deadline.test_wait_hook = null;
+        RfbCallBlockHook.reset(0, 0);
+        cancel.deinit();
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    const client = try pool.getOrConnect(ep);
+    try std.testing.expect(client.connected.load(.acquire));
+    cancel.deadline_ns = monotonic.nowNs() + 800 * std.time.ns_per_ms;
+
+    const r = try toolDrag(arena.allocator(), try testArgs(arena.allocator(), "{\"x1\":10,\"y1\":20,\"x2\":100,\"y2\":60}"));
+    const text = resultText(r);
+    try std.testing.expect(r.object.get("isError") != null and r.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, text, "drag moved 0 steps to (10,20)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Cleanup button release failed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "button may remain held") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "RFB stream was retired") != null);
+    try std.testing.expectEqual(@as(u32, 1), RfbCallBlockHook.cancel_hits.load(.acquire));
+    try std.testing.expect(RfbCallBlockHook.entered.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 4), RfbCallBlockHook.calls);
+    try std.testing.expect(!client.connected.load(.acquire));
+    try std.testing.expect(client.shut_down.load(.acquire));
+    try std.testing.expect(client.torn_down);
+
+    var waited: usize = 0;
+    while (fixture.mask_count.load(.acquire) < 2 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(u32, 2), fixture.mask_count.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 0), fixture.masks[0]);
+    try std.testing.expectEqual(@as(u8, 1), fixture.masks[1]);
 }
 
 test "cursor-specific screenshot rejection retries raw on all capture consumers" {

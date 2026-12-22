@@ -221,6 +221,16 @@ pub const Client = struct {
     /// ready (markReady refuses), so a cancelled call can never leave a
     /// healthy-looking client with a dead socket.
     shut_down: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Latched when the owning call is hard-cancelled. Normal input writes
+    /// are refused immediately; a worker inside a stateful input scope keeps
+    /// a bounded, release-only cleanup window on the still-framed socket.
+    cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Coordinates cancellation and force shutdown with the stateful input
+    /// owner so a held key/button can be released before teardown and no
+    /// new input or lease reuse can race that cleanup.
+    state_mutex: std.Thread.Mutex = .{},
+    stateful_input_active: bool = false,
+    force_shutdown_pending: bool = false,
     /// Set by disconnect(); makes it idempotent. Callers can reach
     /// disconnect more than once (pool eviction of a client that dropped
     /// mid-stream, error paths, test teardown) and the stream close is not
@@ -456,13 +466,75 @@ pub const Client = struct {
         self.connected.store(false, .release);
     }
 
+    /// Request cancellation from the call owner: latch new normal input off
+    /// immediately and mark the connection non-reusable. Outside a stateful
+    /// input scope, force the socket down to unblock pending I/O. During a
+    /// stateful scope, keep the write side intact for bounded release-only
+    /// cleanup and wake a blocked reader; the scope owner retires the stream
+    /// when cleanup completes (or fails).
+    pub fn requestCancel(self: *Client) void {
+        self.cancel_requested.store(true, .release);
+        self.connected.store(false, .release);
+        self.state_mutex.lock();
+        const stateful = self.stateful_input_active;
+        if (stateful) self.force_shutdown_pending = true;
+        self.state_mutex.unlock();
+        if (stateful) {
+            self.stream_mutex.lock();
+            defer self.stream_mutex.unlock();
+            if (!self.torn_down) {
+                if (self.stream) |s| std.posix.shutdown(s.handle, .recv) catch {};
+            }
+            return;
+        }
+        self.forceShutdownNow();
+    }
+
+    /// Mark the start of a scope that may leave state (held keys/buttons) on
+    /// the target until its matching endStatefulInput. Cancellation defers
+    /// force shutdown during this scope so cleanup releases can be written.
+    pub fn beginStatefulInput(self: *Client) void {
+        self.state_mutex.lock();
+        self.stateful_input_active = true;
+        self.state_mutex.unlock();
+    }
+
+    /// End the stateful input scope. If cancellation or a force shutdown is
+    /// pending, retire the stream now that cleanup has finished; otherwise
+    /// leave the healthy connection reusable.
+    pub fn endStatefulInput(self: *Client) void {
+        self.state_mutex.lock();
+        self.stateful_input_active = false;
+        const teardown = self.force_shutdown_pending or self.cancel_requested.load(.acquire);
+        self.force_shutdown_pending = false;
+        self.state_mutex.unlock();
+        if (teardown) self.retire();
+    }
+
+    pub fn isCancelRequested(self: *const Client) bool {
+        return self.cancel_requested.load(.acquire);
+    }
+
     /// Shut the socket down in both directions without tearing down client
     /// state. This unblocks a thread stuck in a stream read (and a pending
     /// send) so a cancelled call can unwind; the connection is marked
     /// disconnected so the pool replaces it on the next call instead of
     /// handing out the dead socket. Serialized against disconnect's close
-    /// under stream_mutex.
+    /// under stream_mutex. During a stateful input scope the shutdown is
+    /// deferred to the cleanup owner instead of tearing a healthy framed
+    /// stream down mid-release.
     pub fn shutdown(self: *Client) void {
+        self.state_mutex.lock();
+        if (self.stateful_input_active) {
+            self.force_shutdown_pending = true;
+            self.state_mutex.unlock();
+            return;
+        }
+        self.state_mutex.unlock();
+        self.forceShutdownNow();
+    }
+
+    fn forceShutdownNow(self: *Client) void {
         self.stream_mutex.lock();
         defer self.stream_mutex.unlock();
         if (self.torn_down) return;
@@ -502,12 +574,15 @@ pub const Client = struct {
         }
     }
 
+    const WriteMode = enum { normal, cleanup };
+
     const MessageWriter = struct {
         client: *Client,
+        mode: WriteMode = .normal,
         wrote_any: bool = false,
 
         fn push(self: *MessageWriter, data: []const u8) ClientError!void {
-            self.client.writePiece(data, &self.wrote_any) catch |err| {
+            self.client.writePiece(data, &self.wrote_any, self.mode) catch |err| {
                 if (self.wrote_any or err == error.Disconnected or err == error.ConnectionFailed) {
                     self.client.retire();
                     return if (self.wrote_any) error.Disconnected else err;
@@ -517,16 +592,23 @@ pub const Client = struct {
         }
     };
 
-    fn writePiece(self: *Client, data: []const u8, wrote_any: *bool) ClientError!void {
-        if (data.len == 0) return;
+    fn checkWriteAllowed(self: *const Client, mode: WriteMode, wrote_any: *const bool) ClientError!void {
         if (self.torn_down) return error.Disconnected;
-        if (self.shut_down.load(.acquire)) {
+        if (self.shut_down.load(.acquire) or
+            (mode == .normal and self.cancel_requested.load(.acquire)))
+        {
             return if (wrote_any.*) error.Disconnected else error.OperationAborted;
         }
+    }
+
+    fn writePiece(self: *Client, data: []const u8, wrote_any: *bool, mode: WriteMode) ClientError!void {
+        if (data.len == 0) return;
+        try self.checkWriteAllowed(mode, wrote_any);
         const s = self.stream orelse return error.Disconnected;
         if (self.read_deadline_ns == 0) {
             var off: usize = 0;
             while (off < data.len) {
+                try self.checkWriteAllowed(mode, wrote_any);
                 const n = s.write(data[off..]) catch {
                     self.connected.store(false, .release);
                     return error.Disconnected;
@@ -542,9 +624,7 @@ pub const Client = struct {
         }
         var off: usize = 0;
         while (off < data.len) {
-            if (self.shut_down.load(.acquire)) {
-                return if (wrote_any.*) error.Disconnected else error.OperationAborted;
-            }
+            try self.checkWriteAllowed(mode, wrote_any);
             if (monotonic.nowNs() >= self.read_deadline_ns) {
                 return if (wrote_any.*) error.Disconnected else error.Timeout;
             }
@@ -552,9 +632,7 @@ pub const Client = struct {
                 return if (wrote_any.*) error.Disconnected else error.Timeout;
             };
             // Recheck after readiness and immediately before every send.
-            if (self.shut_down.load(.acquire)) {
-                return if (wrote_any.*) error.Disconnected else error.OperationAborted;
-            }
+            try self.checkWriteAllowed(mode, wrote_any);
             if (monotonic.nowNs() >= self.read_deadline_ns) {
                 return if (wrote_any.*) error.Disconnected else error.Timeout;
             }
@@ -573,6 +651,11 @@ pub const Client = struct {
 
     fn writeAll(self: *Client, data: []const u8) ClientError!void {
         var writer = MessageWriter{ .client = self };
+        try writer.push(data);
+    }
+
+    fn writeAllCleanup(self: *Client, data: []const u8) ClientError!void {
+        var writer = MessageWriter{ .client = self, .mode = .cleanup };
         try writer.push(data);
     }
 
@@ -1056,52 +1139,61 @@ pub const Client = struct {
 
     /// Send a key event
     pub fn sendKeyEvent(self: *Client, keysym: u32, down: bool) ClientError!void {
+        try self.sendKeyEventMode(keysym, down, .normal);
+    }
+
+    fn sendKeyEventMode(self: *Client, keysym: u32, down: bool, mode: WriteMode) ClientError!void {
         var msg: [8]u8 = undefined;
         msg[0] = @intFromEnum(protocol.ClientMessageType.key_event);
         msg[1] = if (down) 1 else 0;
         msg[2] = 0; // padding
         msg[3] = 0; // padding
         std.mem.writeInt(u32, msg[4..8], keysym, .big);
-        try self.writeAll(&msg);
+        if (mode == .cleanup) {
+            try self.writeAllCleanup(&msg);
+        } else {
+            try self.writeAll(&msg);
+        }
     }
 
     pub const release_cleanup_grace_ns: u64 = 100 * std.time.ns_per_ms;
 
     /// Send the button-up release for a press already accepted on the wire,
     /// with a separately bounded cleanup grace even if the tool deadline has
-    /// expired. Does not extend the caller's budget for new input.
+    /// expired or the call was hard-cancelled. Does not extend the caller's
+    /// budget for new input.
     pub fn sendPointerReleaseCleanup(self: *Client, x: u16, y: u16) ClientError!void {
         const saved = self.read_deadline_ns;
-        if (saved == 0) {
-            try self.sendPointerEvent(x, y, 0);
-            return;
-        }
         self.read_deadline_ns = monotonic.nowNs() + release_cleanup_grace_ns;
         defer self.read_deadline_ns = saved;
-        try self.sendPointerEvent(x, y, 0);
+        try self.sendPointerEventMode(x, y, 0, .cleanup);
     }
 
     /// Send a key-up release for a key-down already accepted on the wire,
     /// with the same separately bounded cleanup grace as pointer release.
     pub fn sendKeyReleaseCleanup(self: *Client, keysym: u32) ClientError!void {
         const saved = self.read_deadline_ns;
-        if (saved == 0) {
-            try self.sendKeyEvent(keysym, false);
-            return;
-        }
         self.read_deadline_ns = monotonic.nowNs() + release_cleanup_grace_ns;
         defer self.read_deadline_ns = saved;
-        try self.sendKeyEvent(keysym, false);
+        try self.sendKeyEventMode(keysym, false, .cleanup);
     }
 
     /// Send a pointer (mouse) event
     pub fn sendPointerEvent(self: *Client, x: u16, y: u16, button_mask: u8) ClientError!void {
+        try self.sendPointerEventMode(x, y, button_mask, .normal);
+    }
+
+    fn sendPointerEventMode(self: *Client, x: u16, y: u16, button_mask: u8, mode: WriteMode) ClientError!void {
         var msg: [6]u8 = undefined;
         msg[0] = @intFromEnum(protocol.ClientMessageType.pointer_event);
         msg[1] = button_mask;
         std.mem.writeInt(u16, msg[2..4], x, .big);
         std.mem.writeInt(u16, msg[4..6], y, .big);
-        try self.writeAll(&msg);
+        if (mode == .cleanup) {
+            try self.writeAllCleanup(&msg);
+        } else {
+            try self.writeAll(&msg);
+        }
         // The estimate is recorded only after the command reached the
         // server; a failed write must not leave a position behind. Cursor
         // encoding negotiation happens on the capture path, never on the
