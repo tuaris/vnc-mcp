@@ -108,12 +108,15 @@ pub fn getAddressListDeadline(
     deadline_ns: u64,
 ) !*std.net.AddressList {
     if (deadline_ns == 0) return std.net.getAddressList(allocator, host, port);
-    if (shutting_down.load(.acquire)) return error.ResolutionTimeout;
-    if (monotonic.nowNs() >= deadline_ns) return error.ResolutionTimeout;
-    while (!tryAcquireWorkerSlot()) {
+    while (true) {
         if (shutting_down.load(.acquire)) return error.ResolutionTimeout;
         if (monotonic.nowNs() >= deadline_ns) return error.ResolutionTimeout;
+        if (tryAcquireWorkerSlot()) break;
         std.Thread.sleep(2 * std.time.ns_per_ms);
+    }
+    if (monotonic.nowNs() >= deadline_ns) {
+        releaseWorkerSlot();
+        return error.ResolutionTimeout;
     }
 
     // The worker and its result use process-lifetime page_allocator; callers

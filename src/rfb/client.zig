@@ -502,51 +502,74 @@ pub const Client = struct {
         }
     }
 
-    fn writeAll(self: *Client, data: []const u8) ClientError!void {
+    const MessageWriter = struct {
+        client: *Client,
+        wrote_any: bool = false,
+
+        fn push(self: *MessageWriter, data: []const u8) ClientError!void {
+            self.client.writePiece(data, &self.wrote_any) catch |err| {
+                if (self.wrote_any or err == error.Disconnected or err == error.ConnectionFailed) {
+                    self.client.retire();
+                    return if (self.wrote_any) error.Disconnected else err;
+                }
+                return err;
+            };
+        }
+    };
+
+    fn writePiece(self: *Client, data: []const u8, wrote_any: *bool) ClientError!void {
+        if (data.len == 0) return;
         const s = self.stream orelse return error.Disconnected;
         if (self.read_deadline_ns == 0) {
-            s.writeAll(data) catch {
-                self.connected.store(false, .release);
-                return error.Disconnected;
-            };
+            var off: usize = 0;
+            while (off < data.len) {
+                const n = s.write(data[off..]) catch {
+                    self.connected.store(false, .release);
+                    return error.Disconnected;
+                };
+                if (n == 0) {
+                    self.connected.store(false, .release);
+                    return error.Disconnected;
+                }
+                wrote_any.* = true;
+                off += n;
+            }
             return;
         }
         var off: usize = 0;
         while (off < data.len) {
+            if (self.shut_down.load(.acquire)) {
+                return if (wrote_any.*) error.Disconnected else error.OperationAborted;
+            }
             if (monotonic.nowNs() >= self.read_deadline_ns) {
-                if (off == 0) return error.Timeout;
-                self.connected.store(false, .release);
-                return error.Disconnected;
+                return if (wrote_any.*) error.Disconnected else error.Timeout;
             }
             io_deadline.waitReady(s.handle, std.posix.POLL.OUT, self.read_deadline_ns) catch {
-                if (off == 0) return error.Timeout;
-                self.connected.store(false, .release);
-                return error.Disconnected;
+                return if (wrote_any.*) error.Disconnected else error.Timeout;
             };
             // Recheck after readiness and immediately before every send.
             if (self.shut_down.load(.acquire)) {
-                if (off == 0) return error.OperationAborted;
-                self.connected.store(false, .release);
-                return error.Disconnected;
+                return if (wrote_any.*) error.Disconnected else error.OperationAborted;
             }
             if (monotonic.nowNs() >= self.read_deadline_ns) {
-                if (off == 0) return error.Timeout;
+                return if (wrote_any.*) error.Disconnected else error.Timeout;
+            }
+            const n = std.posix.send(s.handle, data[off..], std.posix.MSG.DONTWAIT) catch {
                 self.connected.store(false, .release);
                 return error.Disconnected;
-            }
-            const n = std.posix.send(s.handle, data[off..], std.posix.MSG.DONTWAIT) catch |err| switch (err) {
-                error.WouldBlock => continue,
-                else => {
-                    self.connected.store(false, .release);
-                    return if (off == 0) error.ConnectionFailed else error.Disconnected;
-                },
             };
             if (n == 0) {
                 self.connected.store(false, .release);
                 return error.Disconnected;
             }
+            wrote_any.* = true;
             off += n;
         }
+    }
+
+    fn writeAll(self: *Client, data: []const u8) ClientError!void {
+        var writer = MessageWriter{ .client = self };
+        try writer.push(data);
     }
 
     fn handshake(self: *Client, password: ?[]const u8) ClientError!void {
@@ -726,16 +749,17 @@ pub const Client = struct {
     }
 
     fn setEncodings(self: *Client, enc_types: []const protocol.EncodingType) ClientError!void {
+        var writer = MessageWriter{ .client = self };
         var msg: [4]u8 = undefined;
         msg[0] = @intFromEnum(protocol.ClientMessageType.set_encodings);
         msg[1] = 0; // padding
         std.mem.writeInt(u16, msg[2..4], @intCast(enc_types.len), .big);
-        try self.writeAll(&msg);
+        try writer.push(&msg);
 
         for (enc_types) |et| {
             var enc_buf: [4]u8 = undefined;
             std.mem.writeInt(i32, &enc_buf, @intFromEnum(et), .big);
-            try self.writeAll(&enc_buf);
+            try writer.push(&enc_buf);
         }
     }
 
@@ -974,6 +998,7 @@ pub const Client = struct {
         //    all-black retry guard)
         // 2. Incremental requests to flush pending screen changes
         // 3. When no more data arrives within timeout, frame is current
+        if (self.pointerEstimate() != null) try self.enableCursorEncoding();
         _ = try self.syncSettledFrame();
 
         // Flush pending changes: request incremental updates until the
@@ -1061,22 +1086,22 @@ pub const Client = struct {
         std.mem.writeInt(u16, msg[4..6], y, .big);
         try self.writeAll(&msg);
         // The estimate is recorded only after the command reached the
-        // server; a failed write must not leave a position behind. With a
-        // position in hand, local placement is available and the cursor
-        // pseudo-encoding can be enabled.
+        // server; a failed write must not leave a position behind. Cursor
+        // encoding negotiation happens on the capture path, never on the
+        // input push/release path, so negotiation cannot make a delivered
+        // press look unsent.
         self.setPointerEstimate(x, y);
-        try self.enableCursorEncoding();
     }
 
     /// Request the cursor pseudo-encoding. Servers such as LibVNCServer stop
     /// drawing the cursor into Raw pixels once they see -239, so this is only
-    /// called once a position estimate exists (sendPointerEvent); before
+    /// called on the capture path once a position estimate exists; before
     /// that the server-rendered cursor stays in the Raw pixels and captures
     /// keep showing it. Idempotent per connection.
     pub fn enableCursorEncoding(self: *Client) ClientError!void {
         if (self.cursor_encoding_on) return;
-        self.cursor_encoding_on = true;
         try self.setEncodings(&[_]protocol.EncodingType{ .raw, .cursor });
+        self.cursor_encoding_on = true;
     }
 
     /// Record a pointer position established outside RFB, e.g. a successful
@@ -1105,14 +1130,15 @@ pub const Client = struct {
 
     /// Send clipboard text to remote (ClientCutText)
     pub fn sendClipboard(self: *Client, text: []const u8) ClientError!void {
+        var writer = MessageWriter{ .client = self };
         var header: [8]u8 = undefined;
         header[0] = @intFromEnum(protocol.ClientMessageType.client_cut_text);
         header[1] = 0; // padding
         header[2] = 0;
         header[3] = 0;
         std.mem.writeInt(u32, header[4..8], @intCast(text.len), .big);
-        try self.writeAll(&header);
-        try self.writeAll(text);
+        try writer.push(&header);
+        try writer.push(text);
     }
 };
 
@@ -1367,15 +1393,14 @@ test "cursor encoding enabled lazily, first capture keeps the server-rendered cu
     defer comp.deinit();
     try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &comp.getPixelRgb(3, 3));
 
-    // Commanding the pointer records the estimate and enables -239. The
-    // Raw-only initial negotiation is asserted by the handshake test;
-    // testConnect bypasses Client.connect, so the first client message on
-    // this socket is the pointer event followed by SetEncodings.
+    // Commanding the pointer records the estimate and sends only the
+    // PointerEvent; cursor negotiation is deferred to the capture path.
     try conn.client.sendPointerEvent(5, 5, 0);
     var pe_msg: [6]u8 = undefined;
     try readExactStream(conn.server, &pe_msg);
     try std.testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, pe_msg[2..4], .big));
     try std.testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, pe_msg[4..6], .big));
+    try conn.client.enableCursorEncoding();
     var enc_hdr: [4]u8 = undefined;
     try readExactStream(conn.server, &enc_hdr);
     try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, enc_hdr[2..4], .big));
@@ -1680,6 +1705,123 @@ test "client state transitions are cancellation-safe" {
         try std.testing.expect(!client.publishStream(p2.c));
         try std.testing.expect(!client.markReady());
     }
+}
+
+const ClientWaitGate = struct {
+    var block_at: u32 = 0;
+    var calls: u32 = 0;
+
+    fn reset(at: u32) void {
+        block_at = at;
+        calls = 0;
+    }
+
+    fn hook(fd: std.posix.fd_t, events: i16, deadline_ns: u64) io_deadline.WaitError!void {
+        calls += 1;
+        if (calls == block_at) {
+            while (monotonic.nowNs() < deadline_ns) std.Thread.sleep(1 * std.time.ns_per_ms);
+            return;
+        }
+        const saved = io_deadline.test_wait_hook;
+        io_deadline.test_wait_hook = null;
+        defer io_deadline.test_wait_hook = saved;
+        return io_deadline.waitReady(fd, events, deadline_ns);
+    }
+};
+
+fn readPeerAvailable(peer: std.net.Stream, out: []u8) usize {
+    var pfd = [_]std.posix.pollfd{.{
+        .fd = peer.handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    const rc = std.posix.poll(&pfd, 30) catch return 0;
+    if (rc == 0) return 0;
+    return peer.read(out) catch 0;
+}
+
+test "first click and wheel press readiness across expiry send nothing" {
+    const allocator = std.testing.allocator;
+    io_deadline.test_wait_hook = ClientWaitGate.hook;
+    defer io_deadline.test_wait_hook = null;
+    for ([_]u8{ 1, 8 }) |mask| {
+        var conn = try testConnect(allocator, 4, 2);
+        defer conn.deinit();
+        conn.client.connected.store(true, .release);
+        conn.client.setReadDeadline(monotonic.nowNs() + 80 * std.time.ns_per_ms);
+        ClientWaitGate.reset(1);
+        try std.testing.expectError(error.Timeout, conn.client.sendPointerEvent(10, 20, mask));
+        try std.testing.expectEqual(@as(u32, 1), ClientWaitGate.calls);
+        try std.testing.expect(conn.client.connected.load(.acquire));
+        var wire: [32]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 0), readPeerAvailable(conn.server, &wire));
+    }
+}
+
+test "first click and wheel press send only pointer events" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 4, 2);
+    defer conn.deinit();
+    conn.client.connected.store(true, .release);
+
+    var expected: [6]u8 = undefined;
+    expected[0] = 5;
+    expected[1] = 1;
+    std.mem.writeInt(u16, expected[2..4], 10, .big);
+    std.mem.writeInt(u16, expected[4..6], 20, .big);
+    try conn.client.sendPointerEvent(10, 20, 1);
+    var pe: [6]u8 = undefined;
+    try readExactStream(conn.server, &pe);
+    try std.testing.expectEqualSlices(u8, &expected, &pe);
+    var extra: [32]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), readPeerAvailable(conn.server, &extra));
+
+    expected[1] = 8;
+    try conn.client.sendPointerEvent(10, 20, 8);
+    try readExactStream(conn.server, &pe);
+    try std.testing.expectEqualSlices(u8, &expected, &pe);
+    try std.testing.expectEqual(@as(usize, 0), readPeerAvailable(conn.server, &extra));
+}
+
+test "ClientCutText body expiry retires the desynchronized stream" {
+    const allocator = std.testing.allocator;
+    io_deadline.test_wait_hook = ClientWaitGate.hook;
+    defer io_deadline.test_wait_hook = null;
+    var conn = try testConnect(allocator, 4, 2);
+    defer conn.deinit();
+    conn.client.connected.store(true, .release);
+    conn.client.setReadDeadline(monotonic.nowNs() + 80 * std.time.ns_per_ms);
+    // Call 1 is the 8-byte header; call 2 is the body.
+    ClientWaitGate.reset(2);
+    try std.testing.expectError(error.Disconnected, conn.client.sendClipboard("abc"));
+    try std.testing.expectEqual(@as(u32, 2), ClientWaitGate.calls);
+    try std.testing.expect(!conn.client.connected.load(.acquire));
+    try std.testing.expect(conn.client.shut_down.load(.acquire));
+    try std.testing.expect(conn.client.torn_down);
+    var wire: [32]u8 = undefined;
+    const n = readPeerAvailable(conn.server, &wire);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 6, 0, 0, 0, 0, 0, 0, 3 }, wire[0..n]);
+}
+
+test "SetEncodings entry expiry retires the desynchronized stream" {
+    const allocator = std.testing.allocator;
+    io_deadline.test_wait_hook = ClientWaitGate.hook;
+    defer io_deadline.test_wait_hook = null;
+    var conn = try testConnect(allocator, 4, 2);
+    defer conn.deinit();
+    conn.client.connected.store(true, .release);
+    conn.client.setReadDeadline(monotonic.nowNs() + 80 * std.time.ns_per_ms);
+    // Calls: header, raw entry, cursor entry.
+    ClientWaitGate.reset(3);
+    try std.testing.expectError(error.Disconnected, conn.client.enableCursorEncoding());
+    try std.testing.expectEqual(@as(u32, 3), ClientWaitGate.calls);
+    try std.testing.expect(!conn.client.cursor_encoding_on);
+    try std.testing.expect(!conn.client.connected.load(.acquire));
+    try std.testing.expect(conn.client.shut_down.load(.acquire));
+    try std.testing.expect(conn.client.torn_down);
+    var wire: [32]u8 = undefined;
+    const n = readPeerAvailable(conn.server, &wire);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 2, 0, 0, 2, 0, 0, 0, 0 }, wire[0..n]);
 }
 
 test "RFB write backpressure honors the absolute I/O deadline" {

@@ -78,7 +78,7 @@ fn writeAllDeadline(
         }
         const n = std.posix.send(stream.handle, data[off..], std.posix.MSG.DONTWAIT) catch |err| switch (err) {
             error.WouldBlock => continue,
-            else => return if (wrote_any.*) error.AmbiguousSend else error.ConnectionFailed,
+            else => return error.AmbiguousSend,
         };
         if (n == 0) return error.AmbiguousSend;
         wrote_any.* = true;
@@ -856,6 +856,8 @@ const HelperReadyHook = struct {
 const ReadBytesAgent = struct {
     listener: std.net.Server,
     thread: ?std.Thread = null,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    closed: bool = false,
     received: [2048]u8 = undefined,
     received_len: usize = 0,
     saw_newline: bool = false,
@@ -865,17 +867,39 @@ const ReadBytesAgent = struct {
     }
 
     fn close(self: *ReadBytesAgent) void {
+        if (self.closed) return;
+        self.closed = true;
+        self.stop.store(true, .release);
         if (self.thread) |t| t.join();
+        self.thread = null;
         self.listener.deinit();
     }
 
     fn run(self: *ReadBytesAgent) void {
-        const accepted = self.listener.accept() catch return;
-        defer accepted.stream.close();
-        const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
-        std.posix.setsockopt(accepted.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
-        while (self.received_len < self.received.len) {
-            const n = accepted.stream.read(self.received[self.received_len..]) catch break;
+        var conn: ?std.net.Stream = null;
+        while (!self.stop.load(.acquire)) {
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = self.listener.stream.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch return;
+            if (rc == 0) continue;
+            const accepted = self.listener.accept() catch return;
+            conn = accepted.stream;
+            break;
+        }
+        const s = conn orelse return;
+        defer s.close();
+        while (!self.stop.load(.acquire) and self.received_len < self.received.len) {
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = s.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch break;
+            if (rc == 0) continue;
+            const n = s.read(self.received[self.received_len..]) catch break;
             if (n == 0) break;
             self.received_len += n;
             if (std.mem.indexOfScalar(u8, self.received[0..self.received_len], '\n') != null) self.saw_newline = true;
@@ -904,12 +928,11 @@ const HelperCallWorker = struct {
 test "helper readiness across expiry blocks first byte pre-send" {
     const allocator = std.testing.allocator;
     const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
-    var listener = try addr.listen(.{});
-    var agent = ReadBytesAgent{ .listener = listener };
-    // Agent and helper share the listener by value; capture local for cleanup.
+    var agent = ReadBytesAgent{ .listener = try addr.listen(.{}) };
+    defer agent.close();
     try agent.start();
 
-    var conn = try HelperConnection.init(allocator, "127.0.0.1", listener.listen_address.getPort(), null);
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", agent.listener.listen_address.getPort(), null);
     defer conn.deinit();
 
     io_deadline.test_wait_hook = HelperReadyHook.hook;
@@ -921,6 +944,11 @@ test "helper readiness across expiry blocks first byte pre-send" {
     var done = std.atomic.Value(bool).init(false);
     const deadline = monotonic.nowNs() + 80 * std.time.ns_per_ms;
     const worker = try std.Thread.spawn(.{}, HelperCallWorker.run, .{ &conn, "{\"command\":\"first\"}", deadline, &outcome, &done });
+    var joined = false;
+    defer {
+        HelperReadyHook.release.store(true, .release);
+        if (!joined) worker.join();
+    }
     var waited: usize = 0;
     while (!HelperReadyHook.entered.load(.acquire) and waited < 500) : (waited += 1) {
         std.Thread.sleep(1 * std.time.ns_per_ms);
@@ -929,6 +957,7 @@ test "helper readiness across expiry blocks first byte pre-send" {
     while (monotonic.nowNs() < deadline) std.Thread.sleep(1 * std.time.ns_per_ms);
     HelperReadyHook.release.store(true, .release);
     worker.join();
+    joined = true;
     try std.testing.expect(done.load(.acquire));
     try std.testing.expectEqual(@as(u8, 1), outcome.load(.acquire));
     try std.testing.expectEqual(@as(u32, 2), HelperReadyHook.calls);
@@ -941,11 +970,11 @@ test "helper readiness across expiry blocks first byte pre-send" {
 test "helper readiness across expiry blocks delimiter after body sent" {
     const allocator = std.testing.allocator;
     const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
-    const listener = try addr.listen(.{});
-    var agent = ReadBytesAgent{ .listener = listener };
+    var agent = ReadBytesAgent{ .listener = try addr.listen(.{}) };
+    defer agent.close();
     try agent.start();
 
-    var conn = try HelperConnection.init(allocator, "127.0.0.1", listener.listen_address.getPort(), null);
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", agent.listener.listen_address.getPort(), null);
     defer conn.deinit();
 
     io_deadline.test_wait_hook = HelperReadyHook.hook;
@@ -958,6 +987,11 @@ test "helper readiness across expiry blocks delimiter after body sent" {
     var done = std.atomic.Value(bool).init(false);
     const deadline = monotonic.nowNs() + 80 * std.time.ns_per_ms;
     const worker = try std.Thread.spawn(.{}, HelperCallWorker.run, .{ &conn, request, deadline, &outcome, &done });
+    var joined = false;
+    defer {
+        HelperReadyHook.release.store(true, .release);
+        if (!joined) worker.join();
+    }
     var waited: usize = 0;
     while (!HelperReadyHook.entered.load(.acquire) and waited < 500) : (waited += 1) {
         std.Thread.sleep(1 * std.time.ns_per_ms);
@@ -966,6 +1000,7 @@ test "helper readiness across expiry blocks delimiter after body sent" {
     while (monotonic.nowNs() < deadline) std.Thread.sleep(1 * std.time.ns_per_ms);
     HelperReadyHook.release.store(true, .release);
     worker.join();
+    joined = true;
     try std.testing.expect(done.load(.acquire));
     try std.testing.expectEqual(@as(u8, 2), outcome.load(.acquire));
     try std.testing.expectEqual(@as(u32, 3), HelperReadyHook.calls);

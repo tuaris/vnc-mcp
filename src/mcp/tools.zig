@@ -4461,6 +4461,98 @@ const RfbPointerRecordFixture = struct {
     }
 };
 
+fn rfbServerFullHandshakeT(s: std.net.Stream) !void {
+    try rfbHandshakeT(s);
+    var pf: [20]u8 = undefined;
+    try rfbTestReadExact(s, &pf);
+    if (pf[0] != 0) return error.UnexpectedMessage;
+    var enc_hdr: [4]u8 = undefined;
+    try rfbTestReadExact(s, &enc_hdr);
+    if (enc_hdr[0] != 2) return error.UnexpectedMessage;
+    const count = std.mem.readInt(u16, enc_hdr[2..4], .big);
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        var enc: [4]u8 = undefined;
+        try rfbTestReadExact(s, &enc);
+    }
+}
+
+/// RFB peer accepting two sequential streams for pooled-retirement regression:
+/// consumes handshake plus initial format/encoding messages, then captures
+/// post-handshake bytes per connection until EOF.
+const RfbTwoClipboardFixture = struct {
+    listener: std.net.Server,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+    closed: bool = false,
+    accepted: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    progress: [2]std.atomic.Value(u32) = .{ std.atomic.Value(u32).init(0), std.atomic.Value(u32).init(0) },
+    wire: [2][32]u8 = undefined,
+    lens: [2]usize = [_]usize{0} ** 2,
+
+    fn init() !RfbTwoClipboardFixture {
+        var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+        return .{ .listener = try addr.listen(.{}) };
+    }
+
+    fn start(self: *RfbTwoClipboardFixture) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn close(self: *RfbTwoClipboardFixture) void {
+        if (self.closed) return;
+        self.closed = true;
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.thread = null;
+        self.listener.deinit();
+    }
+
+    fn run(self: *RfbTwoClipboardFixture) void {
+        var idx: usize = 0;
+        while (idx < 2 and !self.stop.load(.acquire)) {
+            var conn: ?std.net.Stream = null;
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.listener.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch return;
+                if (rc == 0) continue;
+                const accepted = self.listener.accept() catch return;
+                conn = accepted.stream;
+                break;
+            }
+            const s = conn orelse return;
+            _ = self.accepted.fetchAdd(1, .release);
+            const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
+            std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+            rfbServerFullHandshakeT(s) catch {
+                s.close();
+                return;
+            };
+            var len: usize = 0;
+            while (!self.stop.load(.acquire) and len < self.wire[idx].len) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = s.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch break;
+                if (rc == 0) continue;
+                const n = s.read(self.wire[idx][len..]) catch break;
+                if (n == 0) break;
+                len += n;
+                self.progress[idx].store(@intCast(len), .release);
+            }
+            self.lens[idx] = len;
+            s.close();
+            idx += 1;
+        }
+    }
+};
+
 /// Minimal RFB server: completes one handshake, then drains client
 /// messages until the client disconnects.
 fn fakeRfbThread(listener: std.net.Server) void {
@@ -7430,6 +7522,101 @@ test "RFB click near deadline starts no press or completes its release" {
         std.Thread.sleep(20 * std.time.ns_per_ms);
         try std.testing.expectEqual(@as(u32, 0), fixture.mask_count.load(.acquire));
     }
+}
+
+test "RFB partial clipboard write retires stream so pool reconnects fresh" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var fixture = try RfbTwoClipboardFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    var pools_live = true;
+    var c1 = CallCancel{};
+    var c2 = CallCancel{};
+    var c1_live = false;
+    var c2_live = false;
+    defer {
+        beginCallTracking(null);
+        if (c2_live) c2.deinit();
+        if (c1_live) c1.deinit();
+        if (pools_live) {
+            h_pool.deinit();
+            pool.deinit();
+            connections = null;
+            helper_connections = null;
+            global_registry = null;
+        }
+    }
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+    c1.deadline_ns = monotonic.nowNs() + 150 * std.time.ns_per_ms;
+    beginCallTracking(&c1);
+    c1_live = true;
+    const client1 = try pool.acquire(ep, &c1);
+    try std.testing.expect(client1.connected.load(.acquire));
+
+    {
+        io_deadline.test_wait_hook = RfbReadyHook.hook;
+        defer {
+            io_deadline.test_wait_hook = null;
+            RfbReadyHook.reset();
+        }
+        RfbReadyHook.reset();
+        RfbReadyHook.allowed.store(1, .release);
+        RfbReadyHook.arm.store(true, .release);
+        try std.testing.expectError(error.Disconnected, client1.sendClipboard("abc"));
+        try std.testing.expect(RfbReadyHook.entered.load(.acquire));
+    }
+    try std.testing.expect(!client1.connected.load(.acquire));
+    try std.testing.expect(client1.shut_down.load(.acquire));
+    try std.testing.expect(client1.torn_down);
+
+    beginCallTracking(null);
+    c1.deinit();
+    c1_live = false;
+
+    c2.deadline_ns = monotonic.nowNs() + std.time.ns_per_s;
+    beginCallTracking(&c2);
+    c2_live = true;
+    const client2 = try pool.acquire(ep, &c2);
+    try std.testing.expect(client2 != client1);
+    try std.testing.expect(client2.connected.load(.acquire));
+    try client2.sendClipboard("xyz");
+    var waited: usize = 0;
+    while (fixture.progress[1].load(.acquire) < 11 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[1].load(.acquire) >= 11);
+    beginCallTracking(null);
+    c2.deinit();
+    c2_live = false;
+
+    h_pool.deinit();
+    pool.deinit();
+    pools_live = false;
+    connections = null;
+    helper_connections = null;
+    global_registry = null;
+    fixture.close();
+
+    try std.testing.expectEqual(@as(u32, 2), fixture.accepted.load(.acquire));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 6, 0, 0, 0, 0, 0, 0, 3 }, fixture.wire[0][0..fixture.lens[0]]);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 6, 0, 0, 0, 0, 0, 0, 3, 'x', 'y', 'z' }, fixture.wire[1][0..fixture.lens[1]]);
 }
 
 test "cursor-specific screenshot rejection retries raw on all capture consumers" {
