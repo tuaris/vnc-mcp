@@ -519,6 +519,10 @@ pub const Client = struct {
 
     fn writePiece(self: *Client, data: []const u8, wrote_any: *bool) ClientError!void {
         if (data.len == 0) return;
+        if (self.torn_down) return error.Disconnected;
+        if (self.shut_down.load(.acquire)) {
+            return if (wrote_any.*) error.Disconnected else error.OperationAborted;
+        }
         const s = self.stream orelse return error.Disconnected;
         if (self.read_deadline_ns == 0) {
             var off: usize = 0;
@@ -1075,6 +1079,19 @@ pub const Client = struct {
         self.read_deadline_ns = monotonic.nowNs() + release_cleanup_grace_ns;
         defer self.read_deadline_ns = saved;
         try self.sendPointerEvent(x, y, 0);
+    }
+
+    /// Send a key-up release for a key-down already accepted on the wire,
+    /// with the same separately bounded cleanup grace as pointer release.
+    pub fn sendKeyReleaseCleanup(self: *Client, keysym: u32) ClientError!void {
+        const saved = self.read_deadline_ns;
+        if (saved == 0) {
+            try self.sendKeyEvent(keysym, false);
+            return;
+        }
+        self.read_deadline_ns = monotonic.nowNs() + release_cleanup_grace_ns;
+        defer self.read_deadline_ns = saved;
+        try self.sendKeyEvent(keysym, false);
     }
 
     /// Send a pointer (mouse) event
