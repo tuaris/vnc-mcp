@@ -1,4 +1,5 @@
 const std = @import("std");
+const monotonic = @import("monotonic.zig");
 
 const log = std.log.scoped(.registry);
 
@@ -198,6 +199,56 @@ pub const Registry = struct {
 
         const pw = try allocator.alloc(u8, end);
         @memcpy(pw, content[0..end]);
+        return pw;
+    }
+
+    /// Deadline-bounded credential read for multi-step input calls. Regular
+    /// files complete immediately; named pipes are polled without blocking
+    /// open so the caller cannot submit input after its deadline expired.
+    /// Returns error.ReadTimeout when the deadline expires before EOF/first
+    /// line.
+    pub fn readPasswordDeadline(allocator: std.mem.Allocator, path: []const u8, deadline_ns: u64) ![]u8 {
+        if (path.len == 0) return error.FileNotFound;
+        if (std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidPath;
+        if (!std.fs.path.isAbsolute(path)) return error.NotAbsolutePath;
+
+        const fd = try std.posix.open(path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0);
+        defer std.posix.close(fd);
+
+        var content: std.ArrayList(u8) = .empty;
+        defer content.deinit(allocator);
+        var buf: [256]u8 = undefined;
+        while (content.items.len < 4096) {
+            const now = monotonic.nowNs();
+            if (now >= deadline_ns) return error.ReadTimeout;
+            const remaining = deadline_ns - now;
+            const remaining_ms = (remaining + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
+            const wait_ms: i32 = @intCast(@min(@as(u64, 100), @max(@as(u64, 1), remaining_ms)));
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = fd,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, wait_ms) catch return error.PollFailed;
+            if (rc == 0) continue;
+            const n = std.posix.read(fd, &buf) catch |err| switch (err) {
+                error.WouldBlock => continue,
+                else => return err,
+            };
+            if (n == 0) break;
+            try content.appendSlice(allocator, buf[0..n]);
+            if (std.mem.indexOfAny(u8, content.items, "\r\n") != null) break;
+        }
+
+        var end: usize = content.items.len;
+        for (content.items, 0..) |ch, i| {
+            if (ch == '\n' or ch == '\r') {
+                end = i;
+                break;
+            }
+        }
+        const pw = try allocator.alloc(u8, end);
+        @memcpy(pw, content.items[0..end]);
         return pw;
     }
 };

@@ -1,4 +1,5 @@
 const std = @import("std");
+const monotonic = @import("../monotonic.zig");
 const tools_mod = @import("tools.zig");
 const cal = @import("../calibration.zig");
 const registry_mod = @import("../registry.zig");
@@ -8,7 +9,7 @@ const log = std.log.scoped(.mcp);
 pub const JsonValue = std.json.Value;
 
 fn nowNs() u64 {
-    return @intCast(std.time.nanoTimestamp());
+    return monotonic.nowNs();
 }
 
 pub const Request = struct {
@@ -707,10 +708,14 @@ const McpScriptedAgent = struct {
     marker_delay_ms: u64 = 0,
     withhold_screenshot: bool = false,
     screenshot_reply: ?[]const u8 = null,
+    withhold_screen_info: bool = false,
+    fragmented_scroll: bool = false,
+    auth_challenge: bool = false,
     scroll_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     click_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     marker_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     screenshot_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    screen_info_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     scroll_amounts: [8]i32 = [_]i32{0} ** 8,
     scroll_amount_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     screenshot_cursors: [8]i32 = [_]i32{0} ** 8,
@@ -753,6 +758,37 @@ const McpScriptedAgent = struct {
                 const accepted = lst.accept() catch break;
                 const snd_tv = std.posix.timeval{ .sec = 5, .usec = 0 };
                 std.posix.setsockopt(accepted.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch |err| log.warn("test agent SNDTIMEO failed: {}", .{err});
+                const rcv_tv = std.posix.timeval{ .sec = 5, .usec = 0 };
+                std.posix.setsockopt(accepted.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&rcv_tv)) catch |err| log.warn("test agent RCVTIMEO failed: {}", .{err});
+                if (self.auth_challenge) {
+                    var auth_ok = true;
+                    const challenge = [_]u8{0} ** 16;
+                    accepted.stream.writeAll(&challenge) catch {
+                        auth_ok = false;
+                    };
+                    var auth_resp: [16]u8 = undefined;
+                    var auth_got: usize = 0;
+                    while (auth_ok and auth_got < auth_resp.len) {
+                        const n = accepted.stream.read(auth_resp[auth_got..]) catch {
+                            auth_ok = false;
+                            break;
+                        };
+                        if (n == 0) {
+                            auth_ok = false;
+                            break;
+                        }
+                        auth_got += n;
+                    }
+                    if (auth_ok) {
+                        accepted.stream.writeAll(&[_]u8{ 0, 0, 0, 0 }) catch {
+                            auth_ok = false;
+                        };
+                    }
+                    if (!auth_ok) {
+                        accepted.stream.close();
+                        continue;
+                    }
+                }
                 active = accepted.stream;
                 continue;
             }
@@ -793,8 +829,29 @@ const McpScriptedAgent = struct {
                 if (serverTestHasCommand(req, "mouse_scroll")) {
                     const call_no = self.scroll_calls.fetchAdd(1, .monotonic) + 1;
                     serverTestRecordInt(req, "\"amount\":", self.scroll_amounts[0..], &self.scroll_amount_count);
-                    self.sleepInterruptible(self.scroll_delay_ms);
-                    if (self.scroll_withhold_from_call != 0 and call_no >= self.scroll_withhold_from_call) reply = null;
+                    if (self.fragmented_scroll) {
+                        var frag_ok = true;
+                        s.writeAll("{\"status\":\"ok") catch {
+                            frag_ok = false;
+                        };
+                        var frag_idx: usize = 0;
+                        while (frag_ok and frag_idx < 12 and !self.stop.load(.acquire)) : (frag_idx += 1) {
+                            self.sleepInterruptible(200);
+                            s.writeAll(" ") catch {
+                                frag_ok = false;
+                            };
+                        }
+                        if (!frag_ok) {
+                            s.close();
+                            active = null;
+                            plen = 0;
+                            break;
+                        }
+                        reply = null;
+                    } else {
+                        self.sleepInterruptible(self.scroll_delay_ms);
+                        if (self.scroll_withhold_from_call != 0 and call_no >= self.scroll_withhold_from_call) reply = null;
+                    }
                 } else if (serverTestHasCommand(req, "mouse_click")) {
                     _ = self.click_calls.fetchAdd(1, .monotonic);
                     self.sleepInterruptible(self.click_delay_ms);
@@ -810,7 +867,12 @@ const McpScriptedAgent = struct {
                         reply = r;
                     }
                 } else if (serverTestHasCommand(req, "screen_info")) {
-                    reply = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true}],\"dpi\":96}}\n";
+                    _ = self.screen_info_calls.fetchAdd(1, .monotonic);
+                    if (self.withhold_screen_info) {
+                        reply = null;
+                    } else {
+                        reply = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true}],\"dpi\":96}}\n";
+                    }
                 }
                 if (reply) |r| {
                     s.writeAll(r) catch {
@@ -860,6 +922,106 @@ fn serverTestLoadAgentRegistry(
     defer allocator.free(path);
     return registry_mod.Registry.load(allocator, path);
 }
+
+fn serverTestLoadAgentRegistryPassword(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    helper_port: u16,
+    password_path: []const u8,
+) !registry_mod.Registry {
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"agent\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"winmcp\":{{\"port\":{d},\"password_file\":\"{s}\"}}}}}}]}}",
+        .{ helper_port, password_path },
+    );
+    defer allocator.free(cfg);
+    try tmp.dir.writeFile(.{ .sub_path = "endpoints.json", .data = cfg });
+    const path = try tmp.dir.realpathAlloc(allocator, "endpoints.json");
+    defer allocator.free(path);
+    return registry_mod.Registry.load(allocator, path);
+}
+
+fn serverTestLoadDualRegistry(
+    allocator: std.mem.Allocator,
+    tmp: *std.testing.TmpDir,
+    helper_port: u16,
+    vnc_port: u16,
+    vnc_password_path: []const u8,
+) !registry_mod.Registry {
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"dual\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"vnc\":{{\"port\":{d},\"password_file\":\"{s}\"}},\"winmcp\":{{\"port\":{d}}}}}}}]}}",
+        .{ vnc_port, vnc_password_path, helper_port },
+    );
+    defer allocator.free(cfg);
+    try tmp.dir.writeFile(.{ .sub_path = "endpoints.json", .data = cfg });
+    const path = try tmp.dir.realpathAlloc(allocator, "endpoints.json");
+    defer allocator.free(path);
+    return registry_mod.Registry.load(allocator, path);
+}
+
+fn serverTestCreateFifo(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []const u8) ![:0]u8 {
+    const real = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(real);
+    const path = try std.fs.path.joinZ(allocator, &.{ real, name });
+    errdefer allocator.free(path);
+    const mkfifo = struct {
+        extern "c" fn mkfifo(pathname: [*:0]const u8, mode: std.posix.mode_t) i32;
+    }.mkfifo;
+    if (mkfifo(path, 0o600) != 0) return error.TestUnexpectedResult;
+    return path;
+}
+
+/// FIFO password writer: optionally serves the first reader with a valid
+/// password, then holds later opens open without writing so a deadline-bound
+/// reader must time out without submitting input.
+const FifoPasswordWriter = struct {
+    path: [:0]const u8,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    opened: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    served: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    serve_first: bool = true,
+    thread: ?std.Thread = null,
+
+    fn start(self: *FifoPasswordWriter) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn close(self: *FifoPasswordWriter) void {
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+    }
+
+    fn run(self: *FifoPasswordWriter) void {
+        while (!self.stop.load(.acquire)) {
+            var fd: std.posix.fd_t = -1;
+            while (!self.stop.load(.acquire)) {
+                const rc = std.c.open(self.path, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(std.c.mode_t, 0));
+                if (rc >= 0) {
+                    fd = @intCast(rc);
+                    break;
+                }
+                std.Thread.sleep(2 * std.time.ns_per_ms);
+            }
+            if (fd < 0) break;
+            _ = self.opened.fetchAdd(1, .release);
+            if (self.serve_first and self.served.load(.monotonic) == 0) {
+                const data = "secret\n";
+                var off: usize = 0;
+                while (off < data.len) {
+                    const n = std.posix.write(fd, data[off..]) catch break;
+                    if (n == 0) break;
+                    off += n;
+                }
+                std.posix.close(fd);
+                _ = self.served.fetchAdd(1, .release);
+            } else {
+                while (!self.stop.load(.acquire)) std.Thread.sleep(5 * std.time.ns_per_ms);
+                std.posix.close(fd);
+            }
+        }
+    }
+};
 
 test "MCP server returns worker outcome completed during timeout grace" {
     const allocator = std.testing.allocator;
@@ -943,6 +1105,223 @@ test "MCP scroll deadline returns confirmed in-flight and unsent progress" {
     try std.testing.expectEqual(@as(u32, 3), agent.scroll_amount_count.load(.acquire));
     const expected_amounts = [_]i32{ 100, 100, 100 };
     for (expected_amounts, 0..) |v, i| try std.testing.expectEqual(v, agent.scroll_amounts[i]);
+}
+
+test "MCP agent click skips stalled RFB confirmation acquisition" {
+    const allocator = std.testing.allocator;
+    tools_mod.lockTestGlobals();
+    defer tools_mod.unlockTestGlobals();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fifo = try serverTestCreateFifo(allocator, &tmp, "vnc.pw");
+    defer allocator.free(fifo);
+    var writer = FifoPasswordWriter{ .path = fifo, .serve_first = false };
+    defer writer.close();
+    try writer.start();
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = McpScriptedAgent{
+        .listener = try h_addr.listen(.{}),
+        .screenshot_reply = "{\"status\":\"error\",\"message\":\"Screenshot capture failed (error -1)\"}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var reg = try serverTestLoadDualRegistry(allocator, &tmp, agent.listener.listen_address.getPort(), 5900, fifo);
+    defer reg.deinit();
+    var pool = tools_mod.ConnectionPool.init(allocator);
+    var h_pool = tools_mod.HelperPool.init(allocator);
+    tools_mod.setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        tools_mod.clearTestGlobals();
+    }
+
+    var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
+    defer out_file.close();
+    var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
+    server.tool_deadline_override_ns = 2 * std.time.ns_per_s;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"name\":\"vnc_click\",\"arguments\":{\"x\":400,\"y\":200}}", .{});
+    const started = monotonic.nowNs();
+    try server.handleToolsCall(JsonValue{ .integer = 1 }, params);
+    const elapsed_ms = (monotonic.nowNs() - started) / std.time.ns_per_ms;
+    const resp = try readMcpToolResponse(arena.allocator(), &out_file);
+    try std.testing.expect(!resp.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "Clicked at (400, 200)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "Click completed; no confirmation image was available") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "Tool call timed out") == null);
+    try std.testing.expectEqual(@as(u32, 1), agent.click_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.marker_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), writer.opened.load(.acquire));
+    try std.testing.expect(elapsed_ms < 1800);
+}
+
+test "MCP click screen_info lookup keeps zero-dimension image within deadline" {
+    const allocator = std.testing.allocator;
+    tools_mod.lockTestGlobals();
+    defer tools_mod.unlockTestGlobals();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = McpScriptedAgent{
+        .listener = try h_addr.listen(.{}),
+        .click_delay_ms = 300,
+        .marker_delay_ms = 300,
+        .withhold_screen_info = true,
+        .screenshot_reply = "{\"status\":\"ok\",\"data\":{\"width\":0,\"height\":0,\"jpeg_bytes\":3,\"content\":\"AAAA\"}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var reg = try serverTestLoadAgentRegistry(allocator, &tmp, agent.listener.listen_address.getPort());
+    defer reg.deinit();
+    var pool = tools_mod.ConnectionPool.init(allocator);
+    var h_pool = tools_mod.HelperPool.init(allocator);
+    tools_mod.setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        tools_mod.clearTestGlobals();
+    }
+
+    var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
+    defer out_file.close();
+    var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
+    server.tool_deadline_override_ns = 3 * std.time.ns_per_s;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"name\":\"vnc_click\",\"arguments\":{\"x\":400,\"y\":200}}", .{});
+    const started = monotonic.nowNs();
+    try server.handleToolsCall(JsonValue{ .integer = 1 }, params);
+    const elapsed_ms = (monotonic.nowNs() - started) / std.time.ns_per_ms;
+    try out_file.seekTo(0);
+    const raw = try out_file.readToEndAlloc(arena.allocator(), 4 * 1024 * 1024);
+    const parsed = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), raw, .{});
+    const result = parsed.object.get("result") orelse return error.TestUnexpectedResult;
+    const content = result.object.get("content") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), content.array.items.len);
+    try std.testing.expectEqualStrings("AAAA", content.array.items[1].object.get("data").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, content.array.items[0].object.get("text").?.string, "Clicked at (400, 200)") != null);
+    try std.testing.expect(result.object.get("isError") == null);
+    try std.testing.expectEqual(@as(u32, 1), agent.click_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.marker_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.screen_info_calls.load(.acquire));
+    try std.testing.expect(elapsed_ms < 2700);
+}
+
+test "MCP scroll acquisition deadline stops next chunk before wire send" {
+    const allocator = std.testing.allocator;
+    tools_mod.lockTestGlobals();
+    defer tools_mod.unlockTestGlobals();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fifo = try serverTestCreateFifo(allocator, &tmp, "agent.pw");
+    defer allocator.free(fifo);
+    var writer = FifoPasswordWriter{ .path = fifo, .serve_first = true };
+    defer writer.close();
+    try writer.start();
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = McpScriptedAgent{
+        .listener = try h_addr.listen(.{}),
+        .auth_challenge = true,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var reg = try serverTestLoadAgentRegistryPassword(allocator, &tmp, agent.listener.listen_address.getPort(), fifo);
+    defer reg.deinit();
+    var pool = tools_mod.ConnectionPool.init(allocator);
+    var h_pool = tools_mod.HelperPool.init(allocator);
+    tools_mod.setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        tools_mod.clearTestGlobals();
+    }
+
+    var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
+    defer out_file.close();
+    var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
+    server.tool_deadline_override_ns = 2 * std.time.ns_per_s;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"name\":\"vnc_scroll\",\"arguments\":{\"x\":10,\"y\":20,\"amount\":150}}", .{});
+    const started = monotonic.nowNs();
+    try server.handleToolsCall(JsonValue{ .integer = 1 }, params);
+    const elapsed_ms = (monotonic.nowNs() - started) / std.time.ns_per_ms;
+    const resp = try readMcpToolResponse(arena.allocator(), &out_file);
+    try std.testing.expect(resp.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "confirmed 100 of 150") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "next request was not sent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "50 notches remain unsent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "Tool call timed out") == null);
+    try std.testing.expectEqual(@as(u32, 1), agent.scroll_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.scroll_amount_count.load(.acquire));
+    try std.testing.expectEqual(@as(i32, 100), agent.scroll_amounts[0]);
+    try std.testing.expect(writer.opened.load(.acquire) >= 2);
+    try std.testing.expectEqual(@as(u32, 1), writer.served.load(.acquire));
+    try std.testing.expect(elapsed_ms < 1900);
+}
+
+test "MCP scroll fragmented reply expires at absolute deadline" {
+    const allocator = std.testing.allocator;
+    tools_mod.lockTestGlobals();
+    defer tools_mod.unlockTestGlobals();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = McpScriptedAgent{
+        .listener = try h_addr.listen(.{}),
+        .fragmented_scroll = true,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var reg = try serverTestLoadAgentRegistry(allocator, &tmp, agent.listener.listen_address.getPort());
+    defer reg.deinit();
+    var pool = tools_mod.ConnectionPool.init(allocator);
+    var h_pool = tools_mod.HelperPool.init(allocator);
+    tools_mod.setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        tools_mod.clearTestGlobals();
+    }
+
+    var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
+    defer out_file.close();
+    var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
+    server.tool_deadline_override_ns = 2 * std.time.ns_per_s;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"name\":\"vnc_scroll\",\"arguments\":{\"x\":10,\"y\":20,\"amount\":150}}", .{});
+    const started = monotonic.nowNs();
+    try server.handleToolsCall(JsonValue{ .integer = 1 }, params);
+    const elapsed_ms = (monotonic.nowNs() - started) / std.time.ns_per_ms;
+    const resp = try readMcpToolResponse(arena.allocator(), &out_file);
+    try std.testing.expect(resp.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "confirmed 0 of 150") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "outcome of the next 100 is unknown") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "50 notches remain unsent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "Tool call timed out") == null);
+    try std.testing.expectEqual(@as(u32, 1), agent.scroll_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.scroll_amount_count.load(.acquire));
+    try std.testing.expectEqual(@as(i32, 100), agent.scroll_amounts[0]);
+    try std.testing.expect(elapsed_ms < 1800);
 }
 
 test "MCP resource read frees its scoped allocations" {

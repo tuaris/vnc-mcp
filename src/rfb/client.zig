@@ -1,4 +1,5 @@
 const std = @import("std");
+const monotonic = @import("../monotonic.zig");
 const protocol = @import("protocol.zig");
 const encodings = @import("encodings.zig");
 
@@ -258,6 +259,23 @@ pub const Client = struct {
     /// belonging to an earlier call, which must not be mistaken for a
     /// fresh baseline.
     pending_updates: std.ArrayList(bool) = .{},
+    /// Absolute monotonic read deadline for bounded acquisition/capture
+    /// phases (0 = no deadline, preserve the socket's default timeout).
+    read_deadline_ns: u64 = 0,
+
+    pub fn setReadDeadline(self: *Client, deadline_ns: u64) void {
+        self.read_deadline_ns = deadline_ns;
+        if (deadline_ns == 0) {
+            self.stream_mutex.lock();
+            defer self.stream_mutex.unlock();
+            if (self.stream) |s| {
+                const timeout = std.posix.timeval{ .sec = 15, .usec = 0 };
+                std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch |err| {
+                    log.warn("failed to restore SO_RCVTIMEO: {}", .{err});
+                };
+            }
+        }
+    }
 
     /// Establish the TCP connection and prepare the socket for RFB, without
     /// running the protocol handshake. The client is not usable yet: run
@@ -281,6 +299,61 @@ pub const Client = struct {
         var self = Client{
             .stream = stream,
             .allocator = allocator,
+        };
+        self.handshaking.store(true, .release);
+        return self;
+    }
+
+    /// Deadline-bounded variant of connect_socket for calls whose budget
+    /// includes acquisition. DNS/connect are bounded by the monotonic
+    /// deadline; expiry returns error.Timeout before any socket is published.
+    pub fn connect_socket_deadline(allocator: std.mem.Allocator, host: []const u8, port: u16, deadline_ns: u64) ClientError!Client {
+        if (deadline_ns == 0) return connect_socket(allocator, host, port);
+        if (monotonic.nowNs() >= deadline_ns) return error.Timeout;
+        const list = std.net.getAddressList(allocator, host, port) catch return error.ConnectionFailed;
+        defer list.deinit();
+        if (list.addrs.len == 0) return error.ConnectionFailed;
+        if (monotonic.nowNs() >= deadline_ns) return error.Timeout;
+        const addr = list.addrs[0];
+
+        const sock = std.posix.socket(addr.any.family, std.posix.SOCK.STREAM | std.posix.SOCK.NONBLOCK, std.posix.IPPROTO.TCP) catch return error.ConnectionFailed;
+        errdefer std.posix.close(sock);
+        std.posix.connect(sock, &addr.any, addr.getOsSockLen()) catch |err| switch (err) {
+            error.WouldBlock => {},
+            else => return error.ConnectionFailed,
+        };
+
+        const now = monotonic.nowNs();
+        if (now >= deadline_ns) return error.Timeout;
+        const remaining_ms = @max(@as(u64, 1), (deadline_ns - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
+        var pfd = [_]std.posix.pollfd{.{
+            .fd = sock,
+            .events = std.posix.POLL.OUT,
+            .revents = 0,
+        }};
+        const rc = std.posix.poll(&pfd, @intCast(@min(remaining_ms, @as(u64, std.math.maxInt(i32))))) catch return error.ConnectionFailed;
+        if (rc == 0) return error.Timeout;
+
+        std.posix.getsockoptError(sock) catch |err| {
+            return switch (err) {
+                error.ConnectionRefused => error.ConnectionRefused,
+                else => error.ConnectionFailed,
+            };
+        };
+
+        const flags = std.posix.fcntl(sock, std.posix.F.GETFL, 0) catch return error.ConnectionFailed;
+        const nonblock: u32 = @bitCast(std.posix.O{ .NONBLOCK = true });
+        _ = std.posix.fcntl(sock, std.posix.F.SETFL, flags & ~@as(@TypeOf(flags), nonblock)) catch return error.ConnectionFailed;
+
+        const timeout = std.posix.timeval{ .sec = 15, .usec = 0 };
+        std.posix.setsockopt(sock, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch |err| {
+            log.warn("failed to set SO_RCVTIMEO: {}", .{err});
+        };
+
+        var self = Client{
+            .stream = std.net.Stream{ .handle = sock },
+            .allocator = allocator,
+            .read_deadline_ns = deadline_ns,
         };
         self.handshaking.store(true, .release);
         return self;
@@ -401,8 +474,22 @@ pub const Client = struct {
         const s = self.stream orelse return error.Disconnected;
         var total: usize = 0;
         while (total < buf.len) {
+            if (self.read_deadline_ns != 0) {
+                const now = monotonic.nowNs();
+                if (now >= self.read_deadline_ns) {
+                    self.connected.store(false, .release);
+                    return error.Disconnected;
+                }
+                const remaining_ms = @max(@as(u64, 1), (self.read_deadline_ns - now + std.time.ns_per_ms - 1) / std.time.ns_per_ms);
+                const wait_ms = @min(remaining_ms, @as(u64, 15000));
+                const tv = std.posix.timeval{
+                    .sec = @intCast(wait_ms / 1000),
+                    .usec = @intCast((wait_ms % 1000) * 1000),
+                };
+                std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+            }
             const n = s.read(buf[total..]) catch |err| {
-                log.err("read error: {}", .{err});
+                log.warn("read error: {}", .{err});
                 self.connected.store(false, .release);
                 return error.Disconnected;
             };
