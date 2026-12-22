@@ -7,6 +7,12 @@ const encodings = @import("encodings.zig");
 
 const log = std.log.scoped(.rfb);
 
+pub const TestSendPhase = enum { admitted, submitted };
+/// Test-only hook around nonblocking send admission/submission. Invoked
+/// while the write gate is held before the syscall, and after the gate is
+/// released on success.
+pub var test_send_hook: ?*const fn (phase: TestSendPhase, data: []const u8) void = null;
+
 pub const ClientError = error{
     ConnectionFailed,
     VersionMismatch,
@@ -231,6 +237,10 @@ pub const Client = struct {
     state_mutex: std.Thread.Mutex = .{},
     stateful_input_active: bool = false,
     force_shutdown_pending: bool = false,
+    /// Serializes the cancellation transition with normal-write admission
+    /// and submission. Held across check + nonblocking send only; never
+    /// over readiness waits or blocking I/O.
+    write_gate: std.Thread.Mutex = .{},
     /// Set by disconnect(); makes it idempotent. Callers can reach
     /// disconnect more than once (pool eviction of a client that dropped
     /// mid-stream, error paths, test teardown) and the stream close is not
@@ -473,12 +483,17 @@ pub const Client = struct {
     /// cleanup and wake a blocked reader; the scope owner retires the stream
     /// when cleanup completes (or fails).
     pub fn requestCancel(self: *Client) void {
+        // Publish cancellation through the same gate that admits and submits
+        // normal writes: an admitted send completes before cancellation, and
+        // anything cancelled before admission is refused before its syscall.
+        self.write_gate.lock();
         self.cancel_requested.store(true, .release);
         self.connected.store(false, .release);
         self.state_mutex.lock();
         const stateful = self.stateful_input_active;
         if (stateful) self.force_shutdown_pending = true;
         self.state_mutex.unlock();
+        self.write_gate.unlock();
         if (stateful) {
             self.stream_mutex.lock();
             defer self.stream_mutex.unlock();
@@ -601,6 +616,40 @@ pub const Client = struct {
         }
     }
 
+    fn sendPieceLocked(self: *Client, data: []const u8, wrote_any: *bool, mode: WriteMode) ClientError!usize {
+        try self.checkWriteAllowed(mode, wrote_any);
+        if (monotonic.nowNs() >= self.read_deadline_ns) {
+            return if (wrote_any.*) error.Disconnected else error.Timeout;
+        }
+        if (test_send_hook) |hook| hook(.admitted, data);
+        // Recheck after the admission hook and immediately before the
+        // nonblocking syscall.
+        try self.checkWriteAllowed(mode, wrote_any);
+        if (monotonic.nowNs() >= self.read_deadline_ns) {
+            return if (wrote_any.*) error.Disconnected else error.Timeout;
+        }
+        const s = self.stream orelse return error.Disconnected;
+        const n = std.posix.send(s.handle, data, std.posix.MSG.DONTWAIT) catch {
+            self.connected.store(false, .release);
+            return error.Disconnected;
+        };
+        if (n == 0) {
+            self.connected.store(false, .release);
+            return error.Disconnected;
+        }
+        return n;
+    }
+
+    fn sendPiece(self: *Client, data: []const u8, wrote_any: *bool, mode: WriteMode) ClientError!usize {
+        self.write_gate.lock();
+        const result = self.sendPieceLocked(data, wrote_any, mode);
+        self.write_gate.unlock();
+        if (result) |n| {
+            if (test_send_hook) |hook| hook(.submitted, data);
+            return n;
+        } else |err| return err;
+    }
+
     fn writePiece(self: *Client, data: []const u8, wrote_any: *bool, mode: WriteMode) ClientError!void {
         if (data.len == 0) return;
         try self.checkWriteAllowed(mode, wrote_any);
@@ -608,7 +657,12 @@ pub const Client = struct {
         if (self.read_deadline_ns == 0) {
             var off: usize = 0;
             while (off < data.len) {
-                try self.checkWriteAllowed(mode, wrote_any);
+                // Admission is serialized with cancellation; the blocking
+                // syscall itself runs outside the gate.
+                self.write_gate.lock();
+                const allowed = self.checkWriteAllowed(mode, wrote_any);
+                self.write_gate.unlock();
+                try allowed;
                 const n = s.write(data[off..]) catch {
                     self.connected.store(false, .release);
                     return error.Disconnected;
@@ -631,19 +685,7 @@ pub const Client = struct {
             io_deadline.waitReady(s.handle, std.posix.POLL.OUT, self.read_deadline_ns) catch {
                 return if (wrote_any.*) error.Disconnected else error.Timeout;
             };
-            // Recheck after readiness and immediately before every send.
-            try self.checkWriteAllowed(mode, wrote_any);
-            if (monotonic.nowNs() >= self.read_deadline_ns) {
-                return if (wrote_any.*) error.Disconnected else error.Timeout;
-            }
-            const n = std.posix.send(s.handle, data[off..], std.posix.MSG.DONTWAIT) catch {
-                self.connected.store(false, .release);
-                return error.Disconnected;
-            };
-            if (n == 0) {
-                self.connected.store(false, .release);
-                return error.Disconnected;
-            }
+            const n = try self.sendPiece(data[off..], wrote_any, mode);
             wrote_any.* = true;
             off += n;
         }

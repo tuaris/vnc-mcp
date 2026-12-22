@@ -4800,6 +4800,7 @@ const RfbCallBlockHook = struct {
     var cancel_at: u32 = 0;
     var cancel_count: u32 = 0;
     var cancel: ?*CallCancel = null;
+    var spawn_cancel: bool = false;
     var calls: u32 = 0;
     var entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
     var cancel_hits: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
@@ -4810,6 +4811,7 @@ const RfbCallBlockHook = struct {
         cancel_at = 0;
         cancel_count = 0;
         cancel = null;
+        spawn_cancel = false;
         calls = 0;
         entered.store(false, .release);
         cancel_hits.store(0, .release);
@@ -4821,9 +4823,15 @@ const RfbCallBlockHook = struct {
         cancel_at = at;
         cancel_count = count;
         cancel = cancel_ptr;
+        spawn_cancel = false;
         calls = 0;
         entered.store(false, .release);
         cancel_hits.store(0, .release);
+    }
+
+    fn resetCancelThread(cancel_ptr: *CallCancel, at: u32, count: u32) void {
+        resetCancel(cancel_ptr, at, count, 0, 0);
+        spawn_cancel = true;
     }
 
     fn hook(fd: std.posix.fd_t, events: i16, deadline_ns: u64) io_deadline.WaitError!void {
@@ -4831,7 +4839,19 @@ const RfbCallBlockHook = struct {
         if (cancel) |c| {
             if (cancel_count > 0 and calls >= cancel_at and calls < cancel_at + cancel_count) {
                 _ = cancel_hits.fetchAdd(1, .release);
-                c.shutdownAll();
+                if (spawn_cancel) {
+                    const t = std.Thread.spawn(.{}, struct {
+                        fn run(cancel_ptr: *CallCancel) void {
+                            cancel_ptr.shutdownAll();
+                        }
+                    }.run, .{c}) catch {
+                        c.shutdownAll();
+                        return;
+                    };
+                    t.join();
+                } else {
+                    c.shutdownAll();
+                }
             }
         }
         if (block_count > 0 and calls >= block_at and calls < block_at + block_count) {
@@ -4843,6 +4863,71 @@ const RfbCallBlockHook = struct {
         io_deadline.test_wait_hook = null;
         defer io_deadline.test_wait_hook = saved;
         return io_deadline.waitReady(fd, events, deadline_ns);
+    }
+};
+
+/// Test hook at the Client write-gate admission/submission boundary for the
+/// V key down. The admitted call pauses after checks with the gate held and
+/// starts a concurrent cancellation thread, proving the transition waits for
+/// an already-admitted send; submission waits for that cancellation to
+/// finish after the send releases the gate.
+const RfbSendGateHook = struct {
+    var cancel: ?*CallCancel = null;
+    var thread: ?std.Thread = null;
+    var entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var blocked_while_admitted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var submitted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+    fn reset() void {
+        cancel = null;
+        thread = null;
+        entered.store(false, .release);
+        started.store(false, .release);
+        done.store(false, .release);
+        blocked_while_admitted.store(false, .release);
+        submitted.store(false, .release);
+    }
+
+    fn arm(c: *CallCancel) void {
+        reset();
+        cancel = c;
+    }
+
+    fn cancelThread(c: *CallCancel, started_flag: *std.atomic.Value(bool), done_flag: *std.atomic.Value(bool)) void {
+        started_flag.store(true, .release);
+        c.shutdownAll();
+        done_flag.store(true, .release);
+    }
+
+    fn hook(phase: rfb_client.TestSendPhase, data: []const u8) void {
+        if (data.len != 8 or data[0] != 4 or data[1] != 1) return;
+        if (std.mem.readInt(u32, data[4..8], .big) != 0x0076) return;
+        switch (phase) {
+            .admitted => {
+                if (entered.swap(true, .acq_rel)) return;
+                const c = cancel orelse return;
+                thread = std.Thread.spawn(.{}, cancelThread, .{ c, &started, &done }) catch return;
+                var waited: usize = 0;
+                while (!started.load(.acquire) and waited < 500) : (waited += 1) {
+                    std.Thread.sleep(1 * std.time.ns_per_ms);
+                }
+                std.Thread.sleep(5 * std.time.ns_per_ms);
+                blocked_while_admitted.store(started.load(.acquire) and !done.load(.acquire), .release);
+            },
+            .submitted => {
+                var waited: usize = 0;
+                while (!done.load(.acquire) and waited < 1000) : (waited += 1) {
+                    std.Thread.sleep(1 * std.time.ns_per_ms);
+                }
+                if (thread) |t| {
+                    t.join();
+                    thread = null;
+                }
+                submitted.store(done.load(.acquire), .release);
+            },
+        }
     }
 };
 
@@ -8503,6 +8588,126 @@ test "RFB paste hard cancel failed cleanup retires stream and next call gets fre
     try std.testing.expect(fixture.progress[1].load(.acquire) >= 42);
     try std.testing.expectEqual(@as(u32, 2), fixture.accepted.load(.acquire));
     const expected2 = "\x06\x00\x00\x00\x00\x00\x00\x02ok\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x01\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected2, fixture.wire[1][0..expected2.len]);
+}
+
+test "RFB write gate serializes cancellation at V-down send boundary" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    var fixture = try RfbTwoClipboardFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    var c1 = CallCancel{};
+    var c2 = CallCancel{};
+    var c1_live = false;
+    var c2_live = false;
+    const pools_live = true;
+    defer {
+        beginCallTracking(null);
+        io_deadline.test_wait_hook = null;
+        rfb_client.test_send_hook = null;
+        RfbCallBlockHook.reset(0, 0);
+        RfbSendGateHook.reset();
+        if (c2_live) c2.deinit();
+        if (c1_live) c1.deinit();
+        if (pools_live) {
+            h_pool.deinit();
+            pool.deinit();
+            connections = null;
+            helper_connections = null;
+            global_registry = null;
+        }
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const ep = reg.getById("t") orelse return error.TestUnexpectedResult;
+
+    // Ordering 1: cancellation completes before V-down admission. The
+    // worker is paused in readiness outside the write gate, so the
+    // cancellation transition acquires the gate, latches, and returns.
+    const client1 = try pool.getOrConnect(ep);
+    try std.testing.expect(client1.connected.load(.acquire));
+    c1.deadline_ns = monotonic.nowNs() + 600 * std.time.ns_per_ms;
+    beginCallTracking(&c1);
+    c1_live = true;
+    RfbCallBlockHook.resetCancelThread(&c1, 4, 1);
+    io_deadline.test_wait_hook = RfbCallBlockHook.hook;
+
+    const r1 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"xyz\"}"));
+    const text1 = resultText(r1);
+    try std.testing.expect(r1.object.get("isError") != null and r1.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "clipboard was updated") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "V down was not sent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "released in cleanup") != null);
+    try std.testing.expectEqual(@as(u32, 1), RfbCallBlockHook.cancel_hits.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 5), RfbCallBlockHook.calls);
+    try std.testing.expect(!client1.connected.load(.acquire));
+    try std.testing.expect(client1.shut_down.load(.acquire));
+    try std.testing.expect(client1.torn_down);
+
+    var waited: usize = 0;
+    while (fixture.progress[0].load(.acquire) < 27 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[0].load(.acquire) >= 27);
+    const expected1 = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x00\x00\x00\x00\x00\xff\xe3";
+    try std.testing.expectEqualSlices(u8, expected1, fixture.wire[0][0..expected1.len]);
+
+    io_deadline.test_wait_hook = null;
+    RfbCallBlockHook.reset(0, 0);
+    beginCallTracking(null);
+    c1.deinit();
+    c1_live = false;
+
+    // Ordering 2: V-down wins admission before cancellation. The admit
+    // hook pauses with the write gate held and starts shutdownAll on
+    // another thread; cancellation cannot complete until this send submits
+    // and releases the gate. The later normal V release is refused, cleanup
+    // releases V and Control, and the cancelled stream is retired.
+    c2.deadline_ns = monotonic.nowNs() + std.time.ns_per_s;
+    beginCallTracking(&c2);
+    c2_live = true;
+    RfbSendGateHook.arm(&c2);
+    rfb_client.test_send_hook = RfbSendGateHook.hook;
+
+    const r2 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"xyz\"}"));
+    try std.testing.expect(r2.object.get("isError") == null);
+    try std.testing.expectEqualStrings("Text pasted", resultText(r2));
+    try std.testing.expect(RfbSendGateHook.entered.load(.acquire));
+    try std.testing.expect(RfbSendGateHook.blocked_while_admitted.load(.acquire));
+    try std.testing.expect(RfbSendGateHook.submitted.load(.acquire));
+    try std.testing.expect(RfbSendGateHook.done.load(.acquire));
+    try std.testing.expect(RfbSendGateHook.thread == null);
+
+    const client2 = pool.entries.get("t") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!client2.connected.load(.acquire));
+    try std.testing.expect(client2.shut_down.load(.acquire));
+    try std.testing.expect(client2.torn_down);
+
+    waited = 0;
+    while (fixture.progress[1].load(.acquire) < 43 and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.progress[1].load(.acquire) >= 43);
+    try std.testing.expectEqual(@as(u32, 2), fixture.accepted.load(.acquire));
+    const expected2 = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x01\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\xff\xe3";
     try std.testing.expectEqualSlices(u8, expected2, fixture.wire[1][0..expected2.len]);
 }
 
