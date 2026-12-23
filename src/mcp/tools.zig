@@ -1225,7 +1225,7 @@ fn monitorScreenshotResource(
 /// Classify a composite-state helper reply. Returns null when the reply has
 /// the expected success envelope and field shape, otherwise the normalized
 /// per-field error label.
-fn compositeHelperError(field: []const u8, root: std.json.ObjectMap) ?[]const u8 {
+fn compositeHelperError(field: []const u8, root: std.json.ObjectMap, response_len: usize) ?[]const u8 {
     const status_val = root.get("status") orelse return "invalid reply";
     if (status_val != .string) return "invalid reply";
     if (!std.mem.eql(u8, status_val.string, "ok")) return "rejected";
@@ -1233,7 +1233,7 @@ fn compositeHelperError(field: []const u8, root: std.json.ObjectMap) ?[]const u8
     if (data_val != .object) return "invalid reply";
     const data = data_val.object;
     if (std.mem.eql(u8, field, "capabilities")) {
-        if (capabilities_mod.validateRoot(.{ .object = root }) == null) return "invalid reply";
+        if (capabilities_mod.validateBoundedRoot(.{ .object = root }, response_len) == null) return "invalid reply";
     } else if (std.mem.eql(u8, field, "screen_info")) {
         const monitors = data.get("monitors") orelse return "invalid reply";
         if (monitors != .array) return "invalid reply";
@@ -1311,7 +1311,7 @@ fn compositeDesktopResource(
                 try out.appendSlice(allocator, "{\"error\":\"invalid reply\"}");
                 continue;
             }
-            if (compositeHelperError(item.field, parsed.value.object)) |label| {
+            if (compositeHelperError(item.field, parsed.value.object, response.len)) |label| {
                 if (std.mem.eql(u8, label, "rejected")) {
                     try out.appendSlice(allocator, "{\"error\":\"rejected\"}");
                 } else {

@@ -70,6 +70,13 @@ pub const ParseOutcome = union(enum) {
     invalid,
 };
 
+/// Validate a capabilities response value with the same raw-size bound used
+/// by parseResponse. Used by callers that already parsed the reply envelope.
+pub fn validateBoundedRoot(value: JsonValue, raw_len: usize) ?Capabilities {
+    if (raw_len > max_response_bytes) return null;
+    return validateRoot(value);
+}
+
 pub fn parseResponse(
     allocator: std.mem.Allocator,
     response: []const u8,
