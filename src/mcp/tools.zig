@@ -1079,10 +1079,17 @@ fn rfbClipboardResource(allocator: std.mem.Allocator, arguments: JsonValue, dead
         cancel.deinit();
     }
     const client = getClient(arguments) catch return error.ResourceUnavailable;
-    const generation_before = client.clipboardGeneration();
-    client.requestUpdate(true) catch return error.ResourceUnavailable;
-    const observed = client.waitForClipboardChange(generation_before, deadline) catch return error.ResourceUnavailable;
-    if (!observed) return error.ResourceUnavailable;
+    // RFB is last-observed: consume already-queued messages so newer
+    // clipboard observations supersede the cache, and return the cached
+    // observation when the connection is healthy. Only wait for a first
+    // observation when none is known.
+    _ = client.drainQueuedServerMessages() catch return error.ResourceUnavailable;
+    if (client.getClipboard() == null) {
+        const generation_before = client.clipboardGeneration();
+        client.requestUpdate(true) catch return error.ResourceUnavailable;
+        const observed = client.waitForClipboardChange(generation_before, deadline) catch return error.ResourceUnavailable;
+        if (!observed) return error.ResourceUnavailable;
+    }
     const text = client.getClipboard() orelse return error.ResourceUnavailable;
     return .{ .text = .{ .body = try latin1ToUtf8(allocator, text), .mime_type = "text/plain" } };
 }
@@ -9974,7 +9981,7 @@ test "desktop clipboard resource consumes queued RFB cut text after update" {
     var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
     var agent = TestAgent{
         .listener = try h_addr.listen(.{}),
-        .clipboard_responses = .{ "{\"status\":\"error\",\"message\":\"Unknown command: clipboard_get\"}\n", null, null, null, null, null, null, null, null, null },
+        .clipboard_responses = .{ "{\"status\":\"error\",\"message\":\"Unknown command: clipboard_get\"}\n", "{\"status\":\"error\",\"message\":\"Unknown command: clipboard_get\"}\n", null, null, null, null, null, null, null, null },
     };
     defer agent.close();
     try agent.start();
@@ -10009,6 +10016,18 @@ test "desktop clipboard resource consumes queued RFB cut text after update" {
     };
     try std.testing.expectEqualStrings("text/plain", txt.mime_type);
     try std.testing.expectEqualStrings("queued-after-frame", txt.body);
+
+    // A second read returns the last complete observation on the healthy
+    // connection without requiring another ServerCutText frame.
+    const second_start = monotonic.nowNs();
+    const res2 = try readResource(arena.allocator(), "desktop://t/clipboard");
+    const txt2 = switch (res2) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("queued-after-frame", txt2.body);
+    try std.testing.expect(monotonic.nowNs() - second_start < 500 * std.time.ns_per_ms);
+
     var waited: usize = 0;
     while (!fixture.request_seen.load(.acquire) and waited < 500) : (waited += 1) {
         std.Thread.sleep(1 * std.time.ns_per_ms);

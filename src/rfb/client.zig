@@ -978,10 +978,11 @@ pub const Client = struct {
     pub fn waitForClipboardChange(self: *Client, generation_before: u32, deadline_ns: u64) ClientError!bool {
         if (deadline_ns == 0) return false;
         // Scope the read deadline to this wait so a partial message cannot
-        // block past the caller's absolute deadline.
+        // block past the caller's absolute deadline. setReadDeadline(0)
+        // also restores the socket's default SO_RCVTIMEO.
         const saved_deadline = self.read_deadline_ns;
         self.read_deadline_ns = deadline_ns;
-        defer self.read_deadline_ns = saved_deadline;
+        defer self.setReadDeadline(saved_deadline);
         while (self.clipboard_generation == generation_before) {
             const s = self.stream orelse return error.Disconnected;
             if (monotonic.nowNs() >= deadline_ns) return false;
@@ -992,6 +993,30 @@ pub const Client = struct {
             _ = try self.receiveNextServerMessage();
         }
         return true;
+    }
+
+    /// Consume all server messages already queued on the socket without
+    /// waiting. Framebuffer updates and other messages are processed (so
+    /// stream state stays aligned), and any complete ServerCutText installs
+    /// the newest clipboard observation. Returns true if a clipboard
+    /// observation was installed while draining.
+    pub fn drainQueuedServerMessages(self: *Client) ClientError!bool {
+        var saw_clipboard = false;
+        while (true) {
+            const s = self.stream orelse return error.Disconnected;
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = s.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 0) catch return error.Disconnected;
+            if (rc == 0) break;
+            switch (try self.receiveNextServerMessage()) {
+                .clipboard => saw_clipboard = true,
+                .update, .other => {},
+            }
+        }
+        return saw_clipboard;
     }
 
     /// Applies one FramebufferUpdate message. Returns true when the rects
@@ -1494,6 +1519,11 @@ test "drainInflight consumes owed responses and idle returns immediately" {
     try std.testing.expectEqual(@as(usize, 0), conn.client.pending_updates.items.len);
 }
 
+fn delayedCutTextThread(s: std.net.Stream, text: []const u8, delay_ms: u64) void {
+    std.Thread.sleep(delay_ms * std.time.ns_per_ms);
+    writeServerCutText(s, text) catch {};
+}
+
 fn writeServerCutText(s: std.net.Stream, text: []const u8) !void {
     var hdr: [8]u8 = undefined;
     hdr[0] = 3; // server_cut_text
@@ -1554,6 +1584,55 @@ test "waitForClipboardChange bounds partial frame read by its deadline" {
     const elapsed = monotonic.nowNs() - start;
     try std.testing.expect(elapsed < 500 * std.time.ns_per_ms);
     try std.testing.expectEqual(@as(u64, 0), conn.client.read_deadline_ns);
+}
+
+test "successful clipboard wait restores default socket read timeout" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 4, 2);
+    defer conn.deinit();
+    try std.testing.expectEqual(@as(u64, 0), conn.client.read_deadline_ns);
+
+    try writeServerCutText(conn.server, "first");
+    const before = conn.client.clipboardGeneration();
+    try std.testing.expect(try conn.client.waitForClipboardChange(before, monotonic.nowNs() + 100 * std.time.ns_per_ms));
+    try std.testing.expectEqual(@as(u64, 0), conn.client.read_deadline_ns);
+
+    // A successful short wait must not leave a ~100ms SO_RCVTIMEO behind:
+    // this next message arrives after 180ms and must use the default timeout.
+    const t = try std.Thread.spawn(.{}, delayedCutTextThread, .{ conn.server, "second", 180 });
+    var joined = false;
+    defer if (!joined) t.join();
+    _ = try conn.client.receiveNextServerMessage();
+    t.join();
+    joined = true;
+    try std.testing.expectEqualStrings("second", conn.client.getClipboard().?);
+}
+
+test "drainQueuedServerMessages installs newer clipboard observations" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 4, 2);
+    defer conn.deinit();
+
+    try writeServerCutText(conn.server, "first");
+    try std.testing.expect(conn.client.waitForData(200));
+    try std.testing.expect(try conn.client.drainQueuedServerMessages());
+    try std.testing.expectEqualStrings("first", conn.client.getClipboard().?);
+
+    // Queued update + newer cut text in one write supersedes the cache.
+    const text = "second";
+    var combined: [4 + 8 + text.len]u8 = undefined;
+    @memset(combined[0..4], 0);
+    combined[4] = 3;
+    combined[5] = 0;
+    combined[6] = 0;
+    combined[7] = 0;
+    std.mem.writeInt(u32, combined[8..12], @intCast(text.len), .big);
+    @memcpy(combined[12..], text);
+    try writeServer(conn.server, &combined);
+    try std.testing.expect(conn.client.waitForData(200));
+    try std.testing.expect(try conn.client.drainQueuedServerMessages());
+    try std.testing.expectEqualStrings("second", conn.client.getClipboard().?);
+    try std.testing.expect(!try conn.client.drainQueuedServerMessages());
 }
 
 test "failed ServerCutText read preserves the previous clipboard buffer" {

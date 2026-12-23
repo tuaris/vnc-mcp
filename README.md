@@ -124,10 +124,13 @@ In composite state, per-field helper errors are normalized to `{"error":"unavail
 (transport/connect failure), `{"error":"deadline expired"}`, `{"error":"rejected"}` (non-ok
 helper envelope), or `{"error":"invalid reply"}` (malformed JSON or wrong payload shape).
 Companion views validate their expected envelopes and return `Resource unavailable` on rejection
-or malformed data. RFB clipboard resource reads consume pending server messages across
-framebuffer updates, convert classic Latin-1 `ServerCutText` bytes to UTF-8, report an observed
-empty clipboard as empty text, and return `Resource unavailable` if no complete clipboard
-observation arrives before the shared deadline or the read fails.
+or malformed data. RFB clipboard reads are last-observed rather than an on-demand fetch: queued
+server messages are drained across framebuffer updates so newer complete `ServerCutText`
+observations supersede the cache, and a healthy connection that already has an observation
+returns it (including an observed empty clipboard converted from classic Latin-1 to UTF-8).
+Only when no observation is known does the read wait up to the shared deadline for the first
+complete clipboard frame; no observation or a transport/framing failure returns
+`Resource unavailable`.
 
 ## Architecture
 
