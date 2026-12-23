@@ -20,16 +20,17 @@ pub const Request = struct {
 };
 
 fn jsonEscape(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    // Count needed size
+    // Count needed size. All JSON control characters (U+0000..U+001F) must
+    // be escaped; form feed and backspace are valid clipboard/desktop data.
     var size: usize = 0;
     for (input) |ch| {
         size += switch (ch) {
-            '"', '\\' => 2,
-            '\n', '\r', '\t' => 2,
-            else => 1,
+            '"', '\\', '\n', '\r', '\t' => 2,
+            else => if (ch < 0x20) 6 else 1,
         };
     }
     const result = try allocator.alloc(u8, size);
+    const hex = "0123456789abcdef";
     var i: usize = 0;
     for (input) |ch| {
         switch (ch) {
@@ -59,8 +60,18 @@ fn jsonEscape(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
                 i += 2;
             },
             else => {
-                result[i] = ch;
-                i += 1;
+                if (ch < 0x20) {
+                    result[i] = '\\';
+                    result[i + 1] = 'u';
+                    result[i + 2] = '0';
+                    result[i + 3] = '0';
+                    result[i + 4] = hex[ch >> 4];
+                    result[i + 5] = hex[ch & 0x0f];
+                    i += 6;
+                } else {
+                    result[i] = ch;
+                    i += 1;
+                }
             },
         }
     }
@@ -1563,7 +1574,7 @@ test "MCP resource list, templates, and text reads use JSON-RPC shapes" {
     var agent = McpScriptedAgent{
         .listener = try h_addr.listen(.{}),
         .window_list_reply = "{\"status\":\"ok\",\"data\":{\"windows\":[{\"title\":\"Editor\"}]}}\n",
-        .clipboard_reply = "{\"status\":\"ok\",\"data\":{\"text\":\"agent <clip>\"}}\n",
+        .clipboard_reply = "{\"status\":\"ok\",\"data\":{\"text\":\"line 1\\nline 2\\u000cpage\\b \\u00e9\"}}\n",
     };
     defer agent.close();
     try agent.start();
@@ -1636,7 +1647,7 @@ test "MCP resource list, templates, and text reads use JSON-RPC shapes" {
     const clip_contents = clip_resp.object.get("result").?.object.get("contents").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), clip_contents.len);
     try std.testing.expectEqualStrings("text/plain", clip_contents[0].object.get("mimeType").?.string);
-    try std.testing.expectEqualStrings("agent <clip>", clip_contents[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("line 1\nline 2\x0cpage\x08 \xc3\xa9", clip_contents[0].object.get("text").?.string);
 
     const missing_params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"uri\":\"desktop://missing\"}", .{});
     try server.handleResourcesRead(JsonValue{ .integer = 5 }, missing_params);

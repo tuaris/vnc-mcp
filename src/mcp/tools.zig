@@ -771,6 +771,68 @@ pub const ResourceContent = union(enum) {
 };
 
 const resource_budget_ns: u64 = 10 * std.time.ns_per_s;
+/// Test-only override for the shared resource-read deadline.
+pub var test_resource_budget_ns: ?u64 = null;
+
+fn resourceBudgetNs() u64 {
+    return test_resource_budget_ns orelse resource_budget_ns;
+}
+
+fn isEndpointUriUnreserved(ch: u8) bool {
+    return (ch >= 'a' and ch <= 'z') or
+        (ch >= 'A' and ch <= 'Z') or
+        (ch >= '0' and ch <= '9') or
+        ch == '-' or ch == '.' or ch == '_' or ch == '~';
+}
+
+fn hexDigit(ch: u8) ?u8 {
+    if (ch >= '0' and ch <= '9') return ch - '0';
+    if (ch >= 'a' and ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' and ch <= 'F') return ch - 'A' + 10;
+    return null;
+}
+
+/// Canonical percent-encoding for endpoint IDs in resource URI authorities.
+/// Simple IDs are unchanged; reserved bytes (`/`, quotes, spaces, `%`, ...)
+/// are encoded so listings stay valid URIs and round-trip exactly.
+fn percentEncodeEndpointId(allocator: std.mem.Allocator, id: []const u8) ![]u8 {
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    const hex = "0123456789ABCDEF";
+    for (id) |ch| {
+        if (isEndpointUriUnreserved(ch)) {
+            try out.append(allocator, ch);
+        } else {
+            try out.append(allocator, '%');
+            try out.append(allocator, hex[ch >> 4]);
+            try out.append(allocator, hex[ch & 0x0f]);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn percentDecodeEndpointId(allocator: std.mem.Allocator, encoded: []const u8) ![]u8 {
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < encoded.len) {
+        const ch = encoded[i];
+        if (ch == '%') {
+            if (i + 2 >= encoded.len) return error.InvalidEndpointUri;
+            const hi = hexDigit(encoded[i + 1]) orelse return error.InvalidEndpointUri;
+            const lo = hexDigit(encoded[i + 2]) orelse return error.InvalidEndpointUri;
+            try out.append(allocator, (hi << 4) | lo);
+            i += 3;
+        } else if (isEndpointUriUnreserved(ch)) {
+            try out.append(allocator, ch);
+            i += 1;
+        } else {
+            return error.InvalidEndpointUri;
+        }
+    }
+    if (out.items.len == 0) return error.InvalidEndpointUri;
+    return out.toOwnedSlice(allocator);
+}
 
 fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
     const escaped = try helper.jsonEscape(allocator, text);
@@ -842,14 +904,16 @@ pub fn buildResourceList(allocator: std.mem.Allocator) ![]u8 {
     );
     if (global_registry) |reg| {
         for (reg.endpoints) |ep| {
-            const base = try std.fmt.allocPrint(allocator, "desktop://{s}", .{ep.id});
+            const encoded_id = try percentEncodeEndpointId(allocator, ep.id);
+            defer allocator.free(encoded_id);
+            const base = try std.fmt.allocPrint(allocator, "desktop://{s}", .{encoded_id});
             defer allocator.free(base);
             {
                 const name = try std.fmt.allocPrint(allocator, "Desktop state: {s}", .{ep.id});
                 defer allocator.free(name);
                 try appendResourceDescriptor(allocator, &out, &first, base, name, "Composite endpoint, protocol, and live desktop state.", "application/json");
             }
-            {
+            if (ep.winmcpEnabled() or ep.vncEnabled()) {
                 const uri = try std.fmt.allocPrint(allocator, "{s}/screenshot", .{base});
                 defer allocator.free(uri);
                 const name = try std.fmt.allocPrint(allocator, "Desktop screenshot: {s}", .{ep.id});
@@ -908,20 +972,50 @@ fn endpointArguments(allocator: std.mem.Allocator, endpoint_id: []const u8) !Jso
     return JsonValue{ .object = obj };
 }
 
+const HelperJsonShape = enum { windows, ui_tree };
+
 fn helperJsonResource(
     allocator: std.mem.Allocator,
     ep: *const registry_mod.Endpoint,
     arguments: JsonValue,
     command: []const u8,
     params: ?[]const u8,
+    shape: HelperJsonShape,
     deadline: u64,
 ) !ResourceContent {
     if (!ep.winmcpEnabled()) return error.ResourceUnavailable;
     const timeout = helperTimeoutForDeadline(deadline) orelse return error.ResourceUnavailable;
     const response = callHelperWithDeadline(allocator, arguments, command, params, timeout, deadline) catch return error.ResourceUnavailable;
-    if (helperClassifyReply(allocator, response, command) != .ok) {
+    const parsed = std.json.parseFromSlice(JsonValue, allocator, response, .{ .ignore_unknown_fields = true }) catch {
         allocator.free(response);
         return error.ResourceUnavailable;
+    };
+    defer parsed.deinit();
+    const root = if (parsed.value == .object) parsed.value.object else {
+        allocator.free(response);
+        return error.ResourceUnavailable;
+    };
+    if (helperClassifyParsedReply(root, command) != .ok) {
+        allocator.free(response);
+        return error.ResourceUnavailable;
+    }
+    const data = if (root.get("data")) |d| (if (d == .object) d.object else null) else null;
+    if (data == null) {
+        allocator.free(response);
+        return error.ResourceUnavailable;
+    }
+    switch (shape) {
+        .windows => {
+            const windows = data.?.get("windows") orelse {
+                allocator.free(response);
+                return error.ResourceUnavailable;
+            };
+            if (windows != .array) {
+                allocator.free(response);
+                return error.ResourceUnavailable;
+            }
+        },
+        .ui_tree => {},
     }
     return .{ .text = .{ .body = response, .mime_type = "application/json" } };
 }
@@ -964,11 +1058,11 @@ fn rfbClipboardResource(allocator: std.mem.Allocator, arguments: JsonValue, dead
         cancel.deinit();
     }
     const client = getClient(arguments) catch return error.ResourceUnavailable;
+    const generation_before = client.clipboardGeneration();
     client.requestUpdate(true) catch return error.ResourceUnavailable;
-    if (client.waitForData(500)) {
-        _ = client.receiveUpdate() catch {};
-    }
-    const text = client.getClipboard() orelse "";
+    const observed = client.waitForClipboardChange(generation_before, deadline) catch return error.ResourceUnavailable;
+    if (!observed) return error.ResourceUnavailable;
+    const text = client.getClipboard() orelse return error.ResourceUnavailable;
     return .{ .text = .{ .body = try allocator.dupe(u8, text), .mime_type = "text/plain" } };
 }
 
@@ -1052,6 +1146,36 @@ fn monitorScreenshotResource(
     return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta } };
 }
 
+/// Classify a composite-state helper reply. Returns null when the reply has
+/// the expected success envelope and field shape, otherwise the normalized
+/// per-field error label.
+fn compositeHelperError(field: []const u8, root: std.json.ObjectMap) ?[]const u8 {
+    const status_val = root.get("status") orelse return "invalid reply";
+    if (status_val != .string) return "invalid reply";
+    if (!std.mem.eql(u8, status_val.string, "ok")) return "rejected";
+    const data_val = root.get("data") orelse return "invalid reply";
+    if (data_val != .object) return "invalid reply";
+    const data = data_val.object;
+    if (std.mem.eql(u8, field, "capabilities")) {
+        const version = data.get("version") orelse return "invalid reply";
+        const protocol = data.get("protocol") orelse return "invalid reply";
+        if (version != .string or protocol != .integer) return "invalid reply";
+    } else if (std.mem.eql(u8, field, "screen_info")) {
+        const monitors = data.get("monitors") orelse return "invalid reply";
+        if (monitors != .array) return "invalid reply";
+    } else if (std.mem.eql(u8, field, "cursor_position")) {
+        const x = data.get("x") orelse return "invalid reply";
+        const y = data.get("y") orelse return "invalid reply";
+        if (x != .integer or y != .integer) return "invalid reply";
+    } else if (std.mem.eql(u8, field, "active_window")) {
+        const title = data.get("title") orelse return "invalid reply";
+        if (title != .string) return "invalid reply";
+    } else {
+        return "invalid reply";
+    }
+    return null;
+}
+
 fn compositeDesktopResource(
     allocator: std.mem.Allocator,
     ep: *const registry_mod.Endpoint,
@@ -1105,6 +1229,18 @@ fn compositeDesktopResource(
                 continue;
             };
             defer parsed.deinit();
+            if (parsed.value != .object) {
+                try out.appendSlice(allocator, "{\"error\":\"invalid reply\"}");
+                continue;
+            }
+            if (compositeHelperError(item.field, parsed.value.object)) |label| {
+                if (std.mem.eql(u8, label, "rejected")) {
+                    try out.appendSlice(allocator, "{\"error\":\"rejected\"}");
+                } else {
+                    try out.appendSlice(allocator, "{\"error\":\"invalid reply\"}");
+                }
+                continue;
+            }
             const serialized = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(parsed.value, .{})});
             defer allocator.free(serialized);
             try out.appendSlice(allocator, serialized);
@@ -1116,13 +1252,13 @@ fn compositeDesktopResource(
 }
 
 fn readDesktopResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, tail: []const u8) !ResourceContent {
-    const deadline = nowNs() + resource_budget_ns;
+    const deadline = nowNs() + resourceBudgetNs();
     const arguments = try endpointArguments(allocator, ep.id);
     if (tail.len == 0) return compositeDesktopResource(allocator, ep, arguments, deadline);
     if (std.mem.eql(u8, tail, "/screenshot")) return screenshotResource(allocator, ep, arguments, deadline);
     if (std.mem.eql(u8, tail, "/clipboard")) return clipboardResource(allocator, ep, arguments, deadline);
-    if (std.mem.eql(u8, tail, "/windows")) return helperJsonResource(allocator, ep, arguments, "window_list", null, deadline);
-    if (std.mem.eql(u8, tail, "/ui-tree")) return helperJsonResource(allocator, ep, arguments, "ui_tree", "\"depth\":3", deadline);
+    if (std.mem.eql(u8, tail, "/windows")) return helperJsonResource(allocator, ep, arguments, "window_list", null, .windows, deadline);
+    if (std.mem.eql(u8, tail, "/ui-tree")) return helperJsonResource(allocator, ep, arguments, "ui_tree", "\"depth\":3", .ui_tree, deadline);
     if (std.mem.startsWith(u8, tail, "/monitor/")) {
         const rest = tail["/monitor/".len..];
         const suffix = "/screenshot";
@@ -1143,27 +1279,30 @@ fn readDesktopResource(allocator: std.mem.Allocator, ep: *const registry_mod.End
 pub fn readResource(allocator: std.mem.Allocator, uri: []const u8) !ResourceContent {
     if (std.mem.startsWith(u8, uri, "vnc://screenshot")) {
         const prefix = "vnc://screenshot";
-        var endpoint_id: ?[]const u8 = null;
+        var endpoint_id: ?[]u8 = null;
         if (uri.len > prefix.len) {
             if (uri[prefix.len] != '/') return error.ResourceNotFound;
-            const id = uri[prefix.len + 1 ..];
-            if (id.len == 0 or std.mem.indexOfScalar(u8, id, '/') != null) return error.ResourceNotFound;
-            endpoint_id = id;
+            const encoded = uri[prefix.len + 1 ..];
+            if (encoded.len == 0 or std.mem.indexOfScalar(u8, encoded, '/') != null) return error.ResourceNotFound;
+            endpoint_id = percentDecodeEndpointId(allocator, encoded) catch return error.ResourceNotFound;
         }
+        defer if (endpoint_id) |id| allocator.free(id);
         const reg = global_registry orelse return error.ResourceUnavailable;
         const ep = if (endpoint_id) |id|
             (reg.getById(id) orelse return error.ResourceNotFound)
         else
             (reg.getDefault() orelse return error.ResourceUnavailable);
-        const deadline = nowNs() + resource_budget_ns;
+        const deadline = nowNs() + resourceBudgetNs();
         const arguments = try endpointArguments(allocator, ep.id);
         return screenshotResource(allocator, ep, arguments, deadline);
     }
     if (!std.mem.startsWith(u8, uri, "desktop://")) return error.ResourceNotFound;
     const rest = uri["desktop://".len..];
     const slash = std.mem.indexOfScalar(u8, rest, '/');
-    const id = if (slash) |p| rest[0..p] else rest;
-    if (id.len == 0) return error.ResourceNotFound;
+    const encoded_id = if (slash) |p| rest[0..p] else rest;
+    if (encoded_id.len == 0) return error.ResourceNotFound;
+    const id = percentDecodeEndpointId(allocator, encoded_id) catch return error.ResourceNotFound;
+    defer allocator.free(id);
     const reg = global_registry orelse return error.ResourceUnavailable;
     const ep = reg.getById(id) orelse return error.ResourceNotFound;
     const tail = if (slash) |p| rest[p..] else "";
@@ -5539,6 +5678,117 @@ const RfbTwoClipboardFixture = struct {
     }
 };
 
+/// RFB peer for resource clipboard fallback: completes handshake/setup,
+/// waits for the client's FramebufferUpdateRequest, then either sends an
+/// empty FramebufferUpdate followed immediately by ServerCutText in one TCP
+/// write, or stays silent until the deadline.
+const RfbClipboardResourceFixture = struct {
+    const Mode = enum { queued_frame_then_cut, silent, eof_after_request };
+
+    listener: std.net.Server,
+    mode: Mode,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+    closed: bool = false,
+    request_seen: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    failure: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    fn init(mode: Mode) !RfbClipboardResourceFixture {
+        var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+        return .{ .listener = try addr.listen(.{}), .mode = mode };
+    }
+
+    fn start(self: *RfbClipboardResourceFixture) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn close(self: *RfbClipboardResourceFixture) void {
+        if (self.closed) return;
+        self.closed = true;
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.thread = null;
+        self.listener.deinit();
+    }
+
+    fn run(self: *RfbClipboardResourceFixture) void {
+        var conn: ?std.net.Stream = null;
+        while (!self.stop.load(.acquire)) {
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = self.listener.stream.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch return;
+            if (rc == 0) continue;
+            const accepted = self.listener.accept() catch return;
+            conn = accepted.stream;
+            break;
+        }
+        const s = conn orelse return;
+        defer s.close();
+        const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
+        std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        rfbServerFullHandshakeT(s) catch {
+            self.failure.store(true, .release);
+            return;
+        };
+        var buf: [4096]u8 = undefined;
+        var plen: usize = 0;
+        var saw_request = false;
+        while (!self.stop.load(.acquire) and !saw_request) {
+            while (plen > 0) {
+                const typ = buf[0];
+                const need: usize = switch (typ) {
+                    0 => 20,
+                    2 => blk: {
+                        if (plen < 4) break;
+                        const count = std.mem.readInt(u16, buf[2..4], .big);
+                        break :blk 4 + @as(usize, count) * 4;
+                    },
+                    3 => 10,
+                    else => break,
+                };
+                if (plen < need) break;
+                if (typ == 3) {
+                    saw_request = true;
+                    self.request_seen.store(true, .release);
+                }
+                const rest = plen - need;
+                std.mem.copyForwards(u8, buf[0..rest], buf[need..plen]);
+                plen = rest;
+                if (saw_request) break;
+            }
+            if (saw_request) break;
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = s.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch break;
+            if (rc == 0) continue;
+            if (plen >= buf.len) break;
+            const n = s.read(buf[plen..]) catch break;
+            if (n == 0) break;
+            plen += n;
+        }
+        if (self.mode == .queued_frame_then_cut and saw_request) {
+            const text = "queued-after-frame";
+            var msg: [4 + 8 + text.len]u8 = undefined;
+            @memset(msg[0..4], 0);
+            msg[4] = 3;
+            msg[5] = 0;
+            msg[6] = 0;
+            msg[7] = 0;
+            std.mem.writeInt(u32, msg[8..12], @intCast(text.len), .big);
+            @memcpy(msg[12..], text);
+            s.writeAll(&msg) catch self.failure.store(true, .release);
+        }
+        if (self.mode == .eof_after_request and saw_request) return;
+        while (!self.stop.load(.acquire)) std.Thread.sleep(5 * std.time.ns_per_ms);
+    }
+};
+
 fn waitRfbTwoFixtureDone(fixture: *RfbTwoClipboardFixture, idx: usize) !void {
     var waited: usize = 0;
     while (!fixture.complete[idx].load(.acquire) and waited < 500) : (waited += 1) {
@@ -9558,6 +9808,268 @@ test "desktop resources serve composite state and agent views" {
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "vnc://screenshots"));
     try std.testing.expectError(error.ResourceUnavailable, readResource(arena.allocator(), "desktop://vnc/windows"));
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "http://example"));
+}
+
+test "desktop resource URIs percent-encode endpoint ids and round trip" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg =
+        \\{"endpoints":[
+        \\ {"id":"a/b","host":"127.0.0.1","protocols":{}},
+        \\ {"id":"a\"b\\c","host":"127.0.0.1","protocols":{}},
+        \\ {"id":"sp ace","host":"127.0.0.1","protocols":{}}
+        \\]}
+    ;
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const list_json = try buildResourceList(arena.allocator());
+    const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), list_json, .{});
+    defer parsed.deinit();
+    const resources = parsed.value.array.items;
+    try std.testing.expectEqual(@as(usize, 4), resources.len);
+    try std.testing.expect(resourceHasUri(resources, "desktop://a%2Fb"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://a%22b%5Cc"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://sp%20ace"));
+
+    const pairs = [_]struct { uri: []const u8, id: []const u8 }{
+        .{ .uri = "desktop://a%2Fb", .id = "a/b" },
+        .{ .uri = "desktop://a%22b%5Cc", .id = "a\"b\\c" },
+        .{ .uri = "desktop://sp%20ace", .id = "sp ace" },
+    };
+    for (pairs) |pair| {
+        const res = try readResource(arena.allocator(), pair.uri);
+        const txt = switch (res) {
+            .text => |t| t,
+            else => return error.TestUnexpectedResult,
+        };
+        const body = try std.json.parseFromSlice(JsonValue, arena.allocator(), txt.body, .{});
+        defer body.deinit();
+        try std.testing.expectEqualStrings(pair.id, body.value.object.get("endpoint").?.object.get("id").?.string);
+    }
+
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://a b"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://a%2"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://a%ZZb"));
+}
+
+test "desktop resource helper envelopes are validated" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1}}\n",
+        .screen_info_resp = "{\"status\":\"error\",\"message\":\"No screen info\"}\n",
+        .cursor_resp = "{\"status\":\"ok\",\"data\":[]}\n",
+        .active_window_resp = "{\"status\":\"ok\",\"data\":[]}\n",
+        .window_list_resp = "{\"status\":\"ok\",\"data\":{}}\n",
+        .ui_tree_resp = "{\"status\":\"ok\",\"data\":[]}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"winmcp\":{{\"port\":{d}}}}}}}]}}",
+        .{agent.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    const state = try readResource(arena.allocator(), "desktop://t");
+    const text = switch (state) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), text.body, .{});
+    defer parsed.deinit();
+    const wm = parsed.value.object.get("winmcp").?.object;
+    try std.testing.expectEqualStrings("0.9.0", wm.get("capabilities").?.object.get("data").?.object.get("version").?.string);
+    try std.testing.expectEqualStrings("rejected", wm.get("screen_info").?.object.get("error").?.string);
+    try std.testing.expectEqualStrings("invalid reply", wm.get("cursor_position").?.object.get("error").?.string);
+    try std.testing.expectEqualStrings("invalid reply", wm.get("active_window").?.object.get("error").?.string);
+    try std.testing.expectError(error.ResourceUnavailable, readResource(arena.allocator(), "desktop://t/windows"));
+    try std.testing.expectError(error.ResourceUnavailable, readResource(arena.allocator(), "desktop://t/ui-tree"));
+}
+
+test "desktop clipboard resource consumes queued RFB cut text after update" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var fixture = try RfbClipboardResourceFixture.init(.queued_frame_then_cut);
+    defer fixture.close();
+    try fixture.start();
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .clipboard_responses = .{ "{\"status\":\"error\",\"message\":\"Unknown command: clipboard_get\"}\n", null, null, null, null, null, null, null, null, null },
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"winmcp\":{{\"port\":{d}}},\"vnc\":{{\"port\":{d}}}}}}}]}}",
+        .{ agent.listener.listen_address.getPort(), fixture.listener.listen_address.getPort() },
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const res = try readResource(arena.allocator(), "desktop://t/clipboard");
+    const txt = switch (res) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("text/plain", txt.mime_type);
+    try std.testing.expectEqualStrings("queued-after-frame", txt.body);
+    var waited: usize = 0;
+    while (!fixture.request_seen.load(.acquire) and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.request_seen.load(.acquire));
+    try std.testing.expect(!fixture.failure.load(.acquire));
+}
+
+test "desktop clipboard resource bounds RFB observation by resource deadline" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var fixture = try RfbClipboardResourceFixture.init(.silent);
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"vnc\":{{\"port\":{d}}}}}}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    test_resource_budget_ns = 200 * std.time.ns_per_ms;
+    defer test_resource_budget_ns = null;
+    const start = monotonic.nowNs();
+    try std.testing.expectError(error.ResourceUnavailable, readResource(arena.allocator(), "desktop://t/clipboard"));
+    const elapsed = monotonic.nowNs() - start;
+    try std.testing.expect(elapsed < 800 * std.time.ns_per_ms);
+    try std.testing.expect(fixture.request_seen.load(.acquire));
+}
+
+test "desktop clipboard resource surfaces RFB receive failure" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var fixture = try RfbClipboardResourceFixture.init(.eof_after_request);
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"vnc\":{{\"port\":{d}}}}}}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    test_resource_budget_ns = 800 * std.time.ns_per_ms;
+    defer test_resource_budget_ns = null;
+    const start = monotonic.nowNs();
+    try std.testing.expectError(error.ResourceUnavailable, readResource(arena.allocator(), "desktop://t/clipboard"));
+    const elapsed = monotonic.nowNs() - start;
+    try std.testing.expect(elapsed < 700 * std.time.ns_per_ms);
 }
 
 test "cursor-specific screenshot rejection retries raw on all capture consumers" {

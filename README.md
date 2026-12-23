@@ -112,9 +112,19 @@ Read-only MCP resources expose endpoint state and desktop views without a tool c
 | `desktop://{endpoint}/clipboard` | Plain-text desktop clipboard; WinMCP agent with RFB fallback |
 
 `resources/list` is built from the configured endpoints and enabled protocols: WinMCP-only views
-are not listed for VNC-only endpoints. `resources/templates/list` advertises the parameterized
-template forms. Each resource read shares a 10-second deadline across helper/screenshot steps;
-subscriptions are not advertised.
+are not listed for VNC-only endpoints, and protocol-less endpoints only list composite state.
+Endpoint IDs must be non-empty, NUL-free, and unique; IDs are percent-encoded in resource URIs
+(RFC 3986 unreserved bytes unchanged, reserved bytes such as `/`, quotes, spaces, and `%`
+encoded), so listed URIs round-trip exactly. `resources/templates/list` advertises the
+parameterized template forms. Each resource read shares a 10-second deadline across
+helper/screenshot steps; subscriptions are not advertised. In composite state, per-field helper
+errors are normalized to `{"error":"unavailable"}` (transport/connect failure),
+`{"error":"deadline expired"}`, `{"error":"rejected"}` (non-ok helper envelope), or
+`{"error":"invalid reply"}` (malformed JSON or wrong payload shape). Companion views validate
+their expected envelopes and return `Resource unavailable` on rejection or malformed data. RFB
+clipboard resource reads consume pending server messages across framebuffer updates, report an
+observed empty clipboard as empty text, and return `Resource unavailable` if no complete
+clipboard observation arrives before the shared deadline or the read fails.
 
 ## Architecture
 
