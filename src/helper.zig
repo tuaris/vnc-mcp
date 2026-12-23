@@ -530,6 +530,20 @@ pub const HelperConnection = struct {
         abort_ctx: ?*anyopaque,
         deadline_ns: u64,
     ) ![]u8 {
+        return self.callAbortWithDeadlineGen(request_json, timeout_secs, abort, abort_ctx, deadline_ns, null);
+    }
+
+    /// Like callAbortWithDeadline, and on success writes the stream
+    /// generation that delivered the reply to generation_out (when set).
+    pub fn callAbortWithDeadlineGen(
+        self: *HelperConnection,
+        request_json: []const u8,
+        timeout_secs: u32,
+        abort: ?AbortCheck,
+        abort_ctx: ?*anyopaque,
+        deadline_ns: u64,
+        generation_out: ?*u32,
+    ) ![]u8 {
         if (deadline_ns == 0) {
             self.mutex.lock();
         } else {
@@ -555,14 +569,21 @@ pub const HelperConnection = struct {
         self.stream_mutex.unlock();
 
         const first_result = self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx, deadline_ns);
-        if (first_result) |resp| return resp else |err| {
+        if (first_result) |resp| {
+            if (generation_out) |out| self.captureGeneration(out);
+            return resp;
+        } else |err| {
             switch (err) {
                 // The request never reached the socket: safe to retry on a
                 // fresh connection only if the deadline has not expired.
                 error.ConnectionFailed => {
                     self.disconnect();
                     if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
-                    return self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx, deadline_ns);
+                    const retry = self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx, deadline_ns);
+                    if (retry) |resp| {
+                        if (generation_out) |out| self.captureGeneration(out);
+                        return resp;
+                    } else |retry_err| return retry_err;
                 },
                 // The helper is busy processing the command we sent: a retry
                 // would run it twice.
@@ -582,6 +603,22 @@ pub const HelperConnection = struct {
                 else => return err,
             }
         }
+    }
+
+    fn captureGeneration(self: *HelperConnection, out: *u32) void {
+        self.stream_mutex.lock();
+        defer self.stream_mutex.unlock();
+        out.* = self.stream_generation;
+    }
+
+    /// Return the generation of the live authenticated stream, or null when
+    /// there is no live stream (never connected, dropped, or EOF pending).
+    pub fn liveStreamGeneration(self: *HelperConnection) ?u32 {
+        self.stream_mutex.lock();
+        defer self.stream_mutex.unlock();
+        const s = self.stream orelse return null;
+        if (!isSocketAlive(s.handle)) return null;
+        return self.stream_generation;
     }
 
     fn sendAndReceive(self: *HelperConnection, request_json: []const u8, timeout_secs: u32, abort: ?AbortCheck, abort_ctx: ?*anyopaque, deadline_ns: u64) ![]u8 {

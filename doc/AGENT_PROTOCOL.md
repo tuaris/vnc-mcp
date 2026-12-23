@@ -103,9 +103,13 @@ session state enum (`active`, `connected`, `connect_query`, `shadow`,
 `interactive` boolean, and an explicit lock enum (`locked`, `unlocked`,
 `unknown`). The validated response is cached per endpoint. An explicit
 `Unknown command: capabilities` error is cached as unsupported for older
-agents; malformed or rejected responses are not trusted or cached. Legacy
-protocol 1 agents and agents without the command continue to work without
-gating.
+agents; malformed or rejected responses are not trusted or cached. Minimal
+protocol 1 responses without `commands` or `native` lists continue without
+gating; when a legacy protocol 1 response includes either list, it gates the
+same way. Capability entries are bound to the helper stream generation and
+re-probed after reconnect before gating; the composite resource performs one
+fresh protocol 2 probe per read within its resource deadline so displayed
+session/monitor state stays current.
 
 When a valid response is available, advertised support gates requests:
 commands absent from `commands` fail with a clear unsupported error (or fall
@@ -114,6 +118,11 @@ back to RFB for agent-first tools), and native capabilities gate
 `desktop://{endpoint}` resource requests protocol 2 capabilities and exposes
 the negotiated snapshot (including session lock state, integrity, monitor
 layout, DPI, and command families) alongside the live desktop fields.
+
+Transport failures during the capability probe are reported as probe-phase
+pre-send failures for the requested command (the target command was not sent
+and remains eligible for RFB fallback where configured); ambiguous-delivery
+handling applies only after the target command itself may have been written.
 
 ## Commands
 

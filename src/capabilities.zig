@@ -357,23 +357,39 @@ fn fieldBool(map: std.json.ObjectMap, key: []const u8) ?bool {
     return value.bool;
 }
 
-/// Shared capability cache: one immutable entry per endpoint id. Entries are
-/// append-only and freed only on deinit, so pointers returned by get/put stay
-/// valid across concurrent lookups until shutdown quiescence.
+/// Shared capability cache: one refcounted entry per endpoint id. Entries
+/// carry the helper stream generation that produced them; put replaces the
+/// map entry while existing readers keep the old snapshot alive until release.
 pub const Cache = struct {
     allocator: std.mem.Allocator,
     mutex: std.Thread.Mutex = .{},
     entries: std.StringHashMap(*Entry),
 
     pub const Entry = struct {
+        refs: std.atomic.Value(u32),
+        allocator: std.mem.Allocator,
         key: []u8,
         raw: []u8,
         info: ?Capabilities,
         parsed: ?std.json.Parsed(JsonValue) = null,
+        generation: u32,
 
         pub fn available(self: *const Entry) ?*const Capabilities {
             if (self.info) |*info| return info;
             return null;
+        }
+
+        pub fn retain(self: *Entry) *Entry {
+            _ = self.refs.fetchAdd(1, .acq_rel);
+            return self;
+        }
+
+        pub fn release(self: *Entry) void {
+            if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            if (self.parsed) |*parsed| parsed.deinit();
+            self.allocator.free(self.raw);
+            self.allocator.free(self.key);
+            self.allocator.destroy(self);
         }
     };
 
@@ -387,87 +403,88 @@ pub const Cache = struct {
     pub fn deinit(self: *Cache) void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        var it = self.entries.iterator();
-        while (it.next()) |map_entry| {
-            const entry = map_entry.value_ptr.*;
-            if (entry.parsed) |*parsed| parsed.deinit();
-            self.allocator.free(entry.raw);
-            self.allocator.free(entry.key);
-            self.allocator.destroy(entry);
-        }
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry_ptr| entry_ptr.*.release();
         self.entries.deinit();
     }
 
-    pub fn get(self: *Cache, endpoint_id: []const u8) ?*const Entry {
+    /// Return a retained entry for endpoint_id; caller must release().
+    pub fn getRetained(self: *Cache, endpoint_id: []const u8) ?*Entry {
         self.mutex.lock();
         defer self.mutex.unlock();
-        return self.entries.get(endpoint_id);
+        if (self.entries.get(endpoint_id)) |entry| return entry.retain();
+        return null;
     }
 
-    /// Store an entry for endpoint_id. Takes ownership of raw and parsed on
-    /// all paths; when an entry already exists the new copy is freed and the
-    /// existing entry is returned.
+    /// Replace the entry for endpoint_id. Takes ownership of raw and parsed
+    /// and returns a retained entry; caller must release().
     pub fn put(
         self: *Cache,
         endpoint_id: []const u8,
         raw: []u8,
         parsed: ?std.json.Parsed(JsonValue),
         info: ?Capabilities,
-    ) !*const Entry {
-        var raw_owned: ?[]u8 = raw;
-        errdefer if (raw_owned) |buf| self.allocator.free(buf);
+        generation: u32,
+    ) !*Entry {
+        const raw_owned = raw;
         var parsed_owned = parsed;
-        errdefer if (parsed_owned) |*value| value.deinit();
 
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        if (self.entries.get(endpoint_id)) |existing| {
-            if (raw_owned) |buf| self.allocator.free(buf);
-            raw_owned = null;
+        const key = self.allocator.dupe(u8, endpoint_id) catch |err| {
             if (parsed_owned) |*value| value.deinit();
-            parsed_owned = null;
-            return existing;
-        }
-
-        const key = try self.allocator.dupe(u8, endpoint_id);
-        errdefer self.allocator.free(key);
-        const entry = try self.allocator.create(Entry);
-        errdefer self.allocator.destroy(entry);
-        try self.entries.put(key, entry);
-
+            self.allocator.free(raw_owned);
+            return err;
+        };
+        const entry = self.allocator.create(Entry) catch |err| {
+            self.allocator.free(key);
+            if (parsed_owned) |*value| value.deinit();
+            self.allocator.free(raw_owned);
+            return err;
+        };
         entry.* = .{
+            .refs = std.atomic.Value(u32).init(1),
+            .allocator = self.allocator,
             .key = key,
-            .raw = raw_owned.?,
+            .raw = raw_owned,
             .info = info,
             .parsed = parsed_owned,
+            .generation = generation,
         };
-        raw_owned = null;
-        parsed_owned = null;
-        return entry;
+
+        const old = if (self.entries.fetchRemove(endpoint_id)) |kv| kv.value else null;
+        self.entries.put(key, entry) catch |err| {
+            if (old) |old_entry| old_entry.release();
+            entry.release();
+            return err;
+        };
+        if (old) |old_entry| old_entry.release();
+        return entry.retain();
     }
 };
 
 fn testValidV2Json() []const u8 {
-    return 
-    \\{"status":"ok","data":{
-    \\ "version":"0.9.0","protocol":2,"port":9800,"bind":"0.0.0.0",
-    \\ "auth_enabled":false,"pid":4242,"image_path":"C:\\WinMCP\\winmcp.exe",
-    \\ "native":["screenshot","ocr","cursor_compose"],
-    \\ "commands":["capabilities","screen_info","shutdown"],
-    \\ "protocol_min":1,"auth_mode":"none","auth_modes":["none","vnc-des"],
-    \\ "features":["command_families","session_state","monitor_layout"],
-    \\ "session":{"id":3,"state":"active","interactive":true,"locked":"unlocked"},
-    \\ "integrity":"medium",
-    \\ "monitors":[{"x":0,"y":0,"w":1920,"h":1080,"primary":true},
-    \\              {"x":-1280,"y":0,"w":1280,"h":1024,"primary":false}],
-    \\ "monitors_complete":true,
-    \\ "dpi":144,"dpi_known":true,
-    \\ "command_families":{
-    \\   "capability":["capabilities","shutdown"],
-    \\   "screen":["screen_info"]
-    \\ }}}
+    const json =
+        \\{"status":"ok","data":{
+        \\ "version":"0.9.0","protocol":2,"port":9800,"bind":"0.0.0.0",
+        \\ "auth_enabled":false,"pid":4242,"image_path":"C:\\WinMCP\\winmcp.exe",
+        \\ "native":["screenshot","ocr","cursor_compose"],
+        \\ "commands":["capabilities","screen_info","shutdown"],
+        \\ "protocol_min":1,"auth_mode":"none","auth_modes":["none","vnc-des"],
+        \\ "features":["command_families","session_state","monitor_layout"],
+        \\ "session":{"id":3,"state":"active","interactive":true,"locked":"unlocked"},
+        \\ "integrity":"medium",
+        \\ "monitors":[{"x":0,"y":0,"w":1920,"h":1080,"primary":true},
+        \\              {"x":-1280,"y":0,"w":1280,"h":1024,"primary":false}],
+        \\ "monitors_complete":true,
+        \\ "dpi":144,"dpi_known":true,
+        \\ "command_families":{
+        \\   "capability":["capabilities","shutdown"],
+        \\   "screen":["screen_info"]
+        \\ }}}
     ;
+    return json;
 }
 
 test "valid protocol 2 response exposes parsed capability state" {
@@ -606,19 +623,30 @@ test "capability cache owns and frees its entries" {
         else => return error.TestUnexpectedResult,
     };
     const raw = try allocator.dupe(u8, testValidV2Json());
-    const entry = try cache.put("agent", raw, ok.parsed, ok.info);
+    const entry = try cache.put("agent", raw, ok.parsed, ok.info, 1);
+    defer entry.release();
+    try std.testing.expectEqual(@as(u32, 1), entry.generation);
     try std.testing.expect(entry.available() != null);
     try std.testing.expectEqualStrings("0.9.0", entry.available().?.version);
-    const hit = cache.get("agent") orelse return error.TestUnexpectedResult;
+    const hit = cache.getRetained("agent") orelse return error.TestUnexpectedResult;
+    defer hit.release();
+    try std.testing.expectEqual(entry, hit);
     try std.testing.expect(hit.available().?.supportsCommand("shutdown").?);
 
-    // A duplicate put discards the passed copy and returns the existing entry.
+    // A replacement publishes a new generation; the old retained snapshot
+    // stays valid for readers until released.
     const outcome2 = try parseResponse(allocator, testValidV2Json());
     const ok2 = switch (outcome2) {
         .ok => |value| value,
         else => return error.TestUnexpectedResult,
     };
     const raw2 = try allocator.dupe(u8, testValidV2Json());
-    const duplicate = try cache.put("agent", raw2, ok2.parsed, ok2.info);
-    try std.testing.expectEqual(entry, duplicate);
+    const replaced = try cache.put("agent", raw2, ok2.parsed, ok2.info, 2);
+    defer replaced.release();
+    try std.testing.expect(replaced != entry);
+    try std.testing.expectEqual(@as(u32, 2), replaced.generation);
+    try std.testing.expect(entry.available() != null);
+    const hit2 = cache.getRetained("agent") orelse return error.TestUnexpectedResult;
+    defer hit2.release();
+    try std.testing.expectEqual(replaced, hit2);
 }

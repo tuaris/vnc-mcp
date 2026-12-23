@@ -79,6 +79,23 @@ pub const CallCancel = struct {
 /// the server worker before it dispatches the handler.
 threadlocal var tls_cancel: ?*CallCancel = null;
 
+/// Per-read capability decision shared by composite resource fields: one
+/// fresh probe per read, reused by the remaining field lookups even when the
+/// reply is invalid or unsupported.
+const CapabilityMemo = struct {
+    endpoint_id: []const u8 = "",
+    attempted: bool = false,
+    entry: ?*capabilities_mod.Cache.Entry = null,
+
+    fn clear(self: *CapabilityMemo) void {
+        if (self.entry) |entry| entry.release();
+        self.entry = null;
+        self.attempted = false;
+        self.endpoint_id = "";
+    }
+};
+threadlocal var tls_capability_memo: ?*CapabilityMemo = null;
+
 pub fn beginCallTracking(cancel: ?*CallCancel) void {
     tls_cancel = cancel;
 }
@@ -227,6 +244,9 @@ fn trackHelperConn(conn: *helper.HelperConnection) !void {
     const c = tls_cancel orelse return;
     c.mutex.lock();
     defer c.mutex.unlock();
+    for (c.helpers.items) |tracked| {
+        if (tracked == conn) return;
+    }
     c.helpers.append(global_allocator, conn) catch return error.OutOfMemory;
 }
 
@@ -593,6 +613,9 @@ pub const HelperPool = struct {
     allocator: std.mem.Allocator,
     /// Guards the map (see ConnectionPool).
     mutex: std.Thread.Mutex = .{},
+    /// Serializes capability probes so overlapping first calls for a live
+    /// stream generation coalesce into one wire request.
+    capability_probe_mutex: std.Thread.Mutex = .{},
     /// Validated WinMCP capability responses cached per endpoint id.
     capabilities: capabilities_mod.Cache,
 
@@ -1174,9 +1197,15 @@ fn rfbScreenshotResource(allocator: std.mem.Allocator, arguments: JsonValue, dea
 
 fn screenshotResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, arguments: JsonValue, deadline: u64) !ResourceContent {
     if (ep.winmcpEnabled()) {
-        if (fetchAgentScreenshotRegionWithDeadline(allocator, arguments, 90, null, deadline)) |shot| {
-            const meta = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture)", .{ shot.width, shot.height });
-            return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta } };
+        switch (fetchAgentScreenshotRegionOutcome(allocator, arguments, 90, null, deadline)) {
+            .data => |shot| {
+                const meta = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture)", .{ shot.width, shot.height });
+                return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta } };
+            },
+            .unsupported => {
+                if (!ep.vncEnabled()) return error.ResourceUnsupported;
+            },
+            .unavailable => {},
         }
         if (!ep.vncEnabled()) return error.ResourceUnavailable;
     }
@@ -1217,7 +1246,11 @@ fn monitorScreenshotResource(
     const mh = if (mon.get("h")) |v| (if (v == .integer) v.integer else null) else null;
     if (mx == null or my == null or mw == null or mh == null or mw.? <= 0 or mh.? <= 0) return error.ResourceUnavailable;
     const region = [4]i64{ mx.?, my.?, mw.?, mh.? };
-    const shot = fetchAgentScreenshotRegionWithDeadline(allocator, arguments, 90, region, deadline) orelse return error.ResourceUnavailable;
+    const shot = switch (fetchAgentScreenshotRegionOutcome(allocator, arguments, 90, region, deadline)) {
+        .data => |shot_data| shot_data,
+        .unsupported => return error.ResourceUnsupported,
+        .unavailable => return error.ResourceUnavailable,
+    };
     const meta = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture, monitor {d})", .{ shot.width, shot.height, monitor_index });
     return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta } };
 }
@@ -1256,6 +1289,14 @@ fn compositeDesktopResource(
     arguments: JsonValue,
     deadline: u64,
 ) !ResourceContent {
+    var caps_memo = CapabilityMemo{};
+    const previous_memo = tls_capability_memo;
+    tls_capability_memo = &caps_memo;
+    defer {
+        tls_capability_memo = previous_memo;
+        caps_memo.clear();
+    }
+
     var out = std.ArrayList(u8){};
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"endpoint\":{\"id\":");
@@ -1591,8 +1632,16 @@ fn toolScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
 
     // Prefer the WinMCP agent's DXGI capture; fall back to RFB framebuffer
     // when the agent is absent or its capture response is unusable.
-    if (tryAgentScreenshot(allocator, arguments, quality)) |agent_result| {
-        return agent_result;
+    const agent_outcome = fetchAgentScreenshotRegionOutcome(allocator, arguments, quality, null, null);
+    switch (agent_outcome) {
+        .data => |shot| {
+            if (agentScreenshotContent(allocator, arguments, shot)) |agent_result| return agent_result;
+        },
+        .unsupported => |err| {
+            const ep = getEndpoint(arguments) catch return helperErr(allocator, err);
+            if (!ep.vncEnabled()) return helperErr(allocator, err);
+        },
+        .unavailable => {},
     }
 
     // VNC framebuffer capture (fallback and non-agent endpoints)
@@ -1814,6 +1863,13 @@ fn parseAgentScreenshotResponse(allocator: std.mem.Allocator, arguments: ?JsonVa
 const ScreenshotAttempt = union(enum) {
     data: AgentScreenshotData,
     cursor_rejected,
+    unsupported: anyerror,
+    unavailable,
+};
+
+const AgentScreenshotOutcome = union(enum) {
+    data: AgentScreenshotData,
+    unsupported: anyerror,
     unavailable,
 };
 
@@ -1826,6 +1882,9 @@ fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonVal
 
     const response = callHelperWithDeadline(allocator, arguments, "screenshot", params, timeout_secs, deadline_ns) catch |err| {
         if (err == error.CursorComposeUnsupported) return .cursor_rejected;
+        if (err == error.AgentCommandUnsupported or err == error.AgentNativeUnsupported) {
+            return .{ .unsupported = err };
+        }
         return .unavailable;
     };
     defer allocator.free(response);
@@ -1834,39 +1893,39 @@ fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonVal
     return .{ .data = data };
 }
 
-fn fetchAgentScreenshotRegionWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, region: ?[4]i64, deadline: ?u64) ?AgentScreenshotData {
+fn fetchAgentScreenshotRegionOutcome(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, region: ?[4]i64, deadline: ?u64) AgentScreenshotOutcome {
     const deadline_ns = deadline orelse 0;
-    const compose_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return null) else 0;
+    const compose_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
     switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, region, compose_timeout, deadline_ns)) {
-        .data => |shot| return shot,
+        .data => |shot| return .{ .data = shot },
+        .unsupported => |err| return .{ .unsupported = err },
         .cursor_rejected => {
-            const raw_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return null) else 0;
+            const raw_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
             switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, region, raw_timeout, deadline_ns)) {
-                .data => |shot| return shot,
-                else => return null,
+                .data => |shot| return .{ .data = shot },
+                .unsupported => |err| return .{ .unsupported = err },
+                .cursor_rejected, .unavailable => return .unavailable,
             }
         },
-        .unavailable => return null,
+        .unavailable => return .unavailable,
     }
+}
+
+fn fetchAgentScreenshotRegionWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, region: ?[4]i64, deadline: ?u64) ?AgentScreenshotData {
+    return switch (fetchAgentScreenshotRegionOutcome(allocator, arguments, quality, region, deadline)) {
+        .data => |shot| shot,
+        else => null,
+    };
 }
 
 fn fetchAgentScreenshotWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, deadline: ?u64) ?AgentScreenshotData {
     return fetchAgentScreenshotRegionWithDeadline(allocator, arguments, quality, null, deadline);
 }
 
-/// Capture through the WinMCP agent's native DXGI backend. Prefer cursor
-/// composition (cursor=1; older agents ignore unknown fields and return raw).
-/// If the agent explicitly rejects cursor composition (legacy native DLL,
-/// rotated output, or cursor scope/shape failure), retry the capture once in
-/// raw mode (cursor=0) before giving up; non-cursor capture errors are not
-/// retried. Returns null so callers can fall back to RFB.
-fn fetchAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8) ?AgentScreenshotData {
-    return fetchAgentScreenshotWithDeadline(allocator, arguments, quality, null);
-}
-
-fn tryAgentScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8) ?JsonValue {
-    const shot = fetchAgentScreenshot(allocator, arguments, quality) orelse return null;
-
+/// Build MCP image content from an agent capture. Prefer cursor composition
+/// (cursor=1; older agents ignore unknown fields and return raw); if cursor
+/// composition is unsupported or explicitly rejected, retry raw once.
+fn agentScreenshotContent(allocator: std.mem.Allocator, arguments: ?JsonValue, shot: AgentScreenshotData) ?JsonValue {
     // Build MCP image content with pre-encoded base64 JPEG
     const ep = getEndpoint(arguments) catch return null;
     const cal_status = cal.statusLine(allocator, ep.id, @intCast(@max(0, @min(shot.width, 65535))), @intCast(@max(0, @min(shot.height, 65535))));
@@ -3325,24 +3384,27 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
                 return helperCapabilitiesRawForCall(allocator, ep, pw_slice, timeout_secs, deadline_ns);
             }
         }
-    } else if (try helperCapabilitiesForCall(ep, pw_slice, timeout_secs, deadline_ns)) |caps| {
-        if (caps.supportsCommand(command)) |supported| {
-            if (!supported) return error.AgentCommandUnsupported;
-        }
-        if (std.mem.eql(u8, command, "screenshot")) {
-            if (caps.supportsNative("screenshot")) |supported| {
-                if (!supported) return error.AgentNativeUnsupported;
+    } else if (try helperCapabilitiesForCall(ep, pw_slice, timeout_secs, deadline_ns)) |caps_entry| {
+        defer caps_entry.release();
+        if (caps_entry.available()) |caps| {
+            if (caps.supportsCommand(command)) |supported| {
+                if (!supported) return error.AgentCommandUnsupported;
             }
-            if (extra_params) |params| {
-                if (std.mem.indexOf(u8, params, "\"cursor\":1") != null) {
-                    if (caps.supportsNative("cursor_compose")) |supported| {
-                        if (!supported) return error.CursorComposeUnsupported;
+            if (std.mem.eql(u8, command, "screenshot")) {
+                if (caps.supportsNative("screenshot")) |supported| {
+                    if (!supported) return error.AgentNativeUnsupported;
+                }
+                if (extra_params) |params| {
+                    if (std.mem.indexOf(u8, params, "\"cursor\":1") != null) {
+                        if (caps.supportsNative("cursor_compose")) |supported| {
+                            if (!supported) return error.CursorComposeUnsupported;
+                        }
                     }
                 }
-            }
-        } else if (std.mem.eql(u8, command, "ocr_region")) {
-            if (caps.supportsNative("ocr")) |supported| {
-                if (!supported) return error.AgentNativeUnsupported;
+            } else if (std.mem.eql(u8, command, "ocr_region")) {
+                if (caps.supportsNative("ocr")) |supported| {
+                    if (!supported) return error.AgentNativeUnsupported;
+                }
             }
         }
     }
@@ -3351,7 +3413,7 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
     // the command can be written.
     if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
     if (deadline_ns != 0 and helperTimeoutForDeadline(deadline_ns) == null) return error.CallCancelled;
-    return helperRequestWithDeadline(allocator, ep, pw_slice, command, extra_params, timeout_secs, deadline_ns);
+    return helperRequestWithDeadline(allocator, ep, pw_slice, command, extra_params, timeout_secs, deadline_ns, null);
 }
 
 /// Deadline-bounded capability probe: the agent replies immediately, so cap
@@ -3367,22 +3429,50 @@ fn capabilityProbeBudget(timeout_secs: u32, deadline_ns: u64) ?u32 {
     return probe;
 }
 
+fn lockCapabilityProbe(h_pool: *HelperPool, deadline_ns: u64) !void {
+    while (!h_pool.capability_probe_mutex.tryLock()) {
+        if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
+        std.Thread.sleep(2 * std.time.ns_per_ms);
+    }
+    if (callCancelled() or deadlineExpired(deadline_ns)) {
+        h_pool.capability_probe_mutex.unlock();
+        return error.CallCancelled;
+    }
+}
+
+const CapabilityFetch = struct {
+    reply: []u8,
+    generation: u32,
+};
+
 fn fetchCapabilitiesReply(
-    allocator: std.mem.Allocator,
+    h_pool: *HelperPool,
     ep: *const registry_mod.Endpoint,
     password: ?[]const u8,
     timeout_secs: u32,
     deadline_ns: u64,
-) ![]u8 {
+) !CapabilityFetch {
     const probe_timeout = capabilityProbeBudget(timeout_secs, deadline_ns) orelse return error.CallCancelled;
-    return helperRequestWithDeadline(allocator, ep, password, "capabilities", "\"protocol\":2", probe_timeout, deadline_ns);
+    var generation: u32 = 0;
+    const reply = try helperRequestWithDeadline(
+        h_pool.allocator,
+        ep,
+        password,
+        "capabilities",
+        "\"protocol\":2",
+        probe_timeout,
+        deadline_ns,
+        &generation,
+    );
+    return .{ .reply = reply, .generation = generation };
 }
 
 fn storeCapabilitiesReply(
     h_pool: *HelperPool,
     endpoint_id: []const u8,
     reply: []const u8,
-) !?*const capabilities_mod.Cache.Entry {
+    generation: u32,
+) !?*capabilities_mod.Cache.Entry {
     const outcome = try capabilities_mod.parseResponse(h_pool.allocator, reply);
     switch (outcome) {
         .ok => |parsed_caps| {
@@ -3391,14 +3481,36 @@ fn storeCapabilitiesReply(
                 parsed.deinit();
                 return err;
             };
-            return try h_pool.capabilities.put(endpoint_id, raw, parsed, parsed_caps.info);
+            return try h_pool.capabilities.put(endpoint_id, raw, parsed, parsed_caps.info, generation);
         },
         .unsupported => {
             const raw = try h_pool.allocator.dupe(u8, reply);
-            return try h_pool.capabilities.put(endpoint_id, raw, null, null);
+            return try h_pool.capabilities.put(endpoint_id, raw, null, null, generation);
         },
         .invalid => return null,
     }
+}
+
+fn mapCapabilityProbeError(err: anyerror) anyerror {
+    if (err == error.ConnectionFailed) return error.CapabilityProbeConnectionFailed;
+    if (err == error.AuthFailed) return error.CapabilityProbeAuthFailed;
+    if (err == error.AmbiguousSend) return error.CapabilityProbeAmbiguousSend;
+    if (err == error.AmbiguousReply) return error.CapabilityProbeAmbiguousReply;
+    if (err == error.ResponseTooLarge) return error.CapabilityProbeResponseTooLarge;
+    if (err == error.OutOfMemory) return error.CapabilityProbeOutOfMemory;
+    return err;
+}
+
+fn cachedCapabilitiesForLiveGeneration(
+    h_pool: *HelperPool,
+    conn: *helper.HelperConnection,
+    endpoint_id: []const u8,
+) ?*capabilities_mod.Cache.Entry {
+    const entry = h_pool.capabilities.getRetained(endpoint_id) orelse return null;
+    const live_generation = conn.liveStreamGeneration();
+    if (live_generation != null and live_generation.? == entry.generation) return entry;
+    entry.release();
+    return null;
 }
 
 fn helperCapabilitiesForCall(
@@ -3406,24 +3518,42 @@ fn helperCapabilitiesForCall(
     password: ?[]const u8,
     timeout_secs: u32,
     deadline_ns: u64,
-) !?*const capabilities_mod.Capabilities {
-    const h_pool = helper_connections orelse return null;
-    if (h_pool.capabilities.get(ep.id)) |entry| return entry.available();
+) !?*capabilities_mod.Cache.Entry {
+    if (tls_capability_memo) |memo| {
+        if (memo.attempted and std.mem.eql(u8, memo.endpoint_id, ep.id)) {
+            if (memo.entry) |entry| return entry.retain();
+            return null;
+        }
+    }
 
-    const reply = fetchCapabilitiesReply(h_pool.allocator, ep, password, timeout_secs, deadline_ns) catch |err| {
+    const h_pool = helper_connections orelse return null;
+    const conn = try h_pool.getOrCreate(ep, password);
+    if (cachedCapabilitiesForLiveGeneration(h_pool, conn, ep.id)) |entry| return entry;
+
+    try lockCapabilityProbe(h_pool, deadline_ns);
+    defer h_pool.capability_probe_mutex.unlock();
+
+    // Re-check after waiting: an overlapping call may have probed the same
+    // live generation and populated the cache.
+    if (cachedCapabilitiesForLiveGeneration(h_pool, conn, ep.id)) |entry| return entry;
+    if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
+    if (deadline_ns != 0 and helperTimeoutForDeadline(deadline_ns) == null) return error.CallCancelled;
+
+    const fetched = fetchCapabilitiesReply(h_pool, ep, password, timeout_secs, deadline_ns) catch |err| {
         if (err == error.CallCancelled) return err;
         if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
         if (err == error.ReadTimeout) {
             log.warn("WinMCP capabilities probe timed out for {s}; continuing without gating", .{ep.id});
             return null;
         }
-        return err;
+        return mapCapabilityProbeError(err);
     };
-    defer h_pool.allocator.free(reply);
+    defer h_pool.allocator.free(fetched.reply);
 
-    if (try storeCapabilitiesReply(h_pool, ep.id, reply)) |entry| {
-        return entry.available();
-    }
+    const stored = storeCapabilitiesReply(h_pool, ep.id, fetched.reply, fetched.generation) catch |err| {
+        return mapCapabilityProbeError(err);
+    };
+    if (stored) |entry| return entry;
     log.warn("WinMCP capabilities response for {s} failed validation; continuing without gating", .{ep.id});
     return null;
 }
@@ -3436,14 +3566,36 @@ fn helperCapabilitiesRawForCall(
     deadline_ns: u64,
 ) ![]u8 {
     const h_pool = helper_connections orelse return error.ConnectionFailed;
-    if (h_pool.capabilities.get(ep.id)) |entry| return allocator.dupe(u8, entry.raw);
+    if (tls_capability_memo) |memo| {
+        memo.clear();
+        memo.endpoint_id = ep.id;
+        memo.attempted = true;
+    }
 
-    const reply = try fetchCapabilitiesReply(h_pool.allocator, ep, password, timeout_secs, deadline_ns);
-    defer h_pool.allocator.free(reply);
-    if (try storeCapabilitiesReply(h_pool, ep.id, reply)) |entry| {
+    try lockCapabilityProbe(h_pool, deadline_ns);
+    defer h_pool.capability_probe_mutex.unlock();
+    if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
+    if (deadline_ns != 0 and helperTimeoutForDeadline(deadline_ns) == null) return error.CallCancelled;
+
+    const fetched = fetchCapabilitiesReply(h_pool, ep, password, timeout_secs, deadline_ns) catch |err| {
+        if (err == error.CallCancelled) return err;
+        if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
+        return err;
+    };
+    defer h_pool.allocator.free(fetched.reply);
+    const stored = storeCapabilitiesReply(h_pool, ep.id, fetched.reply, fetched.generation) catch |err| {
+        return err;
+    };
+    if (stored) |entry| {
+        if (tls_capability_memo) |memo| {
+            if (memo.entry) |old_entry| old_entry.release();
+            memo.entry = entry;
+        } else {
+            entry.release();
+        }
         return allocator.dupe(u8, entry.raw);
     }
-    return allocator.dupe(u8, reply);
+    return allocator.dupe(u8, fetched.reply);
 }
 
 fn helperRequestWithDeadline(
@@ -3454,6 +3606,7 @@ fn helperRequestWithDeadline(
     extra_params: ?[]const u8,
     timeout_secs: u32,
     deadline_ns: u64,
+    generation_out: ?*u32,
 ) ![]u8 {
     if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
     if (deadline_ns != 0 and helperTimeoutForDeadline(deadline_ns) == null) return error.CallCancelled;
@@ -3481,7 +3634,14 @@ fn helperRequestWithDeadline(
     // timeout shutdown is allowed to interrupt (see
     // HelperConnection.shutdownForCall).
     const owner: ?*anyopaque = if (tls_cancel) |c| @ptrCast(c) else null;
-    const reply = try conn.callAbortWithDeadline(request, timeout_secs, helperAbortCheck, owner, deadline_ns);
+    const reply = try conn.callAbortWithDeadlineGen(
+        request,
+        timeout_secs,
+        helperAbortCheck,
+        owner,
+        deadline_ns,
+        generation_out,
+    );
     defer conn.allocator.free(reply);
     return allocator.dupe(u8, reply);
 }
@@ -3535,6 +3695,12 @@ fn helperPreSendFailure(err: anyerror) bool {
         error.AgentCommandUnsupported,
         error.AgentNativeUnsupported,
         error.CursorComposeUnsupported,
+        error.CapabilityProbeConnectionFailed,
+        error.CapabilityProbeAuthFailed,
+        error.CapabilityProbeAmbiguousSend,
+        error.CapabilityProbeAmbiguousReply,
+        error.CapabilityProbeResponseTooLarge,
+        error.CapabilityProbeOutOfMemory,
         => true,
         else => false,
     };
@@ -3635,6 +3801,30 @@ fn helperErr(allocator: std.mem.Allocator, err: anyerror) !JsonValue {
         error.AgentNativeUnsupported, error.CursorComposeUnsupported => errorTextContent(
             allocator,
             "ERROR: the WinMCP agent does not advertise the required native capability (screenshot, cursor composition, or OCR) in its capabilities response. Upgrade the agent/native DLL or use an RFB-capable endpoint. No request was sent.",
+        ),
+        error.CapabilityProbeConnectionFailed => errorTextContent(
+            allocator,
+            "ERROR: the WinMCP capability probe could not connect, so the requested command was not sent.",
+        ),
+        error.CapabilityProbeAuthFailed => errorTextContent(
+            allocator,
+            "ERROR: WinMCP authentication failed during the capability probe, so the requested command was not sent. Check the configured password and retry.",
+        ),
+        error.CapabilityProbeAmbiguousSend => errorTextContent(
+            allocator,
+            "ERROR: the WinMCP capability probe request could not be completely written before the requested command was sent. The requested command was not sent; verify the agent and retry.",
+        ),
+        error.CapabilityProbeAmbiguousReply => errorTextContent(
+            allocator,
+            "ERROR: the WinMCP capability probe reply was lost or ambiguous before the requested command was sent. The requested command was not sent; verify the agent and retry.",
+        ),
+        error.CapabilityProbeResponseTooLarge => errorTextContent(
+            allocator,
+            "ERROR: the WinMCP capability probe reply exceeded the size limit before the requested command was sent. The requested command was not sent.",
+        ),
+        error.CapabilityProbeOutOfMemory => errorTextContent(
+            allocator,
+            "ERROR: the WinMCP capability probe failed while allocating memory before the requested command was sent. The requested command was not sent.",
         ),
         else => helperNotAvailable(allocator),
     };
@@ -5968,6 +6158,10 @@ pub const RfbClipboardResourceFixture = struct {
         self.listener.deinit();
     }
 
+    fn recordFailure(self: *RfbClipboardResourceFixture) void {
+        if (!self.stop.load(.acquire)) self.failure.store(true, .release);
+    }
+
     fn run(self: *RfbClipboardResourceFixture) void {
         var conn: ?std.net.Stream = null;
         while (!self.stop.load(.acquire)) {
@@ -5984,6 +6178,11 @@ pub const RfbClipboardResourceFixture = struct {
         }
         const s = conn orelse return;
         self.active_mutex.lock();
+        if (self.stop.load(.acquire)) {
+            self.active_mutex.unlock();
+            s.close();
+            return;
+        }
         self.active_stream = s;
         self.active_mutex.unlock();
         defer {
@@ -5997,7 +6196,7 @@ pub const RfbClipboardResourceFixture = struct {
         const snd_tv = std.posix.timeval{ .sec = 1, .usec = 0 };
         std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch {};
         rfbServerFullHandshakeT(s) catch {
-            self.failure.store(true, .release);
+            self.recordFailure();
             return;
         };
         var buf: [4096]u8 = undefined;
@@ -6044,7 +6243,7 @@ pub const RfbClipboardResourceFixture = struct {
             var msg: [256]u8 = undefined;
             const total = 12 + text.len;
             if (total > msg.len) {
-                self.failure.store(true, .release);
+                self.recordFailure();
                 return;
             }
             @memset(msg[0..4], 0);
@@ -6054,7 +6253,7 @@ pub const RfbClipboardResourceFixture = struct {
             msg[7] = 0;
             std.mem.writeInt(u32, msg[8..12], @intCast(text.len), .big);
             @memcpy(msg[12..total], text);
-            s.writeAll(msg[0..total]) catch self.failure.store(true, .release);
+            s.writeAll(msg[0..total]) catch self.recordFailure();
         }
         if (self.mode == .burst_two_cuts and saw_request) {
             var msg: [4 + 64]u8 = undefined;
@@ -6062,7 +6261,7 @@ pub const RfbClipboardResourceFixture = struct {
             var off: usize = 4;
             off += encodeCutTextMessage(msg[off..], "old");
             off += encodeCutTextMessage(msg[off..], "new");
-            s.writeAll(msg[0..off]) catch self.failure.store(true, .release);
+            s.writeAll(msg[0..off]) catch self.recordFailure();
         }
         if (self.mode == .over_limit_after_small and saw_request) {
             const small = "before large clipboard";
@@ -6081,7 +6280,7 @@ pub const RfbClipboardResourceFixture = struct {
             // one write so the following over-limit frame is pending as soon
             // as the small one is read.
             s.writeAll(combined[0..off]) catch {
-                self.failure.store(true, .release);
+                self.recordFailure();
                 return;
             };
             var zeros: [65536]u8 = [_]u8{0} ** 65536;
@@ -6089,7 +6288,7 @@ pub const RfbClipboardResourceFixture = struct {
             while (remaining > 0 and !self.stop.load(.acquire)) {
                 const chunk = @min(remaining, zeros.len);
                 s.writeAll(zeros[0..chunk]) catch {
-                    if (!self.stop.load(.acquire)) self.failure.store(true, .release);
+                    self.recordFailure();
                     return;
                 };
                 remaining -= chunk;
@@ -6201,23 +6400,36 @@ const RfbHoldFixture = struct {
     }
 };
 
-/// Fake WinMCP helper that accepts one request, writes a partial reply (no
-/// newline) and hangs up: the client sees EOF mid-reply, so the command was
-/// delivered but the outcome is unknown.
+/// Fake WinMCP helper that answers the capability probe with a valid legacy
+/// response, then accepts one command request, writes a partial reply (no
+/// newline) and hangs up: the command was delivered but its outcome is
+/// unknown.
 fn halfReplyHelperThread(listener: std.net.Server) void {
     var lst = listener;
     const accepted = lst.accept() catch return;
     defer accepted.stream.close();
-    var buf: [256]u8 = undefined;
-    var total: usize = 0;
-    while (total < buf.len) {
-        const n = accepted.stream.read(buf[total..]) catch return;
+    var buf: [512]u8 = undefined;
+    var plen: usize = 0;
+    var handled_probe = false;
+    while (true) {
+        const n = accepted.stream.read(buf[plen..]) catch return;
         if (n == 0) return;
-        total += n;
-        if (std.mem.indexOfScalar(u8, buf[0..total], '\n') != null) break;
+        plen += n;
+        if (std.mem.indexOfScalar(u8, buf[0..plen], '\n') == null) {
+            if (plen >= buf.len) return;
+            continue;
+        }
+        const req = buf[0..plen];
+        if (!handled_probe and std.mem.indexOf(u8, req, "\"command\":\"capabilities\"") != null) {
+            accepted.stream.writeAll("{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1}}\n") catch return;
+            handled_probe = true;
+            plen = 0;
+            continue;
+        }
+        accepted.stream.writeAll("{\"partial\":") catch return;
+        // accepted closes here (defer): the client sees EOF before its newline.
+        return;
     }
-    accepted.stream.writeAll("{\"partial\":") catch return;
-    // accepted closes here (defer): the client sees EOF before its newline.
 }
 
 /// Fake WinMCP helper: replies status ok, except requests targeting
@@ -6269,14 +6481,18 @@ const TestAgent = struct {
     old_unknown: bool = false,
     reject_scroll: bool = false,
     close_without_reply: bool = false,
+    drop_capabilities_reply: bool = false,
     capabilities_delay_ms: u64 = 0,
     close_on_scroll_call: u32 = 0,
+    drop_reply_connection: u32 = 0,
+    drop_reply_command: []const u8 = "",
     cursor_reject: bool = false,
     cursor_reject_resp: []const u8 = "{\"status\":\"error\",\"message\":\"Requested cursor mode requires native DLL cursor support\"}\n",
     marker_reject: bool = false,
     screenshot_resp: ?[]const u8 = null,
     screen_info_resp: ?[]const u8 = null,
     capabilities_resp: ?[]const u8 = null,
+    capabilities_responses: [4]?[]const u8 = .{ null, null, null, null },
     active_window_resp: ?[]const u8 = null,
     cursor_resp: ?[]const u8 = null,
     window_list_resp: ?[]const u8 = null,
@@ -6285,6 +6501,7 @@ const TestAgent = struct {
     scroll_responses: [12]?[]const u8 = .{ null, null, null, null, null, null, null, null, null, null, null, null },
     clipboard_responses: [10]?[]const u8 = .{ null, null, null, null, null, null, null, null, null, null },
     capabilities_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    connection_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     mouse_scroll_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     paste_text_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     clipboard_set_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -6365,6 +6582,7 @@ const TestAgent = struct {
     fn run(self: *TestAgent) void {
         var lst = self.listener;
         var active: ?std.net.Stream = null;
+        var active_connection_index: u32 = 0;
         defer if (active) |s| s.close();
         var buf: [8192]u8 = undefined;
         var plen: usize = 0;
@@ -6380,6 +6598,7 @@ const TestAgent = struct {
                 const accepted = lst.accept() catch break;
                 const snd_tv = std.posix.timeval{ .sec = 5, .usec = 0 };
                 std.posix.setsockopt(accepted.stream.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&snd_tv)) catch |err| log.warn("test agent SNDTIMEO failed: {}", .{err});
+                active_connection_index = self.connection_count.fetchAdd(1, .monotonic);
                 active = accepted.stream;
                 continue;
             }
@@ -6411,7 +6630,14 @@ const TestAgent = struct {
                 if (buf[i] != '\n') continue;
                 const req = buf[line_start..i];
                 self.recordRequest(req);
-                var drop_reply = self.close_without_reply and !hasCommand(req, "capabilities");
+                var drop_reply = (self.close_without_reply and !hasCommand(req, "capabilities")) or
+                    (self.drop_capabilities_reply and hasCommand(req, "capabilities"));
+                if (!drop_reply and self.drop_reply_connection != 0 and
+                    active_connection_index + 1 == self.drop_reply_connection and
+                    (self.drop_reply_command.len == 0 or hasCommand(req, self.drop_reply_command)))
+                {
+                    drop_reply = true;
+                }
                 var resp: []const u8 = "{\"status\":\"ok\"}\n";
                 if (hasCommand(req, "mouse_scroll")) {
                     const call_no = self.mouse_scroll_calls.fetchAdd(1, .monotonic) + 1;
@@ -6461,7 +6687,11 @@ const TestAgent = struct {
                     resp = self.screen_info_resp orelse "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true}],\"dpi\":96}}\n";
                 } else if (hasCommand(req, "capabilities")) {
                     _ = self.capabilities_calls.fetchAdd(1, .monotonic);
-                    resp = self.capabilities_resp orelse "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1}}\n";
+                    var chosen = self.capabilities_resp orelse "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1}}\n";
+                    if (active_connection_index < self.capabilities_responses.len) {
+                        if (self.capabilities_responses[active_connection_index]) |r| chosen = r;
+                    }
+                    resp = chosen;
                 } else if (hasCommand(req, "active_window")) {
                     resp = self.active_window_resp orelse "{\"status\":\"ok\",\"data\":{\"title\":\"\",\"class\":\"\",\"x\":0,\"y\":0,\"w\":0,\"h\":0,\"pid\":0}}\n";
                 } else if (hasCommand(req, "cursor_position")) {
@@ -8393,6 +8623,7 @@ fn testArgs(arena: std.mem.Allocator, json: []const u8) !?JsonValue {
 }
 
 const TestV2CapsConfig = struct {
+    version: []const u8 = "0.9.0",
     commands: []const u8,
     native: []const u8,
     families: []const u8,
@@ -8403,7 +8634,7 @@ const TestV2CapsConfig = struct {
 fn testV2Caps(allocator: std.mem.Allocator, config: TestV2CapsConfig) ![]u8 {
     return std.fmt.allocPrint(
         allocator,
-        "{{\"status\":\"ok\",\"data\":{{\"version\":\"0.9.0\",\"protocol\":2," ++
+        "{{\"status\":\"ok\",\"data\":{{\"version\":\"{s}\",\"protocol\":2," ++
             "\"port\":9800,\"bind\":\"0.0.0.0\",\"auth_enabled\":false,\"pid\":4242," ++
             "\"image_path\":\"C:\\\\WinMCP\\\\winmcp.exe\"," ++
             "\"native\":[{s}],\"commands\":[{s}],\"protocol_min\":1," ++
@@ -8414,6 +8645,7 @@ fn testV2Caps(allocator: std.mem.Allocator, config: TestV2CapsConfig) ![]u8 {
             "\"dpi\":96,\"dpi_known\":true," ++
             "\"command_families\":{{{s}}}}}}}\n",
         .{
+            config.version,
             config.native,
             config.commands,
             if (config.locked) "locked" else "unlocked",
@@ -8902,6 +9134,250 @@ test "capabilities probe honors cancellation and short deadlines" {
     const short_deadline = monotonic.nowNs() + 100 * std.time.ns_per_ms;
     try std.testing.expectError(error.CallCancelled, callHelperWithDeadline(arena.allocator(), args, "cursor_position", null, 0, short_deadline));
     try std.testing.expectEqual(caps_before, agent.capabilities_calls.load(.acquire));
+}
+
+test "capability probe failures are pre-send for the target command" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .drop_capabilities_reply = true,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const no_args = try testArgs(arena.allocator(), "{}");
+    const outcome = tryHelperInput(arena.allocator(), no_args, "mouse_scroll", "\"x\":1,\"y\":2,\"amount\":1");
+    try std.testing.expect(outcome == .pre_send_failure);
+    try std.testing.expectEqual(@as(u32, 0), agent.mouse_scroll_calls.load(.acquire));
+    try std.testing.expect(agent.findRequest("\"command\":\"mouse_scroll\"") == null);
+
+    const windows = try toolWindowList(arena.allocator(), null);
+    try std.testing.expect(windows.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(windows), "capability probe") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(windows), "requested command was not sent") != null);
+    try std.testing.expect(agent.findRequest("\"command\":\"window_list\"") == null);
+
+    const scroll = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":3}"));
+    try std.testing.expect(scroll.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll), "unsent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll), "outcome of the next") == null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll), "may have run") == null);
+    try std.testing.expectEqual(@as(u32, 0), agent.mouse_scroll_calls.load(.acquire));
+    try std.testing.expect(agent.findRequest("\"command\":\"mouse_scroll\"") == null);
+}
+
+test "capability cache follows helper connection generation and refresh" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps1 = try testV2Caps(allocator, .{
+        .version = "0.9.0",
+        .commands = "\"capabilities\",\"cursor_position\"",
+        .native = "",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"cursor_position\"]",
+        .locked = true,
+    });
+    defer allocator.free(caps1);
+    const caps2 = try testV2Caps(allocator, .{
+        .version = "0.9.1",
+        .commands = "\"capabilities\",\"cursor_position\",\"window_list\"",
+        .native = "",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"cursor_position\"],\"window\":[\"window_list\"]",
+        .locked = false,
+    });
+    defer allocator.free(caps2);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_responses = .{ caps1, caps2, null, null },
+        .drop_reply_connection = 1,
+        .drop_reply_command = "cursor_position",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // Connection 1 advertises only cursor_position and drops its reply.
+    const first = try toolCursorPosition(arena.allocator(), null);
+    try std.testing.expect(first.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(first), "reply was lost") != null);
+    try std.testing.expectEqual(@as(u32, 1), agent.connection_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.capabilities_calls.load(.acquire));
+
+    // Reconnect on the same address advertises window_list too; capability
+    // state must be re-probed for the new stream generation.
+    const second = try toolCursorPosition(arena.allocator(), null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(second), "\"data\"") != null);
+    try std.testing.expectEqual(@as(u32, 2), agent.connection_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), agent.capabilities_calls.load(.acquire));
+
+    const windows = try toolWindowList(arena.allocator(), null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(windows), "\"data\"") != null);
+    try std.testing.expect(agent.findRequest("\"command\":\"window_list\"") != null);
+    try std.testing.expectEqual(@as(u32, 2), agent.capabilities_calls.load(.acquire));
+
+    // Composite reads probe once per read within the resource deadline and
+    // expose the replacement agent's updated version and lock state.
+    const state = try readResource(arena.allocator(), "desktop://agent");
+    const text = switch (state) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), text.body, .{});
+    defer parsed.deinit();
+    const wm_caps = parsed.value.object.get("winmcp").?.object.get("capabilities").?.object.get("data").?.object;
+    try std.testing.expectEqualStrings("0.9.1", wm_caps.get("version").?.string);
+    try std.testing.expectEqualStrings("unlocked", wm_caps.get("session").?.object.get("locked").?.string);
+    try std.testing.expectEqual(@as(u32, 3), agent.capabilities_calls.load(.acquire));
+}
+
+test "composite read reuses a failed capability probe decision" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":2}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const state = try readResource(arena.allocator(), "desktop://agent");
+    const text = switch (state) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), text.body, .{});
+    defer parsed.deinit();
+    const wm = parsed.value.object.get("winmcp").?.object;
+    try std.testing.expectEqualStrings("invalid reply", wm.get("capabilities").?.object.get("error").?.string);
+    try std.testing.expect(wm.get("cursor_position").?.object.get("data") != null);
+    try std.testing.expect(wm.get("screen_info").?.object.get("data") != null);
+    try std.testing.expect(wm.get("active_window").?.object.get("data") != null);
+    try std.testing.expectEqual(@as(u32, 1), agent.capabilities_calls.load(.acquire));
+
+    // Invalid replies are not cached across standalone calls.
+    const standalone = try toolCursorPosition(arena.allocator(), null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(standalone), "\"data\"") != null);
+    try std.testing.expectEqual(@as(u32, 2), agent.capabilities_calls.load(.acquire));
+}
+
+test "screenshot capability rejection is preserved without RFB" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps_v2 = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"screen_info\",\"screenshot\"",
+        .native = "",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\"]",
+    });
+    defer allocator.free(caps_v2);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = caps_v2,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const shot = try toolScreenshot(arena.allocator(), null);
+    try std.testing.expect(shot.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(shot), "native capability") != null);
+    try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://agent/screenshot"));
+    try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://agent/monitor/0/screenshot"));
+    try std.testing.expect(agent.findRequest("\"command\":\"screenshot\"") == null);
 }
 
 test "old agent unknown commands fall back to RFB" {
