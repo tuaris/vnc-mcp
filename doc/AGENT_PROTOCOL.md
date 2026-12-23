@@ -84,6 +84,37 @@ Every response is a JSON object with a `"status"` field:
 
 ---
 
+## Capability negotiation
+
+Before the first non-capability command for an endpoint, the MCP server
+sends a capability probe requesting protocol 2:
+
+```json
+{"command":"capabilities","protocol":2}
+```
+
+The response is parsed and validated, including the legacy `version`,
+`protocol`, `native`, `commands` fields and, for protocol 2, the extended
+fields (`protocol_min`, `auth_modes`, `features`, `session`, `integrity`,
+`monitors`, `monitors_complete`, `dpi`, `dpi_known`, and `command_families`).
+The protocol 2 session object requires an id (`-1` or non-negative), a WTS
+session state enum (`active`, `connected`, `connect_query`, `shadow`,
+`disconnected`, `idle`, `listen`, `reset`, `down`, `init`, `unknown`),
+`interactive` boolean, and an explicit lock enum (`locked`, `unlocked`,
+`unknown`). The validated response is cached per endpoint. An explicit
+`Unknown command: capabilities` error is cached as unsupported for older
+agents; malformed or rejected responses are not trusted or cached. Legacy
+protocol 1 agents and agents without the command continue to work without
+gating.
+
+When a valid response is available, advertised support gates requests:
+commands absent from `commands` fail with a clear unsupported error (or fall
+back to RFB for agent-first tools), and native capabilities gate
+`screenshot`, `ocr_region`, and cursor composition. The composite
+`desktop://{endpoint}` resource requests protocol 2 capabilities and exposes
+the negotiated snapshot (including session lock state, integrity, monitor
+layout, DPI, and command families) alongside the live desktop fields.
+
 ## Commands
 
 ### Cursor & Input

@@ -600,6 +600,7 @@ pub const McpServer = struct {
             switch (err) {
                 error.ResourceNotFound => try self.sendError(id, -32602, "Resource not found"),
                 error.ResourceUnavailable => try self.sendError(id, -32602, "Resource unavailable"),
+                error.ResourceUnsupported => try self.sendError(id, -32602, "Resource unavailable: endpoint capabilities do not advertise the required WinMCP command"),
                 else => try self.sendError(id, -32603, "Resource read failed"),
             }
             return;
@@ -765,6 +766,7 @@ const McpScriptedAgent = struct {
     screenshot_reply: ?[]const u8 = null,
     window_list_reply: ?[]const u8 = null,
     clipboard_reply: ?[]const u8 = null,
+    capabilities_reply: ?[]const u8 = null,
     withhold_screen_info: bool = false,
     fragmented_scroll: bool = false,
     auth_challenge: bool = false,
@@ -930,6 +932,8 @@ const McpScriptedAgent = struct {
                     } else {
                         reply = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true}],\"dpi\":96}}\n";
                     }
+                } else if (serverTestHasCommand(req, "capabilities")) {
+                    reply = self.capabilities_reply orelse "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1}}\n";
                 } else if (serverTestHasCommand(req, "window_list")) {
                     if (self.window_list_reply) |r| reply = r;
                 } else if (serverTestHasCommand(req, "clipboard_get")) {
@@ -1716,6 +1720,51 @@ test "MCP resource list, templates, and text reads use JSON-RPC shapes" {
     const weird_id_resp = try lastResponse(arena.allocator(), &out_file);
     try std.testing.expectEqualStrings("q\"\\\x0c", weird_id_resp.object.get("id").?.string);
     try std.testing.expectEqualStrings("Resource not found", weird_id_resp.object.get("error").?.object.get("message").?.string);
+}
+
+test "MCP resource read reports capability-gated command errors" {
+    const allocator = std.testing.allocator;
+    tools_mod.lockTestGlobals();
+    defer tools_mod.unlockTestGlobals();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = McpScriptedAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_reply = "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1,\"commands\":[\"capabilities\"]}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var reg = try serverTestLoadAgentRegistry(allocator, &tmp, agent.listener.listen_address.getPort());
+    defer reg.deinit();
+    var pool = tools_mod.ConnectionPool.init(allocator);
+    var h_pool = tools_mod.HelperPool.init(allocator);
+    tools_mod.setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        tools_mod.clearTestGlobals();
+    }
+
+    var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
+    defer out_file.close();
+    var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"uri\":\"desktop://agent/windows\"}", .{});
+    try server.handleResourcesRead(JsonValue{ .integer = 1 }, params);
+    try out_file.seekTo(0);
+    const raw = try out_file.readToEndAlloc(arena.allocator(), 1024 * 1024);
+    const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), raw, .{});
+    defer parsed.deinit();
+    const err_obj = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, -32602), err_obj.get("code").?.integer);
+    try std.testing.expectEqualStrings(
+        "Resource unavailable: endpoint capabilities do not advertise the required WinMCP command",
+        err_obj.get("message").?.string,
+    );
 }
 
 test "MCP resource read frees its scoped allocations" {
