@@ -97,6 +97,25 @@ first devtools call and follows navigations.
 | `vnc_list_services` | List all Windows services with status. |
 | `vnc_service_control` | Start, stop, or restart a Windows service. |
 
+## MCP Resources
+
+Read-only MCP resources expose endpoint state and desktop views without a tool call:
+
+| Resource / template | Content |
+|---------------------|---------|
+| `vnc://screenshot` (alias), `vnc://screenshot/{endpoint}` | JPEG screenshot; WinMCP agent DXGI capture when available, RFB fallback |
+| `desktop://{endpoint}` | Composite JSON: endpoint/protocol configuration, VNC connection state, and live WinMCP capabilities, screen info, cursor position, and active window when available |
+| `desktop://{endpoint}/screenshot` | JPEG desktop screenshot; same agent-first/RFB fallback as `vnc_screenshot` |
+| `desktop://{endpoint}/monitor/{n}/screenshot` | JPEG crop of zero-based monitor `n`; requires the WinMCP agent `screen_info`/`screenshot` commands |
+| `desktop://{endpoint}/windows` | JSON window list from the WinMCP agent |
+| `desktop://{endpoint}/ui-tree` | JSON UI Automation tree (depth 3) from the WinMCP agent |
+| `desktop://{endpoint}/clipboard` | Plain-text desktop clipboard; WinMCP agent with RFB fallback |
+
+`resources/list` is built from the configured endpoints and enabled protocols: WinMCP-only views
+are not listed for VNC-only endpoints. `resources/templates/list` advertises the parameterized
+template forms. Each resource read shares a 10-second deadline across helper/screenshot steps;
+subscriptions are not advertised.
+
 ## Architecture
 
 ```

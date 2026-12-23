@@ -756,53 +756,418 @@ fn getBool(obj: std.json.ObjectMap, key: []const u8) bool {
     return false;
 }
 
-/// MCP resource reader — returns base64-encoded content for a given URI
-pub const ResourceContent = struct {
-    blob: []const u8, // base64-encoded
-    mime_type: []const u8,
-    meta_text: []const u8, // resolution metadata
+/// MCP resource content. Image resources carry a pre-encoded base64 JPEG
+/// plus the calibration/resolution metadata text; text resources carry one
+/// JSON or plain-text body.
+pub const ResourceContent = union(enum) {
+    image: struct {
+        base64: []const u8,
+        meta_text: []const u8,
+    },
+    text: struct {
+        body: []const u8,
+        mime_type: []const u8,
+    },
 };
 
-pub fn readResource(allocator: std.mem.Allocator, uri: []const u8) !ResourceContent {
-    // vnc://screenshot or vnc://screenshot/{endpoint}
-    if (std.mem.startsWith(u8, uri, "vnc://screenshot")) {
-        // Prefer agent DXGI capture; fall back to RFB framebuffer when the
-        // agent is absent or its capture response is unusable.
-        if (tryAgentScreenshotResource(allocator)) |agent_res| {
-            return agent_res;
+const resource_budget_ns: u64 = 10 * std.time.ns_per_s;
+
+fn appendJsonString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8) !void {
+    const escaped = try helper.jsonEscape(allocator, text);
+    defer allocator.free(escaped);
+    try out.append(allocator, '"');
+    try out.appendSlice(allocator, escaped);
+    try out.append(allocator, '"');
+}
+
+fn appendResourceDescriptor(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    first: *bool,
+    uri: []const u8,
+    name: []const u8,
+    description: []const u8,
+    mime_type: []const u8,
+) !void {
+    if (!first.*) try out.append(allocator, ',');
+    first.* = false;
+    try out.appendSlice(allocator, "{\"uri\":");
+    try appendJsonString(allocator, out, uri);
+    try out.appendSlice(allocator, ",\"name\":");
+    try appendJsonString(allocator, out, name);
+    try out.appendSlice(allocator, ",\"description\":");
+    try appendJsonString(allocator, out, description);
+    try out.appendSlice(allocator, ",\"mimeType\":");
+    try appendJsonString(allocator, out, mime_type);
+    try out.append(allocator, '}');
+}
+
+fn appendResourceTemplate(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    first: *bool,
+    uri_template: []const u8,
+    name: []const u8,
+    description: []const u8,
+    mime_type: []const u8,
+) !void {
+    if (!first.*) try out.append(allocator, ',');
+    first.* = false;
+    try out.appendSlice(allocator, "{\"uriTemplate\":");
+    try appendJsonString(allocator, out, uri_template);
+    try out.appendSlice(allocator, ",\"name\":");
+    try appendJsonString(allocator, out, name);
+    try out.appendSlice(allocator, ",\"description\":");
+    try appendJsonString(allocator, out, description);
+    try out.appendSlice(allocator, ",\"mimeType\":");
+    try appendJsonString(allocator, out, mime_type);
+    try out.append(allocator, '}');
+}
+
+/// Dynamic MCP resources/list payload for configured endpoints and
+/// protocols. The vnc://screenshot alias remains available for compatibility.
+pub fn buildResourceList(allocator: std.mem.Allocator) ![]u8 {
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '[');
+    var first = true;
+    try appendResourceDescriptor(
+        allocator,
+        &out,
+        &first,
+        "vnc://screenshot",
+        "Desktop Screenshot",
+        "Full-resolution screenshot of the default desktop endpoint (alias for desktop://<endpoint>/screenshot).",
+        "image/jpeg",
+    );
+    if (global_registry) |reg| {
+        for (reg.endpoints) |ep| {
+            const base = try std.fmt.allocPrint(allocator, "desktop://{s}", .{ep.id});
+            defer allocator.free(base);
+            {
+                const name = try std.fmt.allocPrint(allocator, "Desktop state: {s}", .{ep.id});
+                defer allocator.free(name);
+                try appendResourceDescriptor(allocator, &out, &first, base, name, "Composite endpoint, protocol, and live desktop state.", "application/json");
+            }
+            {
+                const uri = try std.fmt.allocPrint(allocator, "{s}/screenshot", .{base});
+                defer allocator.free(uri);
+                const name = try std.fmt.allocPrint(allocator, "Desktop screenshot: {s}", .{ep.id});
+                defer allocator.free(name);
+                try appendResourceDescriptor(allocator, &out, &first, uri, name, "Current desktop screenshot (WinMCP agent DXGI when available, RFB fallback).", "image/jpeg");
+            }
+            if (ep.winmcpEnabled()) {
+                {
+                    const uri = try std.fmt.allocPrint(allocator, "{s}/windows", .{base});
+                    defer allocator.free(uri);
+                    const name = try std.fmt.allocPrint(allocator, "Windows: {s}", .{ep.id});
+                    defer allocator.free(name);
+                    try appendResourceDescriptor(allocator, &out, &first, uri, name, "Top-level window list from the WinMCP agent.", "application/json");
+                }
+                {
+                    const uri = try std.fmt.allocPrint(allocator, "{s}/ui-tree", .{base});
+                    defer allocator.free(uri);
+                    const name = try std.fmt.allocPrint(allocator, "UI tree: {s}", .{ep.id});
+                    defer allocator.free(name);
+                    try appendResourceDescriptor(allocator, &out, &first, uri, name, "UI Automation tree snapshot from the WinMCP agent.", "application/json");
+                }
+            }
+            if (ep.winmcpEnabled() or ep.vncEnabled()) {
+                const uri = try std.fmt.allocPrint(allocator, "{s}/clipboard", .{base});
+                defer allocator.free(uri);
+                const name = try std.fmt.allocPrint(allocator, "Clipboard: {s}", .{ep.id});
+                defer allocator.free(name);
+                try appendResourceDescriptor(allocator, &out, &first, uri, name, "Current desktop clipboard text.", "text/plain");
+            }
         }
-        const client = try getClient(null); // default endpoint
-        var frame = try client.screenshotComposited(allocator);
-        defer frame.deinit();
-        const fb = &frame;
-        const jpeg = try image.encodeJpeg(allocator, fb, 90);
-        defer allocator.free(jpeg);
-
-        const base64_encoder = std.base64.standard;
-        const encoded_len = base64_encoder.Encoder.calcSize(jpeg.len);
-        const encoded = try allocator.alloc(u8, encoded_len);
-        _ = base64_encoder.Encoder.encode(encoded, jpeg);
-
-        const meta = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels", .{ fb.width, fb.height });
-
-        return ResourceContent{
-            .blob = encoded,
-            .mime_type = "image/jpeg",
-            .meta_text = meta,
-        };
     }
+    try out.append(allocator, ']');
+    return out.toOwnedSlice(allocator);
+}
 
+/// MCP resources/templates/list payload for endpoint-parameterized desktop
+/// resources.
+pub fn buildResourceTemplates(allocator: std.mem.Allocator) ![]u8 {
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '[');
+    var first = true;
+    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}", "Desktop state", "Composite endpoint, protocol, and live desktop state.", "application/json");
+    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/screenshot", "Desktop screenshot", "Current desktop screenshot (WinMCP agent DXGI when available, RFB fallback).", "image/jpeg");
+    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/monitor/{n}/screenshot", "Monitor screenshot", "Zero-based monitor crop from the WinMCP agent.", "image/jpeg");
+    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows", "Window list", "Top-level window list from the WinMCP agent.", "application/json");
+    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/ui-tree", "UI tree", "UI Automation tree snapshot from the WinMCP agent.", "application/json");
+    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/clipboard", "Clipboard", "Current desktop clipboard text.", "text/plain");
+    try out.append(allocator, ']');
+    return out.toOwnedSlice(allocator);
+}
+
+fn endpointArguments(allocator: std.mem.Allocator, endpoint_id: []const u8) !JsonValue {
+    var obj = std.json.ObjectMap.init(allocator);
+    try obj.put("endpoint", JsonValue{ .string = endpoint_id });
+    return JsonValue{ .object = obj };
+}
+
+fn helperJsonResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    arguments: JsonValue,
+    command: []const u8,
+    params: ?[]const u8,
+    deadline: u64,
+) !ResourceContent {
+    if (!ep.winmcpEnabled()) return error.ResourceUnavailable;
+    const timeout = helperTimeoutForDeadline(deadline) orelse return error.ResourceUnavailable;
+    const response = callHelperWithDeadline(allocator, arguments, command, params, timeout, deadline) catch return error.ResourceUnavailable;
+    if (helperClassifyReply(allocator, response, command) != .ok) {
+        allocator.free(response);
+        return error.ResourceUnavailable;
+    }
+    return .{ .text = .{ .body = response, .mime_type = "application/json" } };
+}
+
+fn readAgentClipboardResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    arguments: JsonValue,
+    deadline: u64,
+) !?ResourceContent {
+    _ = ep;
+    const timeout = helperTimeoutForDeadline(deadline) orelse return null;
+    const response = callHelperWithDeadline(allocator, arguments, "clipboard_get", null, timeout, deadline) catch |err| {
+        if (helperPreSendFailure(err)) return null;
+        return error.ResourceUnavailable;
+    };
+    defer allocator.free(response);
+    const parsed = std.json.parseFromSlice(JsonValue, allocator, response, .{ .ignore_unknown_fields = true }) catch return error.ResourceUnavailable;
+    defer parsed.deinit();
+    const root = if (parsed.value == .object) parsed.value.object else return error.ResourceUnavailable;
+    switch (helperClassifyParsedReply(root, "clipboard_get")) {
+        .ok => {
+            const data = if (root.get("data")) |d| (if (d == .object) d.object else null) else null;
+            const text = if (data) |d| (if (d.get("text")) |t| (if (t == .string) t.string else null) else null) else null;
+            if (text == null) return error.ResourceUnavailable;
+            return .{ .text = .{ .body = try allocator.dupe(u8, text.?), .mime_type = "text/plain" } };
+        },
+        .unknown_command => return null,
+        .rejected, .invalid => return error.ResourceUnavailable,
+    }
+}
+
+fn rfbClipboardResource(allocator: std.mem.Allocator, arguments: JsonValue, deadline: u64) !ResourceContent {
+    if (connections == null) return error.ResourceUnavailable;
+    var cancel = CallCancel{};
+    cancel.deadline_ns = deadline;
+    beginCallTracking(&cancel);
+    defer {
+        beginCallTracking(null);
+        cancel.deinit();
+    }
+    const client = getClient(arguments) catch return error.ResourceUnavailable;
+    client.requestUpdate(true) catch return error.ResourceUnavailable;
+    if (client.waitForData(500)) {
+        _ = client.receiveUpdate() catch {};
+    }
+    const text = client.getClipboard() orelse "";
+    return .{ .text = .{ .body = try allocator.dupe(u8, text), .mime_type = "text/plain" } };
+}
+
+fn clipboardResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, arguments: JsonValue, deadline: u64) !ResourceContent {
+    if (ep.winmcpEnabled()) {
+        if (try readAgentClipboardResource(allocator, ep, arguments, deadline)) |res| return res;
+        // Helper unavailable/unknown command: fall back to RFB when
+        // configured. clipboard_get is read-only, so no replay concern.
+        if (!ep.vncEnabled()) return error.ResourceUnavailable;
+    }
+    if (ep.vncEnabled()) return rfbClipboardResource(allocator, arguments, deadline);
+    return error.ResourceUnavailable;
+}
+
+fn rfbScreenshotResource(allocator: std.mem.Allocator, arguments: JsonValue, deadline: u64) !ResourceContent {
+    if (connections == null) return error.ResourceUnavailable;
+    var cancel = CallCancel{};
+    cancel.deadline_ns = deadline;
+    beginCallTracking(&cancel);
+    defer {
+        beginCallTracking(null);
+        cancel.deinit();
+    }
+    const client = getClient(arguments) catch return error.ResourceUnavailable;
+    var frame = client.screenshotComposited(allocator) catch return error.ResourceUnavailable;
+    defer frame.deinit();
+    const jpeg = image.encodeJpeg(allocator, &frame, 90) catch return error.ResourceUnavailable;
+    defer allocator.free(jpeg);
+    const base64_encoder = std.base64.standard;
+    const encoded_len = base64_encoder.Encoder.calcSize(jpeg.len);
+    const encoded = try allocator.alloc(u8, encoded_len);
+    _ = base64_encoder.Encoder.encode(encoded, jpeg);
+    const meta = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels", .{ frame.width, frame.height });
+    return .{ .image = .{ .base64 = encoded, .meta_text = meta } };
+}
+
+fn screenshotResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, arguments: JsonValue, deadline: u64) !ResourceContent {
+    if (ep.winmcpEnabled()) {
+        if (fetchAgentScreenshotRegionWithDeadline(allocator, arguments, 90, null, deadline)) |shot| {
+            const meta = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture)", .{ shot.width, shot.height });
+            return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta } };
+        }
+        if (!ep.vncEnabled()) return error.ResourceUnavailable;
+    }
+    if (!ep.vncEnabled()) return error.ResourceUnavailable;
+    return rfbScreenshotResource(allocator, arguments, deadline);
+}
+
+fn monitorScreenshotResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    arguments: JsonValue,
+    monitor_index: u32,
+    deadline: u64,
+) !ResourceContent {
+    if (!ep.winmcpEnabled()) return error.ResourceUnavailable;
+    const timeout = helperTimeoutForDeadline(deadline) orelse return error.ResourceUnavailable;
+    const response = callHelperWithDeadline(allocator, arguments, "screen_info", null, timeout, deadline) catch return error.ResourceUnavailable;
+    defer allocator.free(response);
+    const parsed = std.json.parseFromSlice(JsonValue, allocator, response, .{ .ignore_unknown_fields = true }) catch return error.ResourceUnavailable;
+    defer parsed.deinit();
+    const root = if (parsed.value == .object) parsed.value.object else return error.ResourceUnavailable;
+    switch (helperClassifyParsedReply(root, "screen_info")) {
+        .ok => {},
+        else => return error.ResourceUnavailable,
+    }
+    const data = if (root.get("data")) |d| (if (d == .object) d.object else null) else null;
+    if (data == null) return error.ResourceUnavailable;
+    const monitors = if (data.?.get("monitors")) |m| (if (m == .array) m.array else null) else null;
+    if (monitors == null) return error.ResourceUnavailable;
+    if (monitor_index >= monitors.?.items.len) return error.ResourceNotFound;
+    const mon = if (monitors.?.items[monitor_index] == .object) monitors.?.items[monitor_index].object else return error.ResourceUnavailable;
+    const mx = if (mon.get("x")) |v| (if (v == .integer) v.integer else null) else null;
+    const my = if (mon.get("y")) |v| (if (v == .integer) v.integer else null) else null;
+    const mw = if (mon.get("w")) |v| (if (v == .integer) v.integer else null) else null;
+    const mh = if (mon.get("h")) |v| (if (v == .integer) v.integer else null) else null;
+    if (mx == null or my == null or mw == null or mh == null or mw.? <= 0 or mh.? <= 0) return error.ResourceUnavailable;
+    const region = [4]i64{ mx.?, my.?, mw.?, mh.? };
+    const shot = fetchAgentScreenshotRegionWithDeadline(allocator, arguments, 90, region, deadline) orelse return error.ResourceUnavailable;
+    const meta = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture, monitor {d})", .{ shot.width, shot.height, monitor_index });
+    return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta } };
+}
+
+fn compositeDesktopResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    arguments: JsonValue,
+    deadline: u64,
+) !ResourceContent {
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"endpoint\":{\"id\":");
+    try appendJsonString(allocator, &out, ep.id);
+    try out.appendSlice(allocator, ",\"description\":");
+    try appendJsonString(allocator, &out, ep.description);
+    try out.appendSlice(allocator, ",\"host\":");
+    try appendJsonString(allocator, &out, ep.host);
+    try out.appendSlice(allocator, ",\"vnc_enabled\":");
+    try out.appendSlice(allocator, if (ep.vncEnabled()) "true" else "false");
+    try out.appendSlice(allocator, ",\"winmcp_enabled\":");
+    try out.appendSlice(allocator, if (ep.winmcpEnabled()) "true" else "false");
+    try out.appendSlice(allocator, ",\"default\":");
+    try out.appendSlice(allocator, if (ep.default) "true" else "false");
+    try out.appendSlice(allocator, "},\"vnc\":{\"connected\":");
+    const connected = if (ep.vncEnabled()) (if (connections) |pool| pool.isConnected(ep.id) else false) else false;
+    try out.appendSlice(allocator, if (connected) "true" else "false");
+    try out.append(allocator, '}');
+
+    if (ep.winmcpEnabled()) {
+        try out.appendSlice(allocator, ",\"winmcp\":{");
+        const commands = [_]struct { field: []const u8, command: []const u8, params: ?[]const u8 }{
+            .{ .field = "capabilities", .command = "capabilities", .params = null },
+            .{ .field = "screen_info", .command = "screen_info", .params = null },
+            .{ .field = "cursor_position", .command = "cursor_position", .params = null },
+            .{ .field = "active_window", .command = "active_window", .params = null },
+        };
+        var first = true;
+        for (commands) |item| {
+            if (!first) try out.append(allocator, ',');
+            first = false;
+            try appendJsonString(allocator, &out, item.field);
+            try out.append(allocator, ':');
+            const timeout = helperTimeoutForDeadline(deadline) orelse {
+                try out.appendSlice(allocator, "{\"error\":\"deadline expired\"}");
+                continue;
+            };
+            const response = callHelperWithDeadline(allocator, arguments, item.command, item.params, timeout, deadline) catch {
+                try out.appendSlice(allocator, "{\"error\":\"unavailable\"}");
+                continue;
+            };
+            defer allocator.free(response);
+            const parsed = std.json.parseFromSlice(JsonValue, allocator, response, .{ .ignore_unknown_fields = true }) catch {
+                try out.appendSlice(allocator, "{\"error\":\"invalid reply\"}");
+                continue;
+            };
+            defer parsed.deinit();
+            const serialized = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(parsed.value, .{})});
+            defer allocator.free(serialized);
+            try out.appendSlice(allocator, serialized);
+        }
+        try out.append(allocator, '}');
+    }
+    try out.append(allocator, '}');
+    return .{ .text = .{ .body = try out.toOwnedSlice(allocator), .mime_type = "application/json" } };
+}
+
+fn readDesktopResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, tail: []const u8) !ResourceContent {
+    const deadline = nowNs() + resource_budget_ns;
+    const arguments = try endpointArguments(allocator, ep.id);
+    if (tail.len == 0) return compositeDesktopResource(allocator, ep, arguments, deadline);
+    if (std.mem.eql(u8, tail, "/screenshot")) return screenshotResource(allocator, ep, arguments, deadline);
+    if (std.mem.eql(u8, tail, "/clipboard")) return clipboardResource(allocator, ep, arguments, deadline);
+    if (std.mem.eql(u8, tail, "/windows")) return helperJsonResource(allocator, ep, arguments, "window_list", null, deadline);
+    if (std.mem.eql(u8, tail, "/ui-tree")) return helperJsonResource(allocator, ep, arguments, "ui_tree", "\"depth\":3", deadline);
+    if (std.mem.startsWith(u8, tail, "/monitor/")) {
+        const rest = tail["/monitor/".len..];
+        const suffix = "/screenshot";
+        if (!std.mem.endsWith(u8, rest, suffix)) return error.ResourceNotFound;
+        const label = rest[0 .. rest.len - suffix.len];
+        if (label.len == 0 or label.len > 4) return error.ResourceNotFound;
+        for (label) |ch| {
+            if (ch < '0' or ch > '9') return error.ResourceNotFound;
+        }
+        const index = std.fmt.parseInt(u32, label, 10) catch return error.ResourceNotFound;
+        return monitorScreenshotResource(allocator, ep, arguments, index, deadline);
+    }
     return error.ResourceNotFound;
 }
 
-fn tryAgentScreenshotResource(allocator: std.mem.Allocator) ?ResourceContent {
-    const shot = fetchAgentScreenshot(allocator, null, 90) orelse return null;
-    const meta = std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture)", .{ shot.width, shot.height }) catch return null;
-    return ResourceContent{
-        .blob = shot.content_b64,
-        .mime_type = "image/jpeg",
-        .meta_text = meta,
-    };
+/// MCP resource reader. Supports the compatibility vnc://screenshot alias
+/// (optionally /{endpoint}) and the desktop://{endpoint}/... resource family.
+pub fn readResource(allocator: std.mem.Allocator, uri: []const u8) !ResourceContent {
+    if (std.mem.startsWith(u8, uri, "vnc://screenshot")) {
+        const prefix = "vnc://screenshot";
+        var endpoint_id: ?[]const u8 = null;
+        if (uri.len > prefix.len) {
+            if (uri[prefix.len] != '/') return error.ResourceNotFound;
+            const id = uri[prefix.len + 1 ..];
+            if (id.len == 0 or std.mem.indexOfScalar(u8, id, '/') != null) return error.ResourceNotFound;
+            endpoint_id = id;
+        }
+        const reg = global_registry orelse return error.ResourceUnavailable;
+        const ep = if (endpoint_id) |id|
+            (reg.getById(id) orelse return error.ResourceNotFound)
+        else
+            (reg.getDefault() orelse return error.ResourceUnavailable);
+        const deadline = nowNs() + resource_budget_ns;
+        const arguments = try endpointArguments(allocator, ep.id);
+        return screenshotResource(allocator, ep, arguments, deadline);
+    }
+    if (!std.mem.startsWith(u8, uri, "desktop://")) return error.ResourceNotFound;
+    const rest = uri["desktop://".len..];
+    const slash = std.mem.indexOfScalar(u8, rest, '/');
+    const id = if (slash) |p| rest[0..p] else rest;
+    if (id.len == 0) return error.ResourceNotFound;
+    const reg = global_registry orelse return error.ResourceUnavailable;
+    const ep = reg.getById(id) orelse return error.ResourceNotFound;
+    const tail = if (slash) |p| rest[p..] else "";
+    return readDesktopResource(allocator, ep, tail);
 }
 
 /// MCP tool content response helpers
@@ -1235,8 +1600,11 @@ const ScreenshotAttempt = union(enum) {
     unavailable,
 };
 
-fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, cursor_mode: u8, timeout_secs: u32, deadline_ns: u64) ScreenshotAttempt {
-    const params = std.fmt.allocPrint(allocator, "\"quality\":{d},\"cursor\":{d}", .{ quality, cursor_mode }) catch return .unavailable;
+fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, cursor_mode: u8, region: ?[4]i64, timeout_secs: u32, deadline_ns: u64) ScreenshotAttempt {
+    const params = if (region) |r|
+        std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"w\":{d},\"h\":{d},\"quality\":{d},\"cursor\":{d}", .{ r[0], r[1], r[2], r[3], quality, cursor_mode }) catch return .unavailable
+    else
+        std.fmt.allocPrint(allocator, "\"quality\":{d},\"cursor\":{d}", .{ quality, cursor_mode }) catch return .unavailable;
     defer allocator.free(params);
 
     const response = callHelperWithDeadline(allocator, arguments, "screenshot", params, timeout_secs, deadline_ns) catch return .unavailable;
@@ -1246,20 +1614,24 @@ fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonVal
     return .{ .data = data };
 }
 
-fn fetchAgentScreenshotWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, deadline: ?u64) ?AgentScreenshotData {
+fn fetchAgentScreenshotRegionWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, region: ?[4]i64, deadline: ?u64) ?AgentScreenshotData {
     const deadline_ns = deadline orelse 0;
     const compose_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return null) else 0;
-    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, compose_timeout, deadline_ns)) {
+    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, region, compose_timeout, deadline_ns)) {
         .data => |shot| return shot,
         .cursor_rejected => {
             const raw_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return null) else 0;
-            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, raw_timeout, deadline_ns)) {
+            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, region, raw_timeout, deadline_ns)) {
                 .data => |shot| return shot,
                 else => return null,
             }
         },
         .unavailable => return null,
     }
+}
+
+fn fetchAgentScreenshotWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, deadline: ?u64) ?AgentScreenshotData {
+    return fetchAgentScreenshotRegionWithDeadline(allocator, arguments, quality, null, deadline);
 }
 
 /// Capture through the WinMCP agent's native DXGI backend. Prefer cursor
@@ -4881,8 +5253,11 @@ const RfbSendGateHook = struct {
     var submitted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
     fn reset() void {
+        if (thread) |t| {
+            t.join();
+            thread = null;
+        }
         cancel = null;
-        thread = null;
         entered.store(false, .release);
         started.store(false, .release);
         done.store(false, .release);
@@ -5088,6 +5463,9 @@ const RfbTwoClipboardFixture = struct {
     closed: bool = false,
     accepted: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     progress: [2]std.atomic.Value(u32) = .{ std.atomic.Value(u32).init(0), std.atomic.Value(u32).init(0) },
+    complete: [2]std.atomic.Value(bool) = .{ std.atomic.Value(bool).init(false), std.atomic.Value(bool).init(false) },
+    eof: [2]std.atomic.Value(bool) = .{ std.atomic.Value(bool).init(false), std.atomic.Value(bool).init(false) },
+    final_len: [2]std.atomic.Value(u32) = .{ std.atomic.Value(u32).init(0), std.atomic.Value(u32).init(0) },
     wire: [2][256]u8 = undefined,
     lens: [2]usize = [_]usize{0} ** 2,
 
@@ -5134,6 +5512,7 @@ const RfbTwoClipboardFixture = struct {
                 return;
             };
             var len: usize = 0;
+            var saw_eof = false;
             while (!self.stop.load(.acquire) and len < self.wire[idx].len) {
                 var pfd = [_]std.posix.pollfd{.{
                     .fd = s.handle,
@@ -5143,16 +5522,30 @@ const RfbTwoClipboardFixture = struct {
                 const rc = std.posix.poll(&pfd, 20) catch break;
                 if (rc == 0) continue;
                 const n = s.read(self.wire[idx][len..]) catch break;
-                if (n == 0) break;
+                if (n == 0) {
+                    saw_eof = true;
+                    break;
+                }
                 len += n;
                 self.progress[idx].store(@intCast(len), .release);
             }
             self.lens[idx] = len;
+            self.final_len[idx].store(@intCast(len), .release);
+            self.eof[idx].store(saw_eof, .release);
+            self.complete[idx].store(true, .release);
             s.close();
             idx += 1;
         }
     }
 };
+
+fn waitRfbTwoFixtureDone(fixture: *RfbTwoClipboardFixture, idx: usize) !void {
+    var waited: usize = 0;
+    while (!fixture.complete[idx].load(.acquire) and waited < 500) : (waited += 1) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(fixture.complete[idx].load(.acquire));
+}
 
 /// Minimal RFB server: completes one handshake, then drains client
 /// messages until the client disconnects.
@@ -5320,6 +5713,12 @@ const TestAgent = struct {
     cursor_reject_resp: []const u8 = "{\"status\":\"error\",\"message\":\"Requested cursor mode requires native DLL cursor support\"}\n",
     marker_reject: bool = false,
     screenshot_resp: ?[]const u8 = null,
+    screen_info_resp: ?[]const u8 = null,
+    capabilities_resp: ?[]const u8 = null,
+    active_window_resp: ?[]const u8 = null,
+    cursor_resp: ?[]const u8 = null,
+    window_list_resp: ?[]const u8 = null,
+    ui_tree_resp: ?[]const u8 = null,
     scroll_resp: ?[]const u8 = null,
     scroll_responses: [12]?[]const u8 = .{ null, null, null, null, null, null, null, null, null, null, null, null },
     clipboard_responses: [10]?[]const u8 = .{ null, null, null, null, null, null, null, null, null, null },
@@ -5496,7 +5895,17 @@ const TestAgent = struct {
                         resp = self.screenshot_resp orelse "{\"status\":\"error\",\"message\":\"no screenshot\"}\n";
                     }
                 } else if (hasCommand(req, "screen_info")) {
-                    resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true}],\"dpi\":96}}\n";
+                    resp = self.screen_info_resp orelse "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true}],\"dpi\":96}}\n";
+                } else if (hasCommand(req, "capabilities")) {
+                    resp = self.capabilities_resp orelse "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1}}\n";
+                } else if (hasCommand(req, "active_window")) {
+                    resp = self.active_window_resp orelse "{\"status\":\"ok\",\"data\":{\"title\":\"\",\"class\":\"\",\"x\":0,\"y\":0,\"w\":0,\"h\":0,\"pid\":0}}\n";
+                } else if (hasCommand(req, "cursor_position")) {
+                    resp = self.cursor_resp orelse "{\"status\":\"ok\",\"data\":{\"x\":0,\"y\":0}}\n";
+                } else if (hasCommand(req, "window_list")) {
+                    resp = self.window_list_resp orelse "{\"status\":\"ok\",\"data\":{\"windows\":[]}}\n";
+                } else if (hasCommand(req, "ui_tree")) {
+                    resp = self.ui_tree_resp orelse "{\"status\":\"ok\",\"data\":{\"tree\":[]}}\n";
                 }
                 if (drop_reply) {
                     s.close();
@@ -8358,6 +8767,9 @@ test "RFB paste failed cleanup retires stream and next call gets fresh connectio
     try std.testing.expect(client1.shut_down.load(.acquire));
     try std.testing.expect(client1.torn_down);
     try std.testing.expectEqual(@as(u32, 5), RfbCallBlockHook.calls);
+    try waitRfbTwoFixtureDone(&fixture, 0);
+    try std.testing.expect(fixture.eof[0].load(.acquire));
+    try std.testing.expectEqual(@as(u32, 19), fixture.final_len[0].load(.acquire));
 
     io_deadline.test_wait_hook = null;
     RfbCallBlockHook.reset(0, 0);
@@ -8370,20 +8782,23 @@ test "RFB paste failed cleanup retires stream and next call gets fresh connectio
     c2_live = true;
     const r2 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"ok\"}"));
     try std.testing.expectEqualStrings("Text pasted", resultText(r2));
+    const client2 = pool.entries.get("t") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(client2.connected.load(.acquire));
+    try std.testing.expect(!client2.torn_down);
+    client2.disconnect();
     beginCallTracking(null);
     c2.deinit();
     c2_live = false;
+    try waitRfbTwoFixtureDone(&fixture, 1);
+    try std.testing.expect(fixture.eof[1].load(.acquire));
 
-    var waited: usize = 0;
-    while (fixture.progress[1].load(.acquire) < 42 and waited < 500) : (waited += 1) {
-        std.Thread.sleep(1 * std.time.ns_per_ms);
-    }
-    try std.testing.expect(fixture.progress[1].load(.acquire) >= 42);
     try std.testing.expectEqual(@as(u32, 2), fixture.accepted.load(.acquire));
     const expected1 = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3";
     try std.testing.expectEqualSlices(u8, expected1, fixture.wire[0][0..expected1.len]);
+    try std.testing.expectEqual(@as(u32, expected1.len), fixture.final_len[0].load(.acquire));
     const expected2 = "\x06\x00\x00\x00\x00\x00\x00\x02ok\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x01\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\xff\xe3";
     try std.testing.expectEqualSlices(u8, expected2, fixture.wire[1][0..expected2.len]);
+    try std.testing.expectEqual(@as(u32, expected2.len), fixture.final_len[1].load(.acquire));
 }
 
 test "RFB paste hard cancel after Control down releases Control and retires generation" {
@@ -8453,12 +8868,10 @@ test "RFB paste hard cancel after Control down releases Control and retires gene
     try std.testing.expect(!client1.connected.load(.acquire));
     try std.testing.expect(client1.shut_down.load(.acquire));
     try std.testing.expect(client1.torn_down);
+    try waitRfbTwoFixtureDone(&fixture, 0);
+    try std.testing.expect(fixture.eof[0].load(.acquire));
+    try std.testing.expectEqual(@as(u32, 27), fixture.final_len[0].load(.acquire));
 
-    var waited: usize = 0;
-    while (fixture.progress[0].load(.acquire) < 27 and waited < 500) : (waited += 1) {
-        std.Thread.sleep(1 * std.time.ns_per_ms);
-    }
-    try std.testing.expect(fixture.progress[0].load(.acquire) >= 27);
     const expected1 = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x00\x00\x00\x00\x00\xff\xe3";
     try std.testing.expectEqualSlices(u8, expected1, fixture.wire[0][0..expected1.len]);
 
@@ -8473,18 +8886,20 @@ test "RFB paste hard cancel after Control down releases Control and retires gene
     c2_live = true;
     const r2 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"ok\"}"));
     try std.testing.expectEqualStrings("Text pasted", resultText(r2));
+    const client2 = pool.entries.get("t") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(client2.connected.load(.acquire));
+    try std.testing.expect(!client2.torn_down);
+    client2.disconnect();
     beginCallTracking(null);
     c2.deinit();
     c2_live = false;
+    try waitRfbTwoFixtureDone(&fixture, 1);
+    try std.testing.expect(fixture.eof[1].load(.acquire));
 
-    waited = 0;
-    while (fixture.progress[1].load(.acquire) < 42 and waited < 500) : (waited += 1) {
-        std.Thread.sleep(1 * std.time.ns_per_ms);
-    }
-    try std.testing.expect(fixture.progress[1].load(.acquire) >= 42);
     try std.testing.expectEqual(@as(u32, 2), fixture.accepted.load(.acquire));
     const expected2 = "\x06\x00\x00\x00\x00\x00\x00\x02ok\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x01\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\xff\xe3";
     try std.testing.expectEqualSlices(u8, expected2, fixture.wire[1][0..expected2.len]);
+    try std.testing.expectEqual(@as(u32, expected2.len), fixture.final_len[1].load(.acquire));
 }
 
 test "RFB paste hard cancel failed cleanup retires stream and next call gets fresh connection" {
@@ -8557,12 +8972,10 @@ test "RFB paste hard cancel failed cleanup retires stream and next call gets fre
     try std.testing.expect(!client1.connected.load(.acquire));
     try std.testing.expect(client1.shut_down.load(.acquire));
     try std.testing.expect(client1.torn_down);
+    try waitRfbTwoFixtureDone(&fixture, 0);
+    try std.testing.expect(fixture.eof[0].load(.acquire));
+    try std.testing.expectEqual(@as(u32, 19), fixture.final_len[0].load(.acquire));
 
-    var waited: usize = 0;
-    while (fixture.progress[0].load(.acquire) < 19 and waited < 500) : (waited += 1) {
-        std.Thread.sleep(1 * std.time.ns_per_ms);
-    }
-    try std.testing.expect(fixture.progress[0].load(.acquire) >= 19);
     const expected1 = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3";
     try std.testing.expectEqualSlices(u8, expected1, fixture.wire[0][0..expected1.len]);
 
@@ -8577,18 +8990,20 @@ test "RFB paste hard cancel failed cleanup retires stream and next call gets fre
     c2_live = true;
     const r2 = try toolPasteText(arena.allocator(), try testArgs(arena.allocator(), "{\"text\":\"ok\"}"));
     try std.testing.expectEqualStrings("Text pasted", resultText(r2));
+    const client2 = pool.entries.get("t") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(client2.connected.load(.acquire));
+    try std.testing.expect(!client2.torn_down);
+    client2.disconnect();
     beginCallTracking(null);
     c2.deinit();
     c2_live = false;
+    try waitRfbTwoFixtureDone(&fixture, 1);
+    try std.testing.expect(fixture.eof[1].load(.acquire));
 
-    waited = 0;
-    while (fixture.progress[1].load(.acquire) < 42 and waited < 500) : (waited += 1) {
-        std.Thread.sleep(1 * std.time.ns_per_ms);
-    }
-    try std.testing.expect(fixture.progress[1].load(.acquire) >= 42);
     try std.testing.expectEqual(@as(u32, 2), fixture.accepted.load(.acquire));
     const expected2 = "\x06\x00\x00\x00\x00\x00\x00\x02ok\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x01\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\xff\xe3";
     try std.testing.expectEqualSlices(u8, expected2, fixture.wire[1][0..expected2.len]);
+    try std.testing.expectEqual(@as(u32, expected2.len), fixture.final_len[1].load(.acquire));
 }
 
 test "RFB write gate serializes cancellation at V-down send boundary" {
@@ -8661,12 +9076,9 @@ test "RFB write gate serializes cancellation at V-down send boundary" {
     try std.testing.expect(!client1.connected.load(.acquire));
     try std.testing.expect(client1.shut_down.load(.acquire));
     try std.testing.expect(client1.torn_down);
-
-    var waited: usize = 0;
-    while (fixture.progress[0].load(.acquire) < 27 and waited < 500) : (waited += 1) {
-        std.Thread.sleep(1 * std.time.ns_per_ms);
-    }
-    try std.testing.expect(fixture.progress[0].load(.acquire) >= 27);
+    try waitRfbTwoFixtureDone(&fixture, 0);
+    try std.testing.expect(fixture.eof[0].load(.acquire));
+    try std.testing.expectEqual(@as(u32, 27), fixture.final_len[0].load(.acquire));
     const expected1 = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x00\x00\x00\x00\x00\xff\xe3";
     try std.testing.expectEqualSlices(u8, expected1, fixture.wire[0][0..expected1.len]);
 
@@ -8700,15 +9112,13 @@ test "RFB write gate serializes cancellation at V-down send boundary" {
     try std.testing.expect(!client2.connected.load(.acquire));
     try std.testing.expect(client2.shut_down.load(.acquire));
     try std.testing.expect(client2.torn_down);
+    try waitRfbTwoFixtureDone(&fixture, 1);
+    try std.testing.expect(fixture.eof[1].load(.acquire));
 
-    waited = 0;
-    while (fixture.progress[1].load(.acquire) < 43 and waited < 500) : (waited += 1) {
-        std.Thread.sleep(1 * std.time.ns_per_ms);
-    }
-    try std.testing.expect(fixture.progress[1].load(.acquire) >= 43);
     try std.testing.expectEqual(@as(u32, 2), fixture.accepted.load(.acquire));
     const expected2 = "\x06\x00\x00\x00\x00\x00\x00\x03xyz\x04\x01\x00\x00\x00\x00\xff\xe3\x04\x01\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\x00\x76\x04\x00\x00\x00\x00\x00\xff\xe3";
     try std.testing.expectEqualSlices(u8, expected2, fixture.wire[1][0..expected2.len]);
+    try std.testing.expectEqual(@as(u32, expected2.len), fixture.final_len[1].load(.acquire));
 }
 
 test "RFB type final release via cleanup reports completed text" {
@@ -8922,6 +9332,234 @@ test "RFB drag hard cancel failed cleanup retires stream with button possibly he
     try std.testing.expectEqual(@as(u8, 1), fixture.masks[1]);
 }
 
+fn resourceHasUri(items: []const JsonValue, uri: []const u8) bool {
+    for (items) |item| {
+        if (item != .object) continue;
+        const u = item.object.get("uri") orelse continue;
+        if (u == .string and std.mem.eql(u8, u.string, uri)) return true;
+    }
+    return false;
+}
+
+fn templateHasUri(items: []const JsonValue, uri_template: []const u8) bool {
+    for (items) |item| {
+        if (item != .object) continue;
+        const u = item.object.get("uriTemplate") orelse continue;
+        if (u == .string and std.mem.eql(u8, u.string, uri_template)) return true;
+    }
+    return false;
+}
+
+test "resource list and templates follow endpoint protocols" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg =
+        \\{"endpoints":[
+        \\ {"id":"agent","host":"127.0.0.1","default":true,"protocols":{"winmcp":{"port":9800}}},
+        \\ {"id":"vnc","host":"127.0.0.1","protocols":{"vnc":{"port":5900}}}
+        \\]}
+    ;
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const list_json = try buildResourceList(arena.allocator());
+    const parsed_list = try std.json.parseFromSlice(JsonValue, arena.allocator(), list_json, .{});
+    defer parsed_list.deinit();
+    try std.testing.expect(parsed_list.value == .array);
+    const resources = parsed_list.value.array.items;
+    try std.testing.expectEqual(@as(usize, 9), resources.len);
+    try std.testing.expect(resourceHasUri(resources, "vnc://screenshot"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://agent"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://agent/screenshot"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://agent/windows"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://agent/ui-tree"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://agent/clipboard"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://vnc"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://vnc/screenshot"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://vnc/clipboard"));
+    try std.testing.expect(!resourceHasUri(resources, "desktop://vnc/windows"));
+    try std.testing.expect(!resourceHasUri(resources, "desktop://vnc/ui-tree"));
+
+    const templates_json = try buildResourceTemplates(arena.allocator());
+    const parsed_templates = try std.json.parseFromSlice(JsonValue, arena.allocator(), templates_json, .{});
+    defer parsed_templates.deinit();
+    try std.testing.expect(parsed_templates.value == .array);
+    const templates = parsed_templates.value.array.items;
+    try std.testing.expectEqual(@as(usize, 6), templates.len);
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/screenshot"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/monitor/{n}/screenshot"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/windows"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/ui-tree"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/clipboard"));
+}
+
+test "desktop resources serve composite state and agent views" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const jpeg = try makeTestJpeg(arena.allocator(), 1280, 1024);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .screenshot_resp = jpeg.response,
+        .screen_info_resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":true},{\"x\":1920,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":false}],\"dpi\":144}}\n",
+        .capabilities_resp = "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1,\"port\":9800,\"bind\":\"0.0.0.0\",\"auth_enabled\":false,\"pid\":4242,\"image_path\":\"C:\\\\WinMCP\\\\winmcp.exe\",\"native\":[\"screenshot\"],\"commands\":[\"capabilities\",\"shutdown\"]}}\n",
+        .active_window_resp = "{\"status\":\"ok\",\"data\":{\"title\":\"Editor\",\"class\":\"Notepad\",\"x\":1,\"y\":2,\"w\":3,\"h\":4,\"pid\":9}}\n",
+        .cursor_resp = "{\"status\":\"ok\",\"data\":{\"x\":5,\"y\":6}}\n",
+        .window_list_resp = "{\"status\":\"ok\",\"data\":{\"windows\":[{\"title\":\"Editor\"}]}}\n",
+        .ui_tree_resp = "{\"status\":\"ok\",\"data\":{\"tree\":[{\"name\":\"Root\"}]}}\n",
+        .clipboard_responses = .{ "{\"status\":\"ok\",\"data\":{\"text\":\"hello <clip>\"}}\n", null, null, null, null, null, null, null, null, null },
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"agent\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"winmcp\":{{\"port\":{d}}}}}}},{{\"id\":\"vnc\",\"host\":\"127.0.0.1\",\"protocols\":{{\"vnc\":{{\"port\":5900}}}}}}]}}",
+        .{agent.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    const state = try readResource(arena.allocator(), "desktop://agent");
+    const state_text = switch (state) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("application/json", state_text.mime_type);
+    const state_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), state_text.body, .{});
+    defer state_parsed.deinit();
+    const root = state_parsed.value.object;
+    const ep_state = root.get("endpoint").?.object;
+    try std.testing.expectEqualStrings("agent", ep_state.get("id").?.string);
+    try std.testing.expect(ep_state.get("winmcp_enabled").?.bool);
+    try std.testing.expect(!ep_state.get("vnc_enabled").?.bool);
+    try std.testing.expect(!root.get("vnc").?.object.get("connected").?.bool);
+    const wm = root.get("winmcp").?.object;
+    try std.testing.expectEqualStrings("0.9.0", wm.get("capabilities").?.object.get("data").?.object.get("version").?.string);
+    const monitors = wm.get("screen_info").?.object.get("data").?.object.get("monitors").?.array;
+    try std.testing.expectEqual(@as(usize, 2), monitors.items.len);
+    try std.testing.expectEqual(@as(i64, 5), wm.get("cursor_position").?.object.get("data").?.object.get("x").?.integer);
+    try std.testing.expectEqualStrings("Editor", wm.get("active_window").?.object.get("data").?.object.get("title").?.string);
+    try std.testing.expect(agent.findRequest("\"command\":\"capabilities\"") != null);
+    try std.testing.expect(agent.findRequest("\"command\":\"screen_info\"") != null);
+    try std.testing.expect(agent.findRequest("\"command\":\"cursor_position\"") != null);
+    try std.testing.expect(agent.findRequest("\"command\":\"active_window\"") != null);
+
+    const shot = try readResource(arena.allocator(), "desktop://agent/screenshot");
+    const shot_img = switch (shot) {
+        .image => |v| v,
+        else => return error.TestUnexpectedResult,
+    };
+    try expectJpegBase64(shot_img.base64, jpeg.b64_len);
+    try std.testing.expect(std.mem.indexOf(u8, shot_img.meta_text, "1280x1024") != null);
+    const shot_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, shot_req, "\"command\":\"screenshot\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shot_req, "\"cursor\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shot_req, "\"x\":") == null);
+
+    const mon_shot = try readResource(arena.allocator(), "desktop://agent/monitor/1/screenshot");
+    const mon_img = switch (mon_shot) {
+        .image => |v| v,
+        else => return error.TestUnexpectedResult,
+    };
+    try expectJpegBase64(mon_img.base64, jpeg.b64_len);
+    try std.testing.expect(std.mem.indexOf(u8, mon_img.meta_text, "monitor 1") != null);
+    const mon_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, mon_req, "\"x\":1920,\"y\":0,\"w\":1280,\"h\":1024") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mon_req, "\"cursor\":1") != null);
+
+    const windows = try readResource(arena.allocator(), "desktop://agent/windows");
+    const windows_text = switch (windows) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("application/json", windows_text.mime_type);
+    try std.testing.expect(std.mem.indexOf(u8, windows_text.body, "\"title\":\"Editor\"") != null);
+    try std.testing.expect(agent.findRequest("\"command\":\"window_list\"") != null);
+
+    const ui = try readResource(arena.allocator(), "desktop://agent/ui-tree");
+    const ui_text = switch (ui) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("application/json", ui_text.mime_type);
+    try std.testing.expect(std.mem.indexOf(u8, ui_text.body, "\"name\":\"Root\"") != null);
+    try std.testing.expect(agent.findRequest("\"command\":\"ui_tree\",\"depth\":3") != null);
+
+    const clip = try readResource(arena.allocator(), "desktop://agent/clipboard");
+    const clip_text = switch (clip) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("text/plain", clip_text.mime_type);
+    try std.testing.expectEqualStrings("hello <clip>", clip_text.body);
+
+    const alias = try readResource(arena.allocator(), "vnc://screenshot/agent");
+    const alias_img = switch (alias) {
+        .image => |v| v,
+        else => return error.TestUnexpectedResult,
+    };
+    try expectJpegBase64(alias_img.base64, jpeg.b64_len);
+    try std.testing.expect(std.mem.indexOf(u8, alias_img.meta_text, "WinMCP agent DXGI capture") != null);
+
+    const vnc_state = try readResource(arena.allocator(), "desktop://vnc");
+    const vnc_text = switch (vnc_state) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const vnc_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), vnc_text.body, .{});
+    defer vnc_parsed.deinit();
+    try std.testing.expect(vnc_parsed.value.object.get("endpoint").?.object.get("vnc_enabled").?.bool);
+    try std.testing.expect(!vnc_parsed.value.object.get("endpoint").?.object.get("winmcp_enabled").?.bool);
+    try std.testing.expect(vnc_parsed.value.object.get("winmcp") == null);
+
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://missing"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/monitor/2/screenshot"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/monitor/x/screenshot"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "vnc://screenshots"));
+    try std.testing.expectError(error.ResourceUnavailable, readResource(arena.allocator(), "desktop://vnc/windows"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "http://example"));
+}
+
 test "cursor-specific screenshot rejection retries raw on all capture consumers" {
     tool_globals_mutex.lock();
     defer tool_globals_mutex.unlock();
@@ -8974,8 +9612,12 @@ test "cursor-specific screenshot rejection retries raw on all capture consumers"
     try std.testing.expectEqual(@as(i32, 0), agent.screenshot_cursor_modes[1]);
 
     const resource = try readResource(arena.allocator(), "vnc://screenshot");
-    try expectJpegBase64(resource.blob, jpeg.b64_len);
-    try std.testing.expect(std.mem.indexOf(u8, resource.meta_text, "1920x1080") != null);
+    const resource_img = switch (resource) {
+        .image => |v| v,
+        else => return error.TestUnexpectedResult,
+    };
+    try expectJpegBase64(resource_img.base64, jpeg.b64_len);
+    try std.testing.expect(std.mem.indexOf(u8, resource_img.meta_text, "1920x1080") != null);
     try std.testing.expectEqual(@as(u32, 4), agent.screenshot_calls.load(.acquire));
     try std.testing.expectEqual(@as(i32, 1), agent.screenshot_cursor_modes[2]);
     try std.testing.expectEqual(@as(i32, 0), agent.screenshot_cursor_modes[3]);
