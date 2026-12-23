@@ -694,7 +694,11 @@ pub const McpServer = struct {
         if (id) |val| {
             switch (val) {
                 .integer => |i| return try std.fmt.allocPrint(self.allocator, "{d}", .{i}),
-                .string => |s| return try std.fmt.allocPrint(self.allocator, "\"{s}\"", .{s}),
+                .string => |s| {
+                    const escaped = try jsonEscape(self.allocator, s);
+                    defer self.allocator.free(escaped);
+                    return try std.fmt.allocPrint(self.allocator, "\"{s}\"", .{escaped});
+                },
                 .null => return try self.allocator.dupe(u8, "null"),
                 else => return try self.allocator.dupe(u8, "null"),
             }
@@ -1563,6 +1567,57 @@ test "MCP RFB acquisition falls back to the reachable resolved address" {
     try std.testing.expectEqual(@as(u8, 0), fixture.masks[1]);
 }
 
+test "MCP resource RFB clipboard decodes Latin-1 as UTF-8 JSON" {
+    const allocator = std.testing.allocator;
+    tools_mod.lockTestGlobals();
+    defer tools_mod.unlockTestGlobals();
+
+    var fixture = try tools_mod.RfbClipboardResourceFixture.init(.queued_frame_then_cut);
+    fixture.payload = "caf\xe9";
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"vnc\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"vnc\":{{\"port\":{d}}}}}}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    try tmp.dir.writeFile(.{ .sub_path = "endpoints.json", .data = cfg });
+    const cfg_path = try tmp.dir.realpathAlloc(allocator, "endpoints.json");
+    defer allocator.free(cfg_path);
+    var reg = try registry_mod.Registry.load(allocator, cfg_path);
+    defer reg.deinit();
+    var pool = tools_mod.ConnectionPool.init(allocator);
+    var h_pool = tools_mod.HelperPool.init(allocator);
+    tools_mod.setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        tools_mod.clearTestGlobals();
+    }
+
+    var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
+    defer out_file.close();
+    var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"uri\":\"desktop://vnc/clipboard\"}", .{});
+    try server.handleResourcesRead(JsonValue{ .integer = 1 }, params);
+    try out_file.seekTo(0);
+    const raw = try out_file.readToEndAlloc(arena.allocator(), 1024 * 1024);
+    try std.testing.expect(std.mem.indexOfScalar(u8, raw, 0xe9) == null);
+    const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), raw, .{});
+    defer parsed.deinit();
+    const contents = parsed.value.object.get("result").?.object.get("contents").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), contents.len);
+    try std.testing.expectEqualStrings("text/plain", contents[0].object.get("mimeType").?.string);
+    try std.testing.expectEqualStrings("caf\xc3\xa9", contents[0].object.get("text").?.string);
+    try std.testing.expect(fixture.request_seen.load(.acquire));
+}
+
 test "MCP resource list, templates, and text reads use JSON-RPC shapes" {
     const allocator = std.testing.allocator;
     tools_mod.lockTestGlobals();
@@ -1655,6 +1710,12 @@ test "MCP resource list, templates, and text reads use JSON-RPC shapes" {
     const err_obj = missing_resp.object.get("error").?.object;
     try std.testing.expectEqual(@as(i64, -32602), err_obj.get("code").?.integer);
     try std.testing.expectEqualStrings("Resource not found", err_obj.get("message").?.string);
+
+    // String request IDs are serialized as JSON strings, not raw text.
+    try server.handleResourcesRead(JsonValue{ .string = "q\"\\\x0c" }, missing_params);
+    const weird_id_resp = try lastResponse(arena.allocator(), &out_file);
+    try std.testing.expectEqualStrings("q\"\\\x0c", weird_id_resp.object.get("id").?.string);
+    try std.testing.expectEqualStrings("Resource not found", weird_id_resp.object.get("error").?.object.get("message").?.string);
 }
 
 test "MCP resource read frees its scoped allocations" {

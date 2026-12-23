@@ -977,6 +977,11 @@ pub const Client = struct {
     /// failed read for an empty clipboard.
     pub fn waitForClipboardChange(self: *Client, generation_before: u32, deadline_ns: u64) ClientError!bool {
         if (deadline_ns == 0) return false;
+        // Scope the read deadline to this wait so a partial message cannot
+        // block past the caller's absolute deadline.
+        const saved_deadline = self.read_deadline_ns;
+        self.read_deadline_ns = deadline_ns;
+        defer self.read_deadline_ns = saved_deadline;
         while (self.clipboard_generation == generation_before) {
             const s = self.stream orelse return error.Disconnected;
             if (monotonic.nowNs() >= deadline_ns) return false;
@@ -1531,6 +1536,24 @@ test "waitForClipboardChange consumes update before queued cut text" {
     // No new observation times out cleanly without fabricating empty text.
     const now = conn.client.clipboardGeneration();
     try std.testing.expect(!try conn.client.waitForClipboardChange(now, monotonic.nowNs() + 30 * std.time.ns_per_ms));
+}
+
+test "waitForClipboardChange bounds partial frame read by its deadline" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 4, 2);
+    defer conn.deinit();
+    try std.testing.expectEqual(@as(u64, 0), conn.client.read_deadline_ns);
+
+    // Header promises 10 bytes but only 3 arrive; the peer stays open.
+    const hdr: [8]u8 = .{ 3, 0, 0, 0, 0, 0, 0, 10 };
+    try conn.server.writeAll(&hdr);
+    try conn.server.writeAll("abc");
+
+    const start = monotonic.nowNs();
+    try std.testing.expectError(error.Disconnected, conn.client.waitForClipboardChange(conn.client.clipboardGeneration(), start + 60 * std.time.ns_per_ms));
+    const elapsed = monotonic.nowNs() - start;
+    try std.testing.expect(elapsed < 500 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 0), conn.client.read_deadline_ns);
 }
 
 test "failed ServerCutText read preserves the previous clipboard buffer" {

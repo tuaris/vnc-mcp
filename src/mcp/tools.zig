@@ -786,8 +786,8 @@ fn isEndpointUriUnreserved(ch: u8) bool {
 }
 
 fn hexDigit(ch: u8) ?u8 {
+    // Canonical encoder emits uppercase hex only.
     if (ch >= '0' and ch <= '9') return ch - '0';
-    if (ch >= 'a' and ch <= 'f') return ch - 'a' + 10;
     if (ch >= 'A' and ch <= 'F') return ch - 'A' + 10;
     return null;
 }
@@ -821,7 +821,11 @@ fn percentDecodeEndpointId(allocator: std.mem.Allocator, encoded: []const u8) ![
             if (i + 2 >= encoded.len) return error.InvalidEndpointUri;
             const hi = hexDigit(encoded[i + 1]) orelse return error.InvalidEndpointUri;
             const lo = hexDigit(encoded[i + 2]) orelse return error.InvalidEndpointUri;
-            try out.append(allocator, (hi << 4) | lo);
+            const decoded = (hi << 4) | lo;
+            // Unreserved bytes must be emitted literally by the canonical
+            // encoder; accepting %61 here would admit noncanonical aliases.
+            if (isEndpointUriUnreserved(decoded)) return error.InvalidEndpointUri;
+            try out.append(allocator, decoded);
             i += 3;
         } else if (isEndpointUriUnreserved(ch)) {
             try out.append(allocator, ch);
@@ -831,6 +835,23 @@ fn percentDecodeEndpointId(allocator: std.mem.Allocator, encoded: []const u8) ![
         }
     }
     if (out.items.len == 0) return error.InvalidEndpointUri;
+    return out.toOwnedSlice(allocator);
+}
+
+/// Classic RFB ServerCutText carries ISO-8859-1 bytes; convert to UTF-8
+/// before placing clipboard text in a JSON/MCP string.
+fn latin1ToUtf8(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, bytes.len);
+    for (bytes) |ch| {
+        if (ch < 0x80) {
+            try out.append(allocator, ch);
+        } else {
+            try out.append(allocator, 0xC0 | (ch >> 6));
+            try out.append(allocator, 0x80 | (ch & 0x3F));
+        }
+    }
     return out.toOwnedSlice(allocator);
 }
 
@@ -1063,7 +1084,7 @@ fn rfbClipboardResource(allocator: std.mem.Allocator, arguments: JsonValue, dead
     const observed = client.waitForClipboardChange(generation_before, deadline) catch return error.ResourceUnavailable;
     if (!observed) return error.ResourceUnavailable;
     const text = client.getClipboard() orelse return error.ResourceUnavailable;
-    return .{ .text = .{ .body = try allocator.dupe(u8, text), .mime_type = "text/plain" } };
+    return .{ .text = .{ .body = try latin1ToUtf8(allocator, text), .mime_type = "text/plain" } };
 }
 
 fn clipboardResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, arguments: JsonValue, deadline: u64) !ResourceContent {
@@ -4270,7 +4291,7 @@ fn toolClipboardGet(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
     _ = try client.receiveUpdate();
 
     if (client.getClipboard()) |text| {
-        return textContent(allocator, text);
+        return textContent(allocator, try latin1ToUtf8(allocator, text));
     }
 
     return textContent(allocator, "(clipboard empty — no ServerCutText received yet)");
@@ -5682,27 +5703,28 @@ const RfbTwoClipboardFixture = struct {
 /// waits for the client's FramebufferUpdateRequest, then either sends an
 /// empty FramebufferUpdate followed immediately by ServerCutText in one TCP
 /// write, or stays silent until the deadline.
-const RfbClipboardResourceFixture = struct {
-    const Mode = enum { queued_frame_then_cut, silent, eof_after_request };
+pub const RfbClipboardResourceFixture = struct {
+    pub const Mode = enum { queued_frame_then_cut, silent, eof_after_request };
 
     listener: std.net.Server,
     mode: Mode,
+    payload: []const u8 = "queued-after-frame",
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     thread: ?std.Thread = null,
     closed: bool = false,
     request_seen: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     failure: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
-    fn init(mode: Mode) !RfbClipboardResourceFixture {
+    pub fn init(mode: Mode) !RfbClipboardResourceFixture {
         var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
         return .{ .listener = try addr.listen(.{}), .mode = mode };
     }
 
-    fn start(self: *RfbClipboardResourceFixture) !void {
+    pub fn start(self: *RfbClipboardResourceFixture) !void {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
     }
 
-    fn close(self: *RfbClipboardResourceFixture) void {
+    pub fn close(self: *RfbClipboardResourceFixture) void {
         if (self.closed) return;
         self.closed = true;
         self.stop.store(true, .release);
@@ -5773,16 +5795,21 @@ const RfbClipboardResourceFixture = struct {
             plen += n;
         }
         if (self.mode == .queued_frame_then_cut and saw_request) {
-            const text = "queued-after-frame";
-            var msg: [4 + 8 + text.len]u8 = undefined;
+            const text = self.payload;
+            var msg: [256]u8 = undefined;
+            const total = 12 + text.len;
+            if (total > msg.len) {
+                self.failure.store(true, .release);
+                return;
+            }
             @memset(msg[0..4], 0);
             msg[4] = 3;
             msg[5] = 0;
             msg[6] = 0;
             msg[7] = 0;
             std.mem.writeInt(u32, msg[8..12], @intCast(text.len), .big);
-            @memcpy(msg[12..], text);
-            s.writeAll(&msg) catch self.failure.store(true, .release);
+            @memcpy(msg[12..total], text);
+            s.writeAll(msg[0..total]) catch self.failure.store(true, .release);
         }
         if (self.mode == .eof_after_request and saw_request) return;
         while (!self.stop.load(.acquire)) std.Thread.sleep(5 * std.time.ns_per_ms);
@@ -9869,6 +9896,9 @@ test "desktop resource URIs percent-encode endpoint ids and round trip" {
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://a b"));
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://a%2"));
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://a%ZZb"));
+    // Equivalent noncanonical encodings are rejected.
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://%61%2Fb"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://a%2fb"));
 }
 
 test "desktop resource helper envelopes are validated" {
