@@ -995,6 +995,31 @@ fn endpointArguments(allocator: std.mem.Allocator, endpoint_id: []const u8) !Jso
 
 const HelperJsonShape = enum { windows, ui_tree };
 
+fn validateUiTreeNode(value: JsonValue, depth: usize) bool {
+    if (depth > 16) return false;
+    if (value != .object) return false;
+    const node = value.object;
+    if (getString(node, "name") == null) return false;
+    if (getString(node, "controlType") == null) return false;
+    if (getString(node, "automationId") == null) return false;
+    if (getString(node, "className") == null) return false;
+    const enabled = node.get("isEnabled") orelse return false;
+    if (enabled != .bool) return false;
+    const geometry = [_][]const u8{ "x", "y", "w", "h" };
+    for (geometry) |key| {
+        const coordinate = node.get(key) orelse return false;
+        if (coordinate != .integer) return false;
+    }
+    if (node.get("children")) |children| {
+        if (children != .array) return false;
+        if (children.array.items.len > 10000) return false;
+        for (children.array.items) |child| {
+            if (!validateUiTreeNode(child, depth + 1)) return false;
+        }
+    }
+    return true;
+}
+
 fn helperJsonResource(
     allocator: std.mem.Allocator,
     ep: *const registry_mod.Endpoint,
@@ -1020,14 +1045,14 @@ fn helperJsonResource(
         allocator.free(response);
         return error.ResourceUnavailable;
     }
-    const data = if (root.get("data")) |d| (if (d == .object) d.object else null) else null;
-    if (data == null) {
+    const data_value: ?JsonValue = if (root.get("data")) |d| (if (d == .object) d else null) else null;
+    if (data_value == null) {
         allocator.free(response);
         return error.ResourceUnavailable;
     }
     switch (shape) {
         .windows => {
-            const windows = data.?.get("windows") orelse {
+            const windows = data_value.?.object.get("windows") orelse {
                 allocator.free(response);
                 return error.ResourceUnavailable;
             };
@@ -1036,7 +1061,12 @@ fn helperJsonResource(
                 return error.ResourceUnavailable;
             }
         },
-        .ui_tree => {},
+        .ui_tree => {
+            if (!validateUiTreeNode(data_value.?, 0)) {
+                allocator.free(response);
+                return error.ResourceUnavailable;
+            }
+        },
     }
     return .{ .text = .{ .body = response, .mime_type = "application/json" } };
 }
@@ -1084,11 +1114,16 @@ fn rfbClipboardResource(allocator: std.mem.Allocator, arguments: JsonValue, dead
     // observation when the connection is healthy. Only wait for a first
     // observation when none is known.
     _ = client.drainQueuedServerMessages() catch return error.ResourceUnavailable;
+    if (client.clipboardUnrepresentable()) return error.ResourceUnavailable;
     if (client.getClipboard() == null) {
         const generation_before = client.clipboardGeneration();
         client.requestUpdate(true) catch return error.ResourceUnavailable;
         const observed = client.waitForClipboardChange(generation_before, deadline) catch return error.ResourceUnavailable;
         if (!observed) return error.ResourceUnavailable;
+        // Consume any already-queued follow-up observations before selecting
+        // the newest complete value.
+        _ = client.drainQueuedServerMessages() catch return error.ResourceUnavailable;
+        if (client.clipboardUnrepresentable()) return error.ResourceUnavailable;
     }
     const text = client.getClipboard() orelse return error.ResourceUnavailable;
     return .{ .text = .{ .body = try latin1ToUtf8(allocator, text), .mime_type = "text/plain" } };
@@ -5706,12 +5741,28 @@ const RfbTwoClipboardFixture = struct {
     }
 };
 
+fn encodeCutTextMessage(dst: []u8, text: []const u8) usize {
+    dst[0] = 3;
+    dst[1] = 0;
+    dst[2] = 0;
+    dst[3] = 0;
+    std.mem.writeInt(u32, dst[4..8], @intCast(text.len), .big);
+    @memcpy(dst[8 .. 8 + text.len], text);
+    return 8 + text.len;
+}
+
 /// RFB peer for resource clipboard fallback: completes handshake/setup,
 /// waits for the client's FramebufferUpdateRequest, then either sends an
 /// empty FramebufferUpdate followed immediately by ServerCutText in one TCP
 /// write, or stays silent until the deadline.
 pub const RfbClipboardResourceFixture = struct {
-    pub const Mode = enum { queued_frame_then_cut, silent, eof_after_request };
+    pub const Mode = enum {
+        queued_frame_then_cut,
+        silent,
+        eof_after_request,
+        burst_two_cuts,
+        over_limit_after_small,
+    };
 
     listener: std.net.Server,
     mode: Mode,
@@ -5817,6 +5868,45 @@ pub const RfbClipboardResourceFixture = struct {
             std.mem.writeInt(u32, msg[8..12], @intCast(text.len), .big);
             @memcpy(msg[12..total], text);
             s.writeAll(msg[0..total]) catch self.failure.store(true, .release);
+        }
+        if (self.mode == .burst_two_cuts and saw_request) {
+            var msg: [4 + 64]u8 = undefined;
+            @memset(msg[0..4], 0);
+            var off: usize = 4;
+            off += encodeCutTextMessage(msg[off..], "old");
+            off += encodeCutTextMessage(msg[off..], "new");
+            s.writeAll(msg[0..off]) catch self.failure.store(true, .release);
+        }
+        if (self.mode == .over_limit_after_small and saw_request) {
+            const small = "before large clipboard";
+            const over_len: u32 = 4 * 1024 * 1024 + 1;
+            var combined: [128]u8 = undefined;
+            var off = encodeCutTextMessage(&combined, small);
+            combined[off] = 3;
+            combined[off + 1] = 0;
+            combined[off + 2] = 0;
+            combined[off + 3] = 0;
+            var len_buf: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len_buf, over_len, .big);
+            @memcpy(combined[off + 4 .. off + 8], &len_buf);
+            off += 8;
+            // Queue the complete small observation and the next header in
+            // one write so the following over-limit frame is pending as soon
+            // as the small one is read.
+            s.writeAll(combined[0..off]) catch {
+                self.failure.store(true, .release);
+                return;
+            };
+            var zeros: [65536]u8 = [_]u8{0} ** 65536;
+            var remaining: usize = over_len;
+            while (remaining > 0) {
+                const chunk = @min(remaining, zeros.len);
+                s.writeAll(zeros[0..chunk]) catch {
+                    self.failure.store(true, .release);
+                    return;
+                };
+                remaining -= chunk;
+            }
         }
         if (self.mode == .eof_after_request and saw_request) return;
         while (!self.stop.load(.acquire)) std.Thread.sleep(5 * std.time.ns_per_ms);
@@ -6189,7 +6279,7 @@ const TestAgent = struct {
                 } else if (hasCommand(req, "window_list")) {
                     resp = self.window_list_resp orelse "{\"status\":\"ok\",\"data\":{\"windows\":[]}}\n";
                 } else if (hasCommand(req, "ui_tree")) {
-                    resp = self.ui_tree_resp orelse "{\"status\":\"ok\",\"data\":{\"tree\":[]}}\n";
+                    resp = self.ui_tree_resp orelse "{\"status\":\"ok\",\"data\":{\"name\":\"Root\",\"controlType\":\"Window\",\"automationId\":\"\",\"className\":\"Notepad\",\"isEnabled\":true,\"x\":0,\"y\":0,\"w\":100,\"h\":100,\"children\":[]}}\n";
                 }
                 if (drop_reply) {
                     s.close();
@@ -9716,7 +9806,7 @@ test "desktop resources serve composite state and agent views" {
         .active_window_resp = "{\"status\":\"ok\",\"data\":{\"title\":\"Editor\",\"class\":\"Notepad\",\"x\":1,\"y\":2,\"w\":3,\"h\":4,\"pid\":9}}\n",
         .cursor_resp = "{\"status\":\"ok\",\"data\":{\"x\":5,\"y\":6}}\n",
         .window_list_resp = "{\"status\":\"ok\",\"data\":{\"windows\":[{\"title\":\"Editor\"}]}}\n",
-        .ui_tree_resp = "{\"status\":\"ok\",\"data\":{\"tree\":[{\"name\":\"Root\"}]}}\n",
+        .ui_tree_resp = "{\"status\":\"ok\",\"data\":{\"name\":\"Root\",\"controlType\":\"Window\",\"automationId\":\"\",\"className\":\"Notepad\",\"isEnabled\":true,\"x\":0,\"y\":0,\"w\":100,\"h\":100,\"children\":[]}}\n",
         .clipboard_responses = .{ "{\"status\":\"ok\",\"data\":{\"text\":\"hello <clip>\"}}\n", null, null, null, null, null, null, null, null, null },
     };
     defer agent.close();
@@ -9925,7 +10015,7 @@ test "desktop resource helper envelopes are validated" {
         .cursor_resp = "{\"status\":\"ok\",\"data\":[]}\n",
         .active_window_resp = "{\"status\":\"ok\",\"data\":[]}\n",
         .window_list_resp = "{\"status\":\"ok\",\"data\":{}}\n",
-        .ui_tree_resp = "{\"status\":\"ok\",\"data\":[]}\n",
+        .ui_tree_resp = "{\"status\":\"ok\",\"data\":{}}\n",
     };
     defer agent.close();
     try agent.start();
@@ -10033,6 +10123,97 @@ test "desktop clipboard resource consumes queued RFB cut text after update" {
         std.Thread.sleep(1 * std.time.ns_per_ms);
     }
     try std.testing.expect(fixture.request_seen.load(.acquire));
+    try std.testing.expect(!fixture.failure.load(.acquire));
+}
+
+test "desktop clipboard resource drains queued burst to newest observation" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var fixture = try RfbClipboardResourceFixture.init(.burst_two_cuts);
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"vnc\":{{\"port\":{d}}}}}}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const res = try readResource(arena.allocator(), "desktop://t/clipboard");
+    const txt = switch (res) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("new", txt.body);
+    const res2 = try readResource(arena.allocator(), "desktop://t/clipboard");
+    const txt2 = switch (res2) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("new", txt2.body);
+    try std.testing.expect(!fixture.failure.load(.acquire));
+}
+
+test "desktop clipboard resource invalidates cache on over-limit RFB observation" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var fixture = try RfbClipboardResourceFixture.init(.over_limit_after_small);
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"vnc\":{{\"port\":{d}}}}}}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    try std.testing.expectError(error.ResourceUnavailable, readResource(arena.allocator(), "desktop://t/clipboard"));
+    // No new frame is required for the invalidated cache to stay unavailable.
+    const second_start = monotonic.nowNs();
+    try std.testing.expectError(error.ResourceUnavailable, readResource(arena.allocator(), "desktop://t/clipboard"));
+    try std.testing.expect(monotonic.nowNs() - second_start < 500 * std.time.ns_per_ms);
     try std.testing.expect(!fixture.failure.load(.acquire));
 }
 

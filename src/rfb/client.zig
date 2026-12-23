@@ -257,9 +257,12 @@ pub const Client = struct {
     /// Zero for clients that never entered a pool.
     pool_refs: u32 = 0,
     last_clipboard: ?[]u8 = null,
-    /// Incremented only after a complete ServerCutText frame is installed,
-    /// including an observed empty clipboard.
+    /// Incremented only after a complete ServerCutText frame is observed
+    /// (installed or explicitly invalidated when too large/unallocatable).
     clipboard_generation: u32 = 0,
+    /// True when the newest complete observation could not be represented
+    /// (over size cap or allocation failure); the old cache was invalidated.
+    clipboard_unrepresentable: bool = false,
     /// Last cursor pseudo-encoding update; null until the server sends one.
     cursor: ?Cursor = null,
     /// Pointer position estimate, packed (x << 16) | y: the last position
@@ -937,7 +940,13 @@ pub const Client = struct {
 
         switch (msg_type) {
             .framebuffer_update => {
-                const full_coverage = try self.handleFramebufferUpdate();
+                const full_coverage = self.handleFramebufferUpdate() catch |err| {
+                    switch (err) {
+                        error.ProtocolError, error.UnsupportedEncoding => self.retire(),
+                        else => {},
+                    }
+                    return err;
+                };
                 const mapped_full = if (self.pending_updates.items.len > 0)
                     !self.pending_updates.orderedRemove(0)
                 else
@@ -955,6 +964,7 @@ pub const Client = struct {
             },
             else => {
                 log.warn("unknown server message type: {d}", .{msg_type_buf[0]});
+                self.retire();
                 return error.ProtocolError;
             },
         }
@@ -1064,16 +1074,27 @@ pub const Client = struct {
         try self.skipBytes(skip_bytes);
     }
 
+    fn invalidateClipboardObservation(self: *Client) void {
+        if (self.last_clipboard) |old| self.allocator.free(old);
+        self.last_clipboard = null;
+        self.clipboard_unrepresentable = true;
+        self.clipboard_generation +%= 1;
+    }
+
     fn storeServerCutText(self: *Client) ClientError!void {
         var header: [7]u8 = undefined;
         try self.readExact(&header);
         const length = std.mem.readInt(u32, header[3..7], .big);
         if (length > 4 * 1024 * 1024) {
             try self.skipBytes(length);
+            self.invalidateClipboardObservation();
+            log.warn("clipboard update exceeds 4 MiB; cached value invalidated", .{});
             return;
         }
         const buf = self.allocator.alloc(u8, length) catch {
             try self.skipBytes(length);
+            self.invalidateClipboardObservation();
+            log.warn("clipboard update allocation failed; cached value invalidated", .{});
             return;
         };
         // Only replace the previous complete clipboard observation after
@@ -1084,6 +1105,7 @@ pub const Client = struct {
         };
         if (self.last_clipboard) |old| self.allocator.free(old);
         self.last_clipboard = buf;
+        self.clipboard_unrepresentable = false;
         self.clipboard_generation +%= 1;
         log.info("clipboard received: {d} bytes", .{length});
     }
@@ -1351,6 +1373,10 @@ pub const Client = struct {
         return self.clipboard_generation;
     }
 
+    pub fn clipboardUnrepresentable(self: *const Client) bool {
+        return self.clipboard_unrepresentable;
+    }
+
     /// Send clipboard text to remote (ClientCutText)
     pub fn sendClipboard(self: *Client, text: []const u8) ClientError!void {
         var writer = MessageWriter{ .client = self };
@@ -1524,6 +1550,20 @@ fn delayedCutTextThread(s: std.net.Stream, text: []const u8, delay_ms: u64) void
     writeServerCutText(s, text) catch {};
 }
 
+fn overLimitCutTextThread(s: std.net.Stream, length: u32) void {
+    const hdr: [8]u8 = .{ 3, 0, 0, 0, 0, 0, 0, 0 };
+    var h = hdr;
+    std.mem.writeInt(u32, h[4..8], length, .big);
+    s.writeAll(&h) catch return;
+    var zeros: [65536]u8 = [_]u8{0} ** 65536;
+    var remaining: usize = length;
+    while (remaining > 0) {
+        const chunk = @min(remaining, zeros.len);
+        s.writeAll(zeros[0..chunk]) catch return;
+        remaining -= chunk;
+    }
+}
+
 fn writeServerCutText(s: std.net.Stream, text: []const u8) !void {
     var hdr: [8]u8 = undefined;
     hdr[0] = 3; // server_cut_text
@@ -1633,6 +1673,64 @@ test "drainQueuedServerMessages installs newer clipboard observations" {
     try std.testing.expect(try conn.client.drainQueuedServerMessages());
     try std.testing.expectEqualStrings("second", conn.client.getClipboard().?);
     try std.testing.expect(!try conn.client.drainQueuedServerMessages());
+}
+
+test "over-limit clipboard observation invalidates cache and later recovers" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 4, 2);
+    defer conn.deinit();
+
+    try writeServerCutText(conn.server, "small");
+    try std.testing.expect(conn.client.waitForData(200));
+    try std.testing.expect(try conn.client.drainQueuedServerMessages());
+    try std.testing.expectEqualStrings("small", conn.client.getClipboard().?);
+    try std.testing.expect(!conn.client.clipboardUnrepresentable());
+
+    const over_len: u32 = 4 * 1024 * 1024 + 1;
+    const t = try std.Thread.spawn(.{}, overLimitCutTextThread, .{ conn.server, over_len });
+    var joined = false;
+    defer if (!joined) t.join();
+    try std.testing.expect(conn.client.waitForData(500));
+    try std.testing.expect(try conn.client.drainQueuedServerMessages());
+    t.join();
+    joined = true;
+    try std.testing.expect(conn.client.clipboardUnrepresentable());
+    try std.testing.expect(conn.client.getClipboard() == null);
+
+    // A later supported observation clears the invalidation and recovers.
+    try writeServerCutText(conn.server, "recovered");
+    try std.testing.expect(conn.client.waitForData(200));
+    try std.testing.expect(try conn.client.drainQueuedServerMessages());
+    try std.testing.expect(!conn.client.clipboardUnrepresentable());
+    try std.testing.expectEqualStrings("recovered", conn.client.getClipboard().?);
+}
+
+test "framing errors retire the stream" {
+    const allocator = std.testing.allocator;
+    {
+        var conn = try testConnect(allocator, 4, 2);
+        defer conn.deinit();
+        try conn.server.writeAll(&[_]u8{99});
+        try std.testing.expectError(error.ProtocolError, conn.client.receiveNextServerMessage());
+        try std.testing.expect(!conn.client.connected.load(.acquire));
+        try std.testing.expect(conn.client.shut_down.load(.acquire));
+        try std.testing.expect(conn.client.torn_down);
+    }
+    {
+        var conn = try testConnect(allocator, 4, 2);
+        defer conn.deinit();
+        var msg: [16]u8 = undefined;
+        @memset(&msg, 0);
+        std.mem.writeInt(u16, msg[2..4], 1, .big);
+        std.mem.writeInt(u16, msg[8..10], 1, .big);
+        std.mem.writeInt(u16, msg[10..12], 1, .big);
+        std.mem.writeInt(i32, msg[12..16], 99, .big);
+        try conn.server.writeAll(&msg);
+        try std.testing.expectError(error.UnsupportedEncoding, conn.client.receiveNextServerMessage());
+        try std.testing.expect(!conn.client.connected.load(.acquire));
+        try std.testing.expect(conn.client.shut_down.load(.acquire));
+        try std.testing.expect(conn.client.torn_down);
+    }
 }
 
 test "failed ServerCutText read preserves the previous clipboard buffer" {

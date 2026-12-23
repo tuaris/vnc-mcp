@@ -124,13 +124,19 @@ In composite state, per-field helper errors are normalized to `{"error":"unavail
 (transport/connect failure), `{"error":"deadline expired"}`, `{"error":"rejected"}` (non-ok
 helper envelope), or `{"error":"invalid reply"}` (malformed JSON or wrong payload shape).
 Companion views validate their expected envelopes and return `Resource unavailable` on rejection
-or malformed data. RFB clipboard reads are last-observed rather than an on-demand fetch: queued
-server messages are drained across framebuffer updates so newer complete `ServerCutText`
-observations supersede the cache, and a healthy connection that already has an observation
-returns it (including an observed empty clipboard converted from classic Latin-1 to UTF-8).
+or malformed data: `/windows` requires a `data.windows` array and `/ui-tree` validates the
+documented root node fields (`name`, `controlType`, `automationId`, `className`, `isEnabled`,
+`x`, `y`, `w`, `h`, optional `children` array of valid nodes). RFB clipboard reads are
+last-observed rather than an on-demand fetch: queued server messages are drained across
+framebuffer updates so newer complete `ServerCutText` observations supersede the cache,
+including follow-up observations queued with the first one, and a healthy connection that
+already has an observation returns it (including an observed empty clipboard converted from
+classic Latin-1 to UTF-8). A newer observation larger than 4 MiB or unallocatable invalidates
+the cached value and returns `Resource unavailable` until a later supported observation arrives.
 Only when no observation is known does the read wait up to the shared deadline for the first
 complete clipboard frame; no observation or a transport/framing failure returns
-`Resource unavailable`.
+`Resource unavailable`. RFB framing errors (unknown message type or unsupported rectangle
+encoding) retire the pooled stream instead of returning it to the pool.
 
 ## Architecture
 
