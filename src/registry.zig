@@ -140,6 +140,22 @@ pub const Registry = struct {
         const endpoints = try allocator.alloc(Endpoint, json_endpoints.len);
 
         for (json_endpoints, 0..) |je, i| {
+            if (je.id.len == 0 or std.mem.indexOfScalar(u8, je.id, 0) != null) {
+                allocator.free(endpoints);
+                parsed.deinit();
+                allocator.free(json_str);
+                log.warn("invalid empty or NUL endpoint id at index {d}", .{i});
+                return error.InvalidEndpointId;
+            }
+            for (endpoints[0..i]) |prev| {
+                if (std.mem.eql(u8, prev.id, je.id)) {
+                    allocator.free(endpoints);
+                    parsed.deinit();
+                    allocator.free(json_str);
+                    log.warn("duplicate endpoint id at index {d}", .{i});
+                    return error.DuplicateEndpointId;
+                }
+            }
             endpoints[i] = resolveEndpoint(je);
         }
 
@@ -308,6 +324,34 @@ test "protocols block resolves per-protocol passwords with top-level fallback" {
     try std.testing.expect(defaults.vncEnabled());
     try std.testing.expectEqual(@as(u16, 5900), defaults.port);
     try std.testing.expectEqual(@as(u16, 9800), defaults.helper_port);
+}
+
+test "registry rejects empty, NUL, and duplicate endpoint ids" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_]struct { json: []const u8, expected: anyerror }{
+        .{ .json = "{\"endpoints\":[{\"id\":\"\",\"host\":\"127.0.0.1\"}]}", .expected = error.InvalidEndpointId },
+        .{ .json = "{\"endpoints\":[{\"id\":\"a\\u0000b\",\"host\":\"127.0.0.1\"}]}", .expected = error.InvalidEndpointId },
+        .{ .json = "{\"endpoints\":[{\"id\":\"dup\",\"host\":\"127.0.0.1\"},{\"id\":\"dup\",\"host\":\"127.0.0.2\"}]}", .expected = error.DuplicateEndpointId },
+    };
+    for (cases) |case| {
+        try tmp.dir.writeFile(.{ .sub_path = "endpoints.json", .data = case.json });
+        const path = try tmp.dir.realpathAlloc(allocator, "endpoints.json");
+        defer allocator.free(path);
+        try std.testing.expectError(case.expected, Registry.load(allocator, path));
+    }
+
+    // Reserved characters are accepted and preserved verbatim for resource
+    // URI percent-encoding/decoding at the tools boundary.
+    try tmp.dir.writeFile(.{ .sub_path = "endpoints.json", .data = "{\"endpoints\":[{\"id\":\"a/b\",\"host\":\"127.0.0.1\"},{\"id\":\"a\\\"b\\\\c\",\"host\":\"127.0.0.2\"}]}" });
+    const path = try tmp.dir.realpathAlloc(allocator, "endpoints.json");
+    defer allocator.free(path);
+    var reg = try Registry.load(allocator, path);
+    defer reg.deinit();
+    try std.testing.expectEqual(@as(usize, 2), reg.endpoints.len);
+    try std.testing.expectEqualStrings("a/b", reg.endpoints[0].id);
+    try std.testing.expectEqualStrings("a\"b\\c", reg.endpoints[1].id);
 }
 
 test "protocols block edge cases and protocol precedence" {

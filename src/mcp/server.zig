@@ -20,16 +20,17 @@ pub const Request = struct {
 };
 
 fn jsonEscape(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    // Count needed size
+    // Count needed size. All JSON control characters (U+0000..U+001F) must
+    // be escaped; form feed and backspace are valid clipboard/desktop data.
     var size: usize = 0;
     for (input) |ch| {
         size += switch (ch) {
-            '"', '\\' => 2,
-            '\n', '\r', '\t' => 2,
-            else => 1,
+            '"', '\\', '\n', '\r', '\t' => 2,
+            else => if (ch < 0x20) 6 else 1,
         };
     }
     const result = try allocator.alloc(u8, size);
+    const hex = "0123456789abcdef";
     var i: usize = 0;
     for (input) |ch| {
         switch (ch) {
@@ -59,8 +60,18 @@ fn jsonEscape(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
                 i += 2;
             },
             else => {
-                result[i] = ch;
-                i += 1;
+                if (ch < 0x20) {
+                    result[i] = '\\';
+                    result[i + 1] = 'u';
+                    result[i + 2] = '0';
+                    result[i + 3] = '0';
+                    result[i + 4] = hex[ch >> 4];
+                    result[i + 5] = hex[ch & 0x0f];
+                    i += 6;
+                } else {
+                    result[i] = ch;
+                    i += 1;
+                }
             },
         }
     }
@@ -190,6 +201,8 @@ pub const McpServer = struct {
                 try self.handleToolsCall(id, params);
             } else if (std.mem.eql(u8, method, "resources/list")) {
                 try self.handleResourcesList(id);
+            } else if (std.mem.eql(u8, method, "resources/templates/list")) {
+                try self.handleResourcesTemplatesList(id);
             } else if (std.mem.eql(u8, method, "resources/read")) {
                 try self.handleResourcesRead(id, params);
             } else if (std.mem.eql(u8, method, "notifications/cancelled")) {
@@ -284,7 +297,7 @@ pub const McpServer = struct {
         defer self.allocator.free(escaped_instructions);
 
         const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}," ++
-            "\"resources\":{{}}}},\"serverInfo\":{{\"name\":\"vnc-mcp-server\",\"version\":\"0.15.0\"}},\"instructions\":\"{s}\"}}}}", .{ id_str, escaped_instructions });
+            "\"resources\":{{\"subscribe\":false,\"listChanged\":false}}}},\"serverInfo\":{{\"name\":\"vnc-mcp-server\",\"version\":\"0.15.0\"}},\"instructions\":\"{s}\"}}}}", .{ id_str, escaped_instructions });
         defer self.allocator.free(response);
 
         try self.writeLine(response);
@@ -540,9 +553,25 @@ pub const McpServer = struct {
         const id_str = try self.formatId(id);
         defer self.allocator.free(id_str);
 
-        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"resources\":[" ++
-            "{{\"uri\":\"vnc://screenshot\",\"name\":\"Desktop Screenshot\",\"description\":\"Full-resolution screenshot of the remote desktop. Use this to view the current screen state.\",\"mimeType\":\"image/jpeg\"}}" ++
-            "]}}}}", .{id_str});
+        const owned = tools_mod.buildResourceList(self.allocator) catch null;
+        defer if (owned) |r| self.allocator.free(r);
+        const resources = owned orelse "[]";
+
+        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"resources\":{s}}}}}", .{ id_str, resources });
+        defer self.allocator.free(response);
+
+        try self.writeLine(response);
+    }
+
+    fn handleResourcesTemplatesList(self: *McpServer, id: ?JsonValue) !void {
+        const id_str = try self.formatId(id);
+        defer self.allocator.free(id_str);
+
+        const owned = tools_mod.buildResourceTemplates(self.allocator) catch null;
+        defer if (owned) |r| self.allocator.free(r);
+        const templates = owned orelse "[]";
+
+        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"resourceTemplates\":{s}}}}}", .{ id_str, templates });
         defer self.allocator.free(response);
 
         try self.writeLine(response);
@@ -567,8 +596,12 @@ pub const McpServer = struct {
 
         var resource_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer resource_arena.deinit();
-        const resource = tools_mod.readResource(resource_arena.allocator(), uri) catch {
-            try self.sendError(id, -32602, "Resource not found");
+        const resource = tools_mod.readResource(resource_arena.allocator(), uri) catch |err| {
+            switch (err) {
+                error.ResourceNotFound => try self.sendError(id, -32602, "Resource not found"),
+                error.ResourceUnavailable => try self.sendError(id, -32602, "Resource unavailable"),
+                else => try self.sendError(id, -32603, "Resource read failed"),
+            }
             return;
         };
 
@@ -578,11 +611,29 @@ pub const McpServer = struct {
         const escaped_uri = try jsonEscape(self.allocator, uri);
         defer self.allocator.free(escaped_uri);
 
-        // Build response: contents array with one blob entry + text metadata
-        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"contents\":[" ++
-            "{{\"uri\":\"{s}\",\"mimeType\":\"{s}\",\"text\":\"{s}\"}}," ++
-            "{{\"uri\":\"{s}\",\"mimeType\":\"{s}\",\"blob\":\"{s}\"}}" ++
-            "]}}}}", .{ id_str, escaped_uri, "text/plain", resource.meta_text, escaped_uri, resource.mime_type, resource.blob });
+        const response = switch (resource) {
+            .image => |img| blk: {
+                const escaped_mime = try jsonEscape(self.allocator, "image/jpeg");
+                defer self.allocator.free(escaped_mime);
+                const escaped_meta = try jsonEscape(self.allocator, img.meta_text);
+                defer self.allocator.free(escaped_meta);
+                const escaped_blob = try jsonEscape(self.allocator, img.base64);
+                defer self.allocator.free(escaped_blob);
+                break :blk try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"contents\":[" ++
+                    "{{\"uri\":\"{s}\",\"mimeType\":\"text/plain\",\"text\":\"{s}\"}}," ++
+                    "{{\"uri\":\"{s}\",\"mimeType\":\"{s}\",\"blob\":\"{s}\"}}" ++
+                    "]}}}}", .{ id_str, escaped_uri, escaped_meta, escaped_uri, escaped_mime, escaped_blob });
+            },
+            .text => |txt| blk: {
+                const escaped_mime = try jsonEscape(self.allocator, txt.mime_type);
+                defer self.allocator.free(escaped_mime);
+                const escaped_text = try jsonEscape(self.allocator, txt.body);
+                defer self.allocator.free(escaped_text);
+                break :blk try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"contents\":[" ++
+                    "{{\"uri\":\"{s}\",\"mimeType\":\"{s}\",\"text\":\"{s}\"}}" ++
+                    "]}}}}", .{ id_str, escaped_uri, escaped_mime, escaped_text });
+            },
+        };
         defer self.allocator.free(response);
 
         try self.writeLine(response);
@@ -643,7 +694,11 @@ pub const McpServer = struct {
         if (id) |val| {
             switch (val) {
                 .integer => |i| return try std.fmt.allocPrint(self.allocator, "{d}", .{i}),
-                .string => |s| return try std.fmt.allocPrint(self.allocator, "\"{s}\"", .{s}),
+                .string => |s| {
+                    const escaped = try jsonEscape(self.allocator, s);
+                    defer self.allocator.free(escaped);
+                    return try std.fmt.allocPrint(self.allocator, "\"{s}\"", .{escaped});
+                },
                 .null => return try self.allocator.dupe(u8, "null"),
                 else => return try self.allocator.dupe(u8, "null"),
             }
@@ -708,6 +763,8 @@ const McpScriptedAgent = struct {
     marker_delay_ms: u64 = 0,
     withhold_screenshot: bool = false,
     screenshot_reply: ?[]const u8 = null,
+    window_list_reply: ?[]const u8 = null,
+    clipboard_reply: ?[]const u8 = null,
     withhold_screen_info: bool = false,
     fragmented_scroll: bool = false,
     auth_challenge: bool = false,
@@ -873,6 +930,10 @@ const McpScriptedAgent = struct {
                     } else {
                         reply = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true}],\"dpi\":96}}\n";
                     }
+                } else if (serverTestHasCommand(req, "window_list")) {
+                    if (self.window_list_reply) |r| reply = r;
+                } else if (serverTestHasCommand(req, "clipboard_get")) {
+                    if (self.clipboard_reply) |r| reply = r;
                 }
                 if (reply) |r| {
                     s.writeAll(r) catch {
@@ -1504,6 +1565,157 @@ test "MCP RFB acquisition falls back to the reachable resolved address" {
     try std.testing.expectEqual(@as(u32, 2), fixture.mask_count.load(.acquire));
     try std.testing.expectEqual(@as(u8, 8), fixture.masks[0]);
     try std.testing.expectEqual(@as(u8, 0), fixture.masks[1]);
+}
+
+test "MCP resource RFB clipboard decodes Latin-1 as UTF-8 JSON" {
+    const allocator = std.testing.allocator;
+    tools_mod.lockTestGlobals();
+    defer tools_mod.unlockTestGlobals();
+
+    var fixture = try tools_mod.RfbClipboardResourceFixture.init(.queued_frame_then_cut);
+    fixture.payload = "caf\xe9";
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"vnc\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"vnc\":{{\"port\":{d}}}}}}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    try tmp.dir.writeFile(.{ .sub_path = "endpoints.json", .data = cfg });
+    const cfg_path = try tmp.dir.realpathAlloc(allocator, "endpoints.json");
+    defer allocator.free(cfg_path);
+    var reg = try registry_mod.Registry.load(allocator, cfg_path);
+    defer reg.deinit();
+    var pool = tools_mod.ConnectionPool.init(allocator);
+    var h_pool = tools_mod.HelperPool.init(allocator);
+    tools_mod.setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        tools_mod.clearTestGlobals();
+    }
+
+    var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
+    defer out_file.close();
+    var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"uri\":\"desktop://vnc/clipboard\"}", .{});
+    try server.handleResourcesRead(JsonValue{ .integer = 1 }, params);
+    try out_file.seekTo(0);
+    const raw = try out_file.readToEndAlloc(arena.allocator(), 1024 * 1024);
+    try std.testing.expect(std.mem.indexOfScalar(u8, raw, 0xe9) == null);
+    const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), raw, .{});
+    defer parsed.deinit();
+    const contents = parsed.value.object.get("result").?.object.get("contents").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), contents.len);
+    try std.testing.expectEqualStrings("text/plain", contents[0].object.get("mimeType").?.string);
+    try std.testing.expectEqualStrings("caf\xc3\xa9", contents[0].object.get("text").?.string);
+    try std.testing.expect(fixture.request_seen.load(.acquire));
+}
+
+test "MCP resource list, templates, and text reads use JSON-RPC shapes" {
+    const allocator = std.testing.allocator;
+    tools_mod.lockTestGlobals();
+    defer tools_mod.unlockTestGlobals();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = McpScriptedAgent{
+        .listener = try h_addr.listen(.{}),
+        .window_list_reply = "{\"status\":\"ok\",\"data\":{\"windows\":[{\"title\":\"Editor\"}]}}\n",
+        .clipboard_reply = "{\"status\":\"ok\",\"data\":{\"text\":\"line 1\\nline 2\\u000cpage\\b \\u00e9\"}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var reg = try serverTestLoadAgentRegistry(allocator, &tmp, agent.listener.listen_address.getPort());
+    defer reg.deinit();
+    var pool = tools_mod.ConnectionPool.init(allocator);
+    var h_pool = tools_mod.HelperPool.init(allocator);
+    tools_mod.setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        tools_mod.clearTestGlobals();
+    }
+
+    var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
+    defer out_file.close();
+    var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const lastResponse = struct {
+        fn read(a: std.mem.Allocator, f: *std.fs.File) !JsonValue {
+            try f.seekTo(0);
+            const raw = try f.readToEndAlloc(a, 1024 * 1024);
+            var end = raw.len;
+            while (end > 0 and (raw[end - 1] == '\n' or raw[end - 1] == '\r')) end -= 1;
+            var start = end;
+            while (start > 0 and raw[start - 1] != '\n') start -= 1;
+            return std.json.parseFromSliceLeaky(JsonValue, a, raw[start..end], .{});
+        }
+    }.read;
+
+    try server.handleResourcesList(JsonValue{ .integer = 1 });
+    const list_resp = try lastResponse(arena.allocator(), &out_file);
+    const resources = list_resp.object.get("result").?.object.get("resources").?.array.items;
+    const hasUri = struct {
+        fn check(items: []const JsonValue, needle: []const u8) bool {
+            for (items) |item| {
+                const v = item.object.get("uri") orelse continue;
+                if (v == .string and std.mem.eql(u8, v.string, needle)) return true;
+            }
+            return false;
+        }
+    }.check;
+    try std.testing.expect(hasUri(resources, "vnc://screenshot"));
+    try std.testing.expect(hasUri(resources, "desktop://agent"));
+    try std.testing.expect(hasUri(resources, "desktop://agent/screenshot"));
+    try std.testing.expect(hasUri(resources, "desktop://agent/windows"));
+    try std.testing.expect(hasUri(resources, "desktop://agent/ui-tree"));
+    try std.testing.expect(hasUri(resources, "desktop://agent/clipboard"));
+
+    try server.handleResourcesTemplatesList(JsonValue{ .integer = 2 });
+    const tmpl_resp = try lastResponse(arena.allocator(), &out_file);
+    const templates = tmpl_resp.object.get("result").?.object.get("resourceTemplates").?.array.items;
+    try std.testing.expectEqual(@as(usize, 6), templates.len);
+
+    const window_params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"uri\":\"desktop://agent/windows\"}", .{});
+    try server.handleResourcesRead(JsonValue{ .integer = 3 }, window_params);
+    const window_resp = try lastResponse(arena.allocator(), &out_file);
+    const window_contents = window_resp.object.get("result").?.object.get("contents").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), window_contents.len);
+    try std.testing.expectEqualStrings("application/json", window_contents[0].object.get("mimeType").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, window_contents[0].object.get("text").?.string, "\"title\":\"Editor\"") != null);
+    try std.testing.expect(window_contents[0].object.get("blob") == null);
+
+    const clip_params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"uri\":\"desktop://agent/clipboard\"}", .{});
+    try server.handleResourcesRead(JsonValue{ .integer = 4 }, clip_params);
+    const clip_resp = try lastResponse(arena.allocator(), &out_file);
+    const clip_contents = clip_resp.object.get("result").?.object.get("contents").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), clip_contents.len);
+    try std.testing.expectEqualStrings("text/plain", clip_contents[0].object.get("mimeType").?.string);
+    try std.testing.expectEqualStrings("line 1\nline 2\x0cpage\x08 \xc3\xa9", clip_contents[0].object.get("text").?.string);
+
+    const missing_params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"uri\":\"desktop://missing\"}", .{});
+    try server.handleResourcesRead(JsonValue{ .integer = 5 }, missing_params);
+    const missing_resp = try lastResponse(arena.allocator(), &out_file);
+    const err_obj = missing_resp.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, -32602), err_obj.get("code").?.integer);
+    try std.testing.expectEqualStrings("Resource not found", err_obj.get("message").?.string);
+
+    // String request IDs are serialized as JSON strings, not raw text.
+    try server.handleResourcesRead(JsonValue{ .string = "q\"\\\x0c" }, missing_params);
+    const weird_id_resp = try lastResponse(arena.allocator(), &out_file);
+    try std.testing.expectEqualStrings("q\"\\\x0c", weird_id_resp.object.get("id").?.string);
+    try std.testing.expectEqualStrings("Resource not found", weird_id_resp.object.get("error").?.object.get("message").?.string);
 }
 
 test "MCP resource read frees its scoped allocations" {

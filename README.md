@@ -97,6 +97,47 @@ first devtools call and follows navigations.
 | `vnc_list_services` | List all Windows services with status. |
 | `vnc_service_control` | Start, stop, or restart a Windows service. |
 
+## MCP Resources
+
+Read-only MCP resources expose endpoint state and desktop views without a tool call:
+
+| Resource / template | Content |
+|---------------------|---------|
+| `vnc://screenshot` (alias), `vnc://screenshot/{endpoint}` | JPEG screenshot; WinMCP agent DXGI capture when available, RFB fallback |
+| `desktop://{endpoint}` | Composite JSON: endpoint/protocol configuration, VNC connection state, and live WinMCP capabilities, screen info, cursor position, and active window when available |
+| `desktop://{endpoint}/screenshot` | JPEG desktop screenshot; same agent-first/RFB fallback as `vnc_screenshot` |
+| `desktop://{endpoint}/monitor/{n}/screenshot` | JPEG crop of zero-based monitor `n`; requires the WinMCP agent `screen_info`/`screenshot` commands |
+| `desktop://{endpoint}/windows` | JSON window list from the WinMCP agent |
+| `desktop://{endpoint}/ui-tree` | JSON UI Automation tree (depth 3) from the WinMCP agent |
+| `desktop://{endpoint}/clipboard` | Plain-text desktop clipboard; WinMCP agent with RFB fallback |
+
+`resources/list` is built from the configured endpoints and enabled protocols: WinMCP-only views
+are not listed for VNC-only endpoints, and protocol-less endpoints only list composite state.
+Endpoint IDs must be non-empty, NUL-free, and unique; IDs are percent-encoded in resource URIs
+(RFC 3986 unreserved bytes unchanged, reserved bytes such as `/`, quotes, spaces, and `%`
+encoded with uppercase hex), so listed URIs round-trip exactly. Named reads accept only the
+canonical encoding (unreserved bytes literal, uppercase percent escapes for other bytes);
+equivalent noncanonical forms such as `%61` or lowercase hex are `Resource not found`.
+`resources/templates/list` advertises the parameterized template forms. Each resource read
+shares a 10-second deadline across helper/screenshot steps; subscriptions are not advertised.
+In composite state, per-field helper errors are normalized to `{"error":"unavailable"}`
+(transport/connect failure), `{"error":"deadline expired"}`, `{"error":"rejected"}` (non-ok
+helper envelope), or `{"error":"invalid reply"}` (malformed JSON or wrong payload shape).
+Companion views validate their expected envelopes and return `Resource unavailable` on rejection
+or malformed data: `/windows` requires a `data.windows` array and `/ui-tree` validates the
+documented root node fields (`name`, `controlType`, `automationId`, `className`, `isEnabled`,
+`x`, `y`, `w`, `h`, optional `children` array of valid nodes). RFB clipboard reads are
+last-observed rather than an on-demand fetch: queued server messages are drained across
+framebuffer updates so newer complete `ServerCutText` observations supersede the cache,
+including follow-up observations queued with the first one, and a healthy connection that
+already has an observation returns it (including an observed empty clipboard converted from
+classic Latin-1 to UTF-8). A newer observation larger than 4 MiB or unallocatable invalidates
+the cached value and returns `Resource unavailable` until a later supported observation arrives.
+Only when no observation is known does the read wait up to the shared deadline for the first
+complete clipboard frame; no observation or a transport/framing failure returns
+`Resource unavailable`. RFB framing errors (unknown message type or unsupported rectangle
+encoding) retire the pooled stream instead of returning it to the pool.
+
 ## Architecture
 
 ```
