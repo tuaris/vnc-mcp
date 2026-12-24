@@ -132,6 +132,12 @@ Transport failures during the capability probe are reported as probe-phase
 pre-send failures for the requested command (the target command was not sent
 and remains eligible for RFB fallback where configured); ambiguous-delivery
 handling applies only after the target command itself may have been written.
+An invalid capability response is not cached: an ungated compatibility
+fallback may proceed only on the same stream generation that returned it,
+and a replacement stream must renegotiate first. A soft probe read timeout
+retires the stream and renegotiates on the next generation; if negotiation
+does not complete within the bounded attempts and original deadline, the
+target is reported unsent as a pre-send failure.
 
 ## Commands
 

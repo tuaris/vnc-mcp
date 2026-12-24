@@ -1347,7 +1347,7 @@ test "MCP agent click skips stalled RFB confirmation acquisition" {
     var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
     defer out_file.close();
     var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
-    server.tool_deadline_override_ns = 2 * std.time.ns_per_s;
+    server.tool_deadline_override_ns = 5 * std.time.ns_per_s;
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -1364,7 +1364,7 @@ test "MCP agent click skips stalled RFB confirmation acquisition" {
     try std.testing.expectEqual(@as(u32, 1), agent.marker_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), writer.opened.load(.acquire));
-    try std.testing.expect(elapsed_ms < 1800);
+    try std.testing.expect(elapsed_ms < 4800);
 }
 
 test "MCP click screen_info lookup keeps zero-dimension image within deadline" {

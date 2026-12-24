@@ -100,6 +100,15 @@ const CapabilityMemo = struct {
 };
 threadlocal var tls_capability_memo: ?*CapabilityMemo = null;
 
+/// A negotiation outcome for one stream generation. entry is set for a
+/// validated or legacy-unsupported response (retained); generation is set for
+/// any response received, including an uncached invalid reply that allows
+/// ungated dispatch only on that same stream generation.
+const CapabilityDecision = struct {
+    entry: ?*capabilities_mod.Cache.Entry = null,
+    generation: ?u32 = null,
+};
+
 pub fn beginCallTracking(cancel: ?*CallCancel) void {
     tls_cancel = cancel;
 }
@@ -3394,14 +3403,22 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
     } else {
         const max_dispatch_attempts: usize = 3;
         var attempt: usize = 0;
+        var last_soft_timeout = false;
         while (attempt < max_dispatch_attempts) : (attempt += 1) {
             if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
             if (deadline_ns != 0 and helperTimeoutForDeadline(deadline_ns) == null) return error.CallCancelled;
 
-            var expected_generation: ?u32 = null;
-            if (try helperCapabilitiesForCall(ep, pw_slice, timeout_secs, deadline_ns)) |caps_entry| {
-                defer caps_entry.release();
-                expected_generation = caps_entry.generation;
+            const decision = helperCapabilitiesForCall(ep, pw_slice, timeout_secs, deadline_ns) catch |err| {
+                if (err == error.CapabilityProbeSoftTimeout) {
+                    last_soft_timeout = true;
+                    continue;
+                }
+                return err;
+            };
+            defer if (decision.entry) |entry| entry.release();
+            last_soft_timeout = false;
+            const expected_generation = decision.generation;
+            if (decision.entry) |caps_entry| {
                 if (caps_entry.available()) |caps| {
                     if (caps.supportsCommand(command)) |supported| {
                         if (!supported) return error.AgentCommandUnsupported;
@@ -3421,13 +3438,6 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
                         if (caps.supportsNative("ocr")) |supported| {
                             if (!supported) return error.AgentNativeUnsupported;
                         }
-                    }
-                }
-            }
-            if (expected_generation == null) {
-                if (tls_capability_memo) |memo| {
-                    if (memo.attempted and !memo.stale and std.mem.eql(u8, memo.endpoint_id, ep.id)) {
-                        expected_generation = memo.generation;
                     }
                 }
             }
@@ -3461,6 +3471,7 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
             };
             return reply;
         }
+        if (last_soft_timeout) return error.CapabilityProbeTimedOut;
         return error.AgentCapabilitiesStale;
     }
 
@@ -3574,32 +3585,38 @@ fn helperCapabilitiesForCall(
     password: ?[]const u8,
     timeout_secs: u32,
     deadline_ns: u64,
-) !?*capabilities_mod.Cache.Entry {
+) !CapabilityDecision {
     if (tls_capability_memo) |memo| {
         if (memo.attempted and std.mem.eql(u8, memo.endpoint_id, ep.id)) {
             if (memo.stale) return error.CapabilitySnapshotStale;
-            const h_pool = helper_connections orelse return null;
+            const h_pool = helper_connections orelse return .{};
             const conn = try h_pool.getOrCreate(ep, password);
             const live_generation = conn.liveStreamGeneration();
             if (live_generation == null or live_generation.? != memo.generation) {
                 memo.stale = true;
                 return error.CapabilitySnapshotStale;
             }
-            if (memo.entry) |entry| return entry.retain();
-            return null;
+            if (memo.entry) |entry| {
+                return .{ .entry = entry.retain(), .generation = memo.generation };
+            }
+            return .{ .generation = memo.generation };
         }
     }
 
-    const h_pool = helper_connections orelse return null;
+    const h_pool = helper_connections orelse return .{};
     const conn = try h_pool.getOrCreate(ep, password);
-    if (cachedCapabilitiesForLiveGeneration(h_pool, conn, ep.id)) |entry| return entry;
+    if (cachedCapabilitiesForLiveGeneration(h_pool, conn, ep.id)) |entry| {
+        return .{ .entry = entry, .generation = entry.generation };
+    }
 
     try lockCapabilityProbe(conn, deadline_ns);
     defer conn.capability_probe_mutex.unlock();
 
     // Re-check after waiting: an overlapping call may have probed the same
     // live generation and populated the cache.
-    if (cachedCapabilitiesForLiveGeneration(h_pool, conn, ep.id)) |entry| return entry;
+    if (cachedCapabilitiesForLiveGeneration(h_pool, conn, ep.id)) |entry| {
+        return .{ .entry = entry, .generation = entry.generation };
+    }
     if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
     if (deadline_ns != 0 and helperTimeoutForDeadline(deadline_ns) == null) return error.CallCancelled;
 
@@ -3607,8 +3624,8 @@ fn helperCapabilitiesForCall(
         if (err == error.CallCancelled) return err;
         if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
         if (err == error.ReadTimeout) {
-            log.warn("WinMCP capabilities probe timed out for {s}; continuing without gating", .{ep.id});
-            return null;
+            log.warn("WinMCP capabilities probe timed out for {s}; re-probing next generation", .{ep.id});
+            return error.CapabilityProbeSoftTimeout;
         }
         return mapCapabilityProbeError(err);
     };
@@ -3617,9 +3634,11 @@ fn helperCapabilitiesForCall(
     const stored = storeCapabilitiesReply(h_pool, ep.id, fetched.reply, fetched.generation) catch |err| {
         return mapCapabilityProbeError(err);
     };
-    if (stored) |entry| return entry;
-    log.warn("WinMCP capabilities response for {s} failed validation; continuing without gating", .{ep.id});
-    return null;
+    if (stored) |entry| {
+        return .{ .entry = entry, .generation = fetched.generation };
+    }
+    log.warn("WinMCP capabilities response for {s} failed validation; continuing without gating on stream generation {d}", .{ ep.id, fetched.generation });
+    return .{ .generation = fetched.generation };
 }
 
 fn helperCapabilitiesRawForCall(
@@ -3778,6 +3797,8 @@ fn helperPreSendFailure(err: anyerror) bool {
         error.CapabilityProbeAmbiguousReply,
         error.CapabilityProbeResponseTooLarge,
         error.CapabilityProbeOutOfMemory,
+        error.CapabilityProbeSoftTimeout,
+        error.CapabilityProbeTimedOut,
         error.AgentCapabilitiesStale,
         => true,
         else => false,
@@ -3903,6 +3924,10 @@ fn helperErr(allocator: std.mem.Allocator, err: anyerror) !JsonValue {
         error.CapabilityProbeOutOfMemory => errorTextContent(
             allocator,
             "ERROR: the WinMCP capability probe failed while allocating memory before the requested command was sent. The requested command was not sent.",
+        ),
+        error.CapabilityProbeSoftTimeout, error.CapabilityProbeTimedOut => errorTextContent(
+            allocator,
+            "ERROR: the WinMCP capability probe did not complete before the requested command was sent. The requested command was not sent; retry after checking the agent.",
         ),
         error.CapabilitySnapshotStale => errorTextContent(
             allocator,
@@ -6568,6 +6593,8 @@ const TestAgent = struct {
     reject_scroll: bool = false,
     close_without_reply: bool = false,
     drop_capabilities_reply: bool = false,
+    withhold_capabilities: bool = false,
+    withhold_capabilities_connection: u32 = 0,
     capabilities_delay_ms: u64 = 0,
     close_on_scroll_call: u32 = 0,
     close_after_capabilities_connection: u32 = 0,
@@ -6725,6 +6752,7 @@ const TestAgent = struct {
                 {
                     drop_reply = true;
                 }
+                var withhold_reply = false;
                 var resp: []const u8 = "{\"status\":\"ok\"}\n";
                 if (hasCommand(req, "mouse_scroll")) {
                     const call_no = self.mouse_scroll_calls.fetchAdd(1, .monotonic) + 1;
@@ -6779,6 +6807,12 @@ const TestAgent = struct {
                         if (self.capabilities_responses[active_connection_index]) |r| chosen = r;
                     }
                     resp = chosen;
+                    if (self.withhold_capabilities or
+                        (self.withhold_capabilities_connection != 0 and
+                            active_connection_index + 1 == self.withhold_capabilities_connection))
+                    {
+                        withhold_reply = true;
+                    }
                 } else if (hasCommand(req, "active_window")) {
                     resp = self.active_window_resp orelse "{\"status\":\"ok\",\"data\":{\"title\":\"\",\"class\":\"\",\"x\":0,\"y\":0,\"w\":0,\"h\":0,\"pid\":0}}\n";
                 } else if (hasCommand(req, "cursor_position")) {
@@ -6800,7 +6834,7 @@ const TestAgent = struct {
                         std.Thread.sleep(5 * std.time.ns_per_ms);
                     }
                 }
-                s.writeAll(resp) catch return;
+                if (!withhold_reply) s.writeAll(resp) catch return;
                 if (hasCommand(req, "capabilities") and self.close_after_capabilities_connection != 0 and
                     active_connection_index + 1 == self.close_after_capabilities_connection)
                 {
@@ -9427,6 +9461,156 @@ test "dispatch renegotiates when helper stream changes after negotiation" {
     try std.testing.expect(agent.findRequest("\"command\":\"mouse_scroll\"") == null);
     try std.testing.expectEqual(@as(u32, 2), agent.connection_count.load(.acquire));
     try std.testing.expectEqual(@as(u32, 2), agent.capabilities_calls.load(.acquire));
+}
+
+test "invalid capability reply stays bound to its stream and renegotiates after reconnect" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps2 = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\"",
+        .native = "",
+        .families = "\"capability\":[\"capabilities\"]",
+    });
+    defer allocator.free(caps2);
+    const invalid_reply = "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":2}}\n";
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_responses = .{ invalid_reply, caps2, null, null },
+        .close_after_capabilities_connection = 1,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const scroll = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":1}"));
+    try std.testing.expect(scroll.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll), "unsent") != null);
+    try std.testing.expectEqual(@as(u32, 0), agent.mouse_scroll_calls.load(.acquire));
+    try std.testing.expect(agent.findRequest("\"command\":\"mouse_scroll\"") == null);
+    try std.testing.expectEqual(@as(u32, 2), agent.connection_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), agent.capabilities_calls.load(.acquire));
+}
+
+test "soft capability probe timeout renegotiates next stream before dispatch" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps2 = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\"",
+        .native = "",
+        .families = "\"capability\":[\"capabilities\"]",
+    });
+    defer allocator.free(caps2);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_responses = .{ null, caps2, null, null },
+        .withhold_capabilities_connection = 1,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const scroll = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":1}"));
+    try std.testing.expect(scroll.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll), "unsent") != null);
+    try std.testing.expectEqual(@as(u32, 0), agent.mouse_scroll_calls.load(.acquire));
+    try std.testing.expect(agent.findRequest("\"command\":\"mouse_scroll\"") == null);
+    try std.testing.expectEqual(@as(u32, 2), agent.connection_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), agent.capabilities_calls.load(.acquire));
+}
+
+test "capability probe timeout exhaustion is a pre-send failure" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .withhold_capabilities = true,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const args = try testArgs(arena.allocator(), "{\"endpoint\":\"agent\"}");
+    const result = callHelperWithDeadline(
+        arena.allocator(),
+        args,
+        "mouse_scroll",
+        "\"x\":10,\"y\":20,\"amount\":1",
+        1,
+        0,
+    );
+    try std.testing.expectError(error.CapabilityProbeTimedOut, result);
+    try std.testing.expectEqual(@as(u32, 0), agent.mouse_scroll_calls.load(.acquire));
+    try std.testing.expect(agent.findRequest("\"command\":\"mouse_scroll\"") == null);
+    try std.testing.expectEqual(@as(u32, 3), agent.capabilities_calls.load(.acquire));
 }
 
 test "composite read marks stale fields unavailable after reconnect" {
