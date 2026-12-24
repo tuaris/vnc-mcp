@@ -35,6 +35,13 @@ pub const CallCancel = struct {
     /// handshake (when there is no socket to shut down yet) can never
     /// connect, register and send input after its timeout result.
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set while a multiplexed request frame has written its first byte and
+    /// has not yet completed or failed; the worker must finish that frame
+    /// even after this call's cancellation.
+    frame_write_in_progress: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set once any multiplexed request frame has started writing; delivery
+    /// outcome is unknown if this call later times out.
+    delivery_started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Absolute monotonic tool-budget deadline in nanoseconds (0 = none).
     /// The server sets this before its hard timeout so multi-step input
     /// tools stop between steps and return a partial outcome instead of
@@ -234,6 +241,19 @@ fn recordCancelled(cancel: ?*CallCancel) bool {
 fn helperAbortCheck(ctx: ?*anyopaque) bool {
     _ = ctx;
     return callCancelled();
+}
+
+fn deliveryFrameStarted(ctx: ?*anyopaque) void {
+    const raw = ctx orelse return;
+    const cancel: *CallCancel = @ptrCast(@alignCast(raw));
+    cancel.delivery_started.store(true, .release);
+    cancel.frame_write_in_progress.store(true, .release);
+}
+
+fn deliveryFrameFinished(ctx: ?*anyopaque) void {
+    const raw = ctx orelse return;
+    const cancel: *CallCancel = @ptrCast(@alignCast(raw));
+    cancel.frame_write_in_progress.store(false, .release);
 }
 
 /// True when the given cancellation record tracks this client. The record
@@ -3737,7 +3757,12 @@ fn helperRequestWithDeadline(
     // timeout shutdown is allowed to interrupt (see
     // HelperConnection.shutdownForCall).
     const owner: ?*anyopaque = if (tls_cancel) |c| @ptrCast(c) else null;
-    const reply = try conn.callAbortWithDeadlineGen(
+    const observer: ?helper.DeliveryObserver = if (owner) |o| .{
+        .ctx = o,
+        .frame_started = deliveryFrameStarted,
+        .frame_finished = deliveryFrameFinished,
+    } else null;
+    const reply = try conn.callAbortWithDeadlineGenObserved(
         request,
         timeout_secs,
         helperAbortCheck,
@@ -3745,6 +3770,7 @@ fn helperRequestWithDeadline(
         deadline_ns,
         generation_out,
         expected_generation,
+        observer,
     );
     defer conn.allocator.free(reply);
     return allocator.dupe(u8, reply);

@@ -113,10 +113,16 @@ legacy serialized transport with no `id` fields.
   prefix/body/newline uses a fixed 30-second transport write budget
   independent of that call's cancellation or deadline so a partial frame can
   never be left on the shared stream; if the frame still cannot be completed,
-  the stream is retired. Response lines are scanned incrementally as bytes
-  arrive so a large fragmented reply is read in linear time, and the 32 MiB
-  line cap counts raw bytes before LF consistently whether the terminator is
-  `\n` or segmented `\r\n`.
+  the stream is retired. If the MCP call times out while such a started frame
+  is still being completed, MCP reports an unknown-delivery warning
+  immediately (the request may still reach the target; verify before
+  retrying) rather than discarding the worker outcome behind a generic
+  timeout. Response lines are scanned incrementally as bytes arrive so a
+  large fragmented reply is read in linear time, and the 32 MiB line cap
+  counts raw bytes before LF consistently whether the terminator is `\n` or
+  segmented `\r\n`. Consuming a large reply releases exceptional receive
+  buffer capacity back to a modest reusable size while preserving any small
+  trailing partial frame.
 - Per-request timeout or cancellation retires only that pending id after a
   frame has been sent; other concurrent requests keep the shared socket. A
   late reply for a retired id is discarded. The agent may still finish an

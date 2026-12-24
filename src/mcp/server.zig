@@ -431,6 +431,7 @@ pub const McpServer = struct {
 
         // Poll for completion with 100ms intervals
         var timed_out = false;
+        var frame_in_progress_at_timeout = false;
         while (tool_ctx.state.load(.acquire) == ToolCtx.running) {
             if (nowNs() >= deadline) {
                 timed_out = true;
@@ -441,6 +442,7 @@ pub const McpServer = struct {
                 // touching other sessions' connections. The worker's error
                 // paths close the sockets and unwind.
                 tool_ctx.cancel.shutdownAll();
+                frame_in_progress_at_timeout = tool_ctx.cancel.frame_write_in_progress.load(.acquire);
                 break;
             }
             std.Thread.sleep(100 * std.time.ns_per_ms);
@@ -449,11 +451,16 @@ pub const McpServer = struct {
         // Always join — after shutdown, worker will unblock and exit promptly.
         // Give it a brief grace period, then join unconditionally.
         if (timed_out) {
-            // Wait up to 5s for worker to notice the shutdown and exit
-            const grace_deadline = nowNs() + 5 * std.time.ns_per_s;
-            while (tool_ctx.state.load(.acquire) == ToolCtx.running) {
-                if (nowNs() >= grace_deadline) break;
-                std.Thread.sleep(50 * std.time.ns_per_ms);
+            // A mux frame writer keeps its independent frame-completion
+            // budget after cancellation; do not wait out the grace period
+            // when we already know a started frame may still reach the
+            // target. Report that unknown-delivery outcome immediately.
+            if (!frame_in_progress_at_timeout) {
+                const grace_deadline = nowNs() + 5 * std.time.ns_per_s;
+                while (tool_ctx.state.load(.acquire) == ToolCtx.running) {
+                    if (nowNs() >= grace_deadline) break;
+                    std.Thread.sleep(50 * std.time.ns_per_ms);
+                }
             }
             if (tool_ctx.state.load(.acquire) == ToolCtx.done) {
                 // The worker finished after cancellation (typically with a
@@ -464,8 +471,13 @@ pub const McpServer = struct {
                 try self.sendToolOutcome(id, tool_ctx.err_msg, tool_ctx.value);
                 return;
             }
-            var timeout_buf: [96]u8 = undefined;
-            const timeout_msg = std.fmt.bufPrint(&timeout_buf, "Tool call timed out after {d} seconds", .{timeout_ns / std.time.ns_per_s}) catch "Tool call timed out";
+            const unknown_delivery = frame_in_progress_at_timeout or
+                tool_ctx.cancel.delivery_started.load(.acquire);
+            var timeout_buf: [256]u8 = undefined;
+            const timeout_msg = if (unknown_delivery)
+                std.fmt.bufPrint(&timeout_buf, "Tool call timed out after {d} seconds; a request to the target was started and may still be delivered. Verify its effect before retrying.", .{timeout_ns / std.time.ns_per_s}) catch "Tool call timed out; a request to the target may still be delivered. Verify its effect before retrying."
+            else
+                std.fmt.bufPrint(&timeout_buf, "Tool call timed out after {d} seconds", .{timeout_ns / std.time.ns_per_s}) catch "Tool call timed out";
             // Register before the handoff can complete: the worker's exit
             // path signals finished only after observing the abandoned
             // state, which this increment makes visible. If the worker
@@ -1261,6 +1273,166 @@ test "MCP server returns worker outcome completed during timeout grace" {
     const resp = try readMcpToolResponse(arena.allocator(), &out_file);
     try std.testing.expectEqualStrings("slow-tool-specific outcome", resp.text);
     try std.testing.expect(!resp.is_error);
+}
+
+test "MCP stalled mux frame timeout reports unknown delivery without grace wait" {
+    const allocator = std.testing.allocator;
+    tools_mod.lockTestGlobals();
+    defer tools_mod.unlockTestGlobals();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const caps = "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":2,\"port\":9800,\"bind\":\"0.0.0.0\",\"auth_enabled\":false,\"pid\":1,\"image_path\":\"C:\\\\WinMCP\\\\winmcp.exe\",\"native\":[],\"commands\":[\"capabilities\",\"run_command\"],\"protocol_min\":1,\"auth_mode\":\"none\",\"auth_modes\":[\"none\"],\"features\":[\"command_families\",\"request_ids\",\"concurrent_requests\"],\"session\":{\"id\":1,\"state\":\"active\",\"interactive\":true,\"locked\":\"unlocked\"},\"integrity\":\"medium\",\"monitors\":[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true}],\"monitors_complete\":true,\"dpi\":96,\"dpi_known\":true,\"command_families\":{\"capability\":[\"capabilities\"],\"shell\":[\"run_command\"]}}}\n";
+
+    const StalledAgent = struct {
+        listener: std.net.Server,
+        caps: []const u8,
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release_reads: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        partial_seen: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        request_complete: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        thread: ?std.Thread = null,
+
+        fn start(self: *@This()) !void {
+            self.thread = try std.Thread.spawn(.{}, run, .{self});
+        }
+
+        fn close(self: *@This()) void {
+            self.stop.store(true, .release);
+            if (self.thread) |t| t.join();
+            self.listener.deinit();
+        }
+
+        fn run(self: *@This()) void {
+            var active: ?std.net.Stream = null;
+            while (!self.stop.load(.acquire) and active == null) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.listener.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch return;
+                if (rc == 0) continue;
+                const conn = self.listener.accept() catch return;
+                active = conn.stream;
+            }
+            const s = active orelse return;
+            defer s.close();
+            var buf: [8192]u8 = undefined;
+            var plen: usize = 0;
+            // Read the legacy capability probe line and answer protocol 2.
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = s.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch return;
+                if (rc == 0) continue;
+                const n = s.read(buf[plen..]) catch return;
+                if (n == 0) return;
+                plen += n;
+                if (std.mem.indexOfScalar(u8, buf[0..plen], '\n') != null) break;
+            }
+            s.writeAll(self.caps) catch return;
+            // Read only the beginning of the large mux target frame, then
+            // stop reading until the test releases us.
+            var got: usize = 0;
+            while (!self.stop.load(.acquire) and got < 1024) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = s.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch return;
+                if (rc == 0) continue;
+                const n = s.read(buf[0..@min(buf.len, 1024 - got)]) catch return;
+                if (n == 0) return;
+                got += n;
+            }
+            if (got > 0) self.partial_seen.store(true, .release);
+            while (!self.stop.load(.acquire) and !self.release_reads.load(.acquire)) {
+                std.Thread.sleep(5 * std.time.ns_per_ms);
+            }
+            while (!self.stop.load(.acquire) and !self.request_complete.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = s.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch return;
+                if (rc == 0) continue;
+                const n = s.read(&buf) catch return;
+                if (n == 0) return;
+                var i: usize = 0;
+                while (i < n) : (i += 1) {
+                    if (buf[i] == '\n') {
+                        self.request_complete.store(true, .release);
+                        break;
+                    }
+                }
+            }
+            while (!self.stop.load(.acquire)) std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+    };
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = StalledAgent{
+        .listener = try h_addr.listen(.{}),
+        .caps = caps,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var reg = try serverTestLoadAgentRegistry(allocator, &tmp, agent.listener.listen_address.getPort());
+    defer reg.deinit();
+    var pool = tools_mod.ConnectionPool.init(allocator);
+    var h_pool = tools_mod.HelperPool.init(allocator);
+    tools_mod.setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        tools_mod.clearTestGlobals();
+    }
+    defer {
+        agent.release_reads.store(true, .release);
+        _ = tools_mod.quiesceDetachedWorkers(5 * std.time.ns_per_s);
+    }
+
+    var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
+    defer out_file.close();
+    var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
+    server.tool_deadline_override_ns = 3 * std.time.ns_per_s;
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const big_len = 4 * 1024 * 1024;
+    const big = try arena.allocator().alloc(u8, big_len);
+    @memset(big, 'x');
+    const params_json = try std.fmt.allocPrint(
+        arena.allocator(),
+        "{{\"name\":\"vnc_run_command\",\"arguments\":{{\"cmd\":\"{s}\"}}}}",
+        .{big},
+    );
+    const params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), params_json, .{});
+    const started = monotonic.nowNs();
+    try server.handleToolsCall(JsonValue{ .integer = 1 }, params);
+    const elapsed_ms = (monotonic.nowNs() - started) / std.time.ns_per_ms;
+    const resp = try readMcpToolResponse(arena.allocator(), &out_file);
+    try std.testing.expect(resp.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "may still be delivered") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "Verify its effect before retrying") != null);
+    try std.testing.expect(elapsed_ms < 4500);
+    try std.testing.expect(agent.partial_seen.load(.acquire));
+
+    agent.release_reads.store(true, .release);
+    const done_deadline = monotonic.nowNs() + 5 * std.time.ns_per_s;
+    while (!agent.request_complete.load(.acquire) and monotonic.nowNs() < done_deadline) {
+        std.Thread.sleep(5 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(agent.request_complete.load(.acquire));
+    try std.testing.expect(tools_mod.quiesceDetachedWorkers(5 * std.time.ns_per_s));
 }
 
 test "MCP scroll deadline returns confirmed in-flight and unsent progress" {

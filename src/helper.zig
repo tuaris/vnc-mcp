@@ -16,6 +16,16 @@ const EV_EOF: u16 = 0x8000;
 /// timeout result.
 pub const AbortCheck = *const fn (?*anyopaque) bool;
 
+/// Optional delivery-state observer for multiplexed frame writes. Called
+/// after the first frame byte is written and when the frame write finishes
+/// (success or failure), allowing the caller to distinguish a call that is
+/// still completing a started frame from one that never started.
+pub const DeliveryObserver = struct {
+    ctx: ?*anyopaque,
+    frame_started: *const fn (?*anyopaque) void,
+    frame_finished: *const fn (?*anyopaque) void,
+};
+
 fn deadlineExpired(deadline_ns: u64) bool {
     return deadline_ns != 0 and monotonic.nowNs() >= deadline_ns;
 }
@@ -236,6 +246,8 @@ const MuxSession = struct {
     next_id: u64 = 1,
     write_mutex: std.Thread.Mutex = .{},
     reader: ?std.Thread = null,
+    bytes_scanned: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    read_capacity: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
     fn retain(self: *MuxSession) *MuxSession {
         _ = self.refs.fetchAdd(1, .acq_rel);
@@ -331,10 +343,13 @@ const MuxSession = struct {
                 break;
             };
             while (true) {
-                const nl_rel = std.mem.indexOfScalar(u8, buffered.items[scan_from..], '\n') orelse {
+                const search = buffered.items[scan_from..];
+                const nl_rel = std.mem.indexOfScalar(u8, search, '\n') orelse {
+                    _ = self.bytes_scanned.fetchAdd(search.len, .release);
                     scan_from = buffered.items.len;
                     break;
                 };
+                _ = self.bytes_scanned.fetchAdd(nl_rel + 1, .release);
                 const nl = scan_from + nl_rel;
                 const raw_line = buffered.items[0..nl];
                 if (raw_line.len > self.max_response) {
@@ -362,6 +377,24 @@ const MuxSession = struct {
                 if (muxLineId(buffered.items)) |parsed| oversized_id = parsed.id;
                 fatal = true;
             }
+            // Release exceptional high-water receive capacity after a large
+            // frame has been consumed, keeping a modest reusable buffer and
+            // preserving any small trailing partial frame.
+            const keep_cap: usize = 64 * 1024;
+            if (!fatal and buffered.items.len <= keep_cap and buffered.capacity > keep_cap) {
+                var fresh: std.ArrayList(u8) = .empty;
+                fresh.ensureTotalCapacityPrecise(self.allocator, keep_cap) catch {};
+                if (fresh.capacity >= keep_cap) {
+                    fresh.items.len = buffered.items.len;
+                    @memcpy(fresh.items, buffered.items);
+                    buffered.deinit(self.allocator);
+                    buffered = fresh;
+                    scan_from = buffered.items.len;
+                } else {
+                    fresh.deinit(self.allocator);
+                }
+            }
+            self.read_capacity.store(buffered.capacity, .release);
         }
         self.pending_mutex.lock();
         self.dead.store(true, .release);
@@ -873,6 +906,7 @@ pub const HelperConnection = struct {
         abort_ctx: ?*anyopaque,
         deadline_ns: u64,
         generation_out: ?*u32,
+        observer: ?DeliveryObserver,
     ) ![]u8 {
         _ = self;
         const max_mux_inflight: usize = 16;
@@ -981,6 +1015,7 @@ pub const HelperConnection = struct {
             // Once the frame starts, completion uses a fixed transport write
             // budget independent of this call's cancellation/deadline so a
             // partial frame can never be left on the shared stream.
+            if (observer) |obs| obs.frame_started(obs.ctx);
             const frame_write_deadline = monotonic.nowNs() + 30 * std.time.ns_per_s;
             writeAllDeadline(session.stream, prefix[1..], null, null, frame_write_deadline, &wrote_any) catch |err| {
                 write_err = err;
@@ -995,6 +1030,7 @@ pub const HelperConnection = struct {
                     write_err = err;
                 };
             }
+            if (observer) |obs| obs.frame_finished(obs.ctx);
         }
         if (write_err) |err| {
             session.pending_mutex.lock();
@@ -1067,12 +1103,26 @@ pub const HelperConnection = struct {
         generation_out: ?*u32,
         expected_generation: ?u32,
     ) ![]u8 {
+        return self.callAbortWithDeadlineGenObserved(request_json, timeout_secs, abort, abort_ctx, deadline_ns, generation_out, expected_generation, null);
+    }
+
+    pub fn callAbortWithDeadlineGenObserved(
+        self: *HelperConnection,
+        request_json: []const u8,
+        timeout_secs: u32,
+        abort: ?AbortCheck,
+        abort_ctx: ?*anyopaque,
+        deadline_ns: u64,
+        generation_out: ?*u32,
+        expected_generation: ?u32,
+        observer: ?DeliveryObserver,
+    ) ![]u8 {
         if (self.retainMux()) |session| {
             defer session.release();
             if (expected_generation) |expected| {
                 if (session.generation != expected) return error.StaleHelperGeneration;
             }
-            return self.callMux(session, request_json, timeout_secs, abort, abort_ctx, deadline_ns, generation_out);
+            return self.callMux(session, request_json, timeout_secs, abort, abort_ctx, deadline_ns, generation_out, observer);
         }
         if (deadline_ns == 0) {
             self.mutex.lock();
@@ -1100,7 +1150,7 @@ pub const HelperConnection = struct {
             if (expected_generation) |expected| {
                 if (session.generation != expected) return error.StaleHelperGeneration;
             }
-            return self.callMux(session, request_json, timeout_secs, abort, abort_ctx, deadline_ns, generation_out);
+            return self.callMux(session, request_json, timeout_secs, abort, abort_ctx, deadline_ns, generation_out, observer);
         }
 
         // Bind cancellation to this transaction: shutdownForCall reaches
@@ -2135,6 +2185,11 @@ test "mux cancellation before first-byte readiness sends nothing" {
     MuxFirstByteHook.reset();
     MuxFirstByteHook.armed = true;
     io_deadline.test_wait_hook = MuxFirstByteHook.hook;
+    defer {
+        MuxFirstByteHook.release.store(true, .release);
+        io_deadline.test_wait_hook = null;
+        MuxFirstByteHook.reset();
+    }
 
     const CancelCtx = struct {
         conn: *HelperConnection,
@@ -2156,9 +2211,7 @@ test "mux cancellation before first-byte readiness sends nothing" {
     var cancelled_joined = false;
     defer {
         MuxFirstByteHook.release.store(true, .release);
-        io_deadline.test_wait_hook = null;
         if (!cancelled_joined) cancelled_thread.join();
-        MuxFirstByteHook.reset();
     }
 
     const wait_deadline = monotonic.nowNs() + 2 * std.time.ns_per_s;
@@ -2169,12 +2222,13 @@ test "mux cancellation before first-byte readiness sends nothing" {
     if (hook_entered) {
         cancel_ctx.cancelled.store(true, .release);
         conn.shutdownForCall(@ptrCast(&cancel_ctx));
-        MuxFirstByteHook.release.store(true, .release);
     }
+    cancel_ctx.cancelled.store(true, .release);
+    MuxFirstByteHook.release.store(true, .release);
     cancelled_thread.join();
     cancelled_joined = true;
     io_deadline.test_wait_hook = null;
-    MuxFirstByteHook.reset();
+    MuxFirstByteHook.armed = false;
 
     try std.testing.expect(hook_entered);
     try std.testing.expect(cancelled.response == null);
@@ -2335,6 +2389,106 @@ test "mux response cap is consistent across fragmented CRLF replies" {
     );
     try std.testing.expectError(error.ResponseTooLarge, over);
     try std.testing.expectEqual(@as(?u32, null), conn.liveStreamGeneration());
+    try std.testing.expectEqual(@as(u32, 1), agent.accepted.load(.acquire));
+}
+
+test "mux fragmented large reply scans each byte linearly" {
+    const allocator = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+
+    const response_len = 512 * 1024;
+    const json_buf = try allocator.alloc(u8, response_len);
+    defer allocator.free(json_buf);
+    const json = testMuxPaddedResponse(json_buf);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const Agent = struct {
+        listener: std.net.Server,
+        stop: *std.atomic.Value(bool),
+        json: []const u8,
+        accepted: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+        fn run(self: *@This()) void {
+            var accepted_stream: ?std.net.Stream = null;
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.listener.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch return;
+                if (rc == 0) continue;
+                const conn = self.listener.accept() catch return;
+                accepted_stream = conn.stream;
+                _ = self.accepted.fetchAdd(1, .acq_rel);
+                break;
+            }
+            const s = accepted_stream orelse return;
+            defer s.close();
+            var buf: [1024]u8 = undefined;
+            var plen: usize = 0;
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = s.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch break;
+                if (rc == 0) continue;
+                const n = s.read(buf[plen..]) catch break;
+                if (n == 0) break;
+                plen += n;
+                if (std.mem.indexOfScalar(u8, buf[0..plen], '\n') == null) continue;
+                const line = buf[0..std.mem.indexOfScalar(u8, buf[0..plen], '\n').?];
+                if (testMuxLineId(line)) |id| {
+                    var prefix_buf: [32]u8 = undefined;
+                    const prefix = std.fmt.bufPrint(&prefix_buf, "{{\"id\":{d},", .{id}) catch return;
+                    s.writeAll(prefix) catch return;
+                    var off: usize = 1;
+                    while (off < self.json.len) {
+                        const take = @min(@as(usize, 4096), self.json.len - off);
+                        s.writeAll(self.json[off .. off + take]) catch return;
+                        off += take;
+                    }
+                    s.writeAll("\n") catch return;
+                }
+                break;
+            }
+            while (!self.stop.load(.acquire)) std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+    };
+    var agent = Agent{ .listener = listener, .stop = &stop, .json = json };
+    const agent_thread = try std.Thread.spawn(.{}, Agent.run, .{&agent});
+    defer {
+        stop.store(true, .release);
+        agent_thread.join();
+    }
+
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", listener.listen_address.getPort(), null);
+    conn.max_response = response_len + 1024;
+    defer conn.deinit();
+    _ = try conn.ensureConnected(null, null, 0);
+    const generation = conn.liveStreamGeneration() orelse return error.TestUnexpectedResult;
+    try conn.enableMux(generation);
+
+    const reply = try conn.callAbortWithDeadline(
+        "{\"command\":\"big\"}",
+        5,
+        null,
+        null,
+        monotonic.nowNs() + 5 * std.time.ns_per_s,
+    );
+    defer allocator.free(reply);
+    try std.testing.expectEqualStrings(json, reply);
+    const mux = conn.mux orelse return error.TestUnexpectedResult;
+    try std.testing.expect(mux.bytes_scanned.load(.acquire) <= @as(u64, response_len + 64) * 2);
+    const shrink_deadline = monotonic.nowNs() + 2 * std.time.ns_per_s;
+    while (mux.read_capacity.load(.acquire) > 64 * 1024 and monotonic.nowNs() < shrink_deadline) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(mux.read_capacity.load(.acquire) <= 64 * 1024);
     try std.testing.expectEqual(@as(u32, 1), agent.accepted.load(.acquire));
 }
 
