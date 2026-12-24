@@ -296,6 +296,9 @@ pub const Client = struct {
         if (deadline_ns == 0) {
             self.stream_mutex.lock();
             defer self.stream_mutex.unlock();
+            // Never touch the descriptor after disconnect closed it: a new
+            // socket may already have reused the fd number.
+            if (self.torn_down) return;
             if (self.stream) |s| {
                 const timeout = std.posix.timeval{ .sec = 15, .usec = 0 };
                 std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&timeout)) catch |err| {
@@ -464,6 +467,7 @@ pub const Client = struct {
         }
         self.torn_down = true;
         if (self.stream) |s| s.close();
+        self.stream = null;
         self.stream_mutex.unlock();
 
         if (self.framebuffer) |*fb| {
@@ -1733,6 +1737,19 @@ test "framing errors retire the stream" {
     }
 }
 
+test "disconnect clears stream so deadline restoration cannot touch a closed fd" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 4, 2);
+    defer conn.deinit();
+
+    conn.client.setReadDeadline(monotonic.nowNs() + 100 * std.time.ns_per_ms);
+    conn.client.disconnect();
+    try std.testing.expect(conn.client.torn_down);
+    try std.testing.expect(conn.client.stream == null);
+    conn.client.setReadDeadline(0);
+    try std.testing.expectEqual(@as(u64, 0), conn.client.read_deadline_ns);
+}
+
 test "failed ServerCutText read preserves the previous clipboard buffer" {
     const allocator = std.testing.allocator;
     var conn = try testConnect(allocator, 4, 2);
@@ -2071,6 +2088,25 @@ test "cursor rect beyond the payload budget drops the connection" {
 
     try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
     try std.testing.expect(!conn.client.connected.load(.acquire));
+}
+
+test "cursor allocation failure retires the partially read stream" {
+    // mode 0 fails the pixel allocation; mode 1 reads pixels then fails the
+    // mask allocation. Both leave the payload partially read, so the stream
+    // must be retired rather than reused.
+    for ([_]u8{ 0, 1 }) |mode| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var conn = try testConnect(failing.allocator(), 4, 2);
+        defer conn.deinit();
+        const bpp = conn.client.framebuffer.?.pixel_format.bytesPerPixel();
+        var pixel_buf = [_]u8{0xFF} ** 16;
+        try writeCursorMsg(conn.server, 0, 0, 1, 1, pixel_buf[0..bpp]);
+        failing.fail_index = failing.alloc_index + mode;
+        try std.testing.expectError(error.OutOfMemory, conn.client.receiveNextServerMessage());
+        try std.testing.expect(conn.client.torn_down);
+        try std.testing.expect(conn.client.shut_down.load(.acquire));
+        try std.testing.expect(!conn.client.connected.load(.acquire));
+    }
 }
 
 test "client state transitions are cancellation-safe" {

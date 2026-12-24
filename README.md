@@ -15,6 +15,7 @@ Built in **Zig**. The MCP server runs on FreeBSD or Linux and communicates with 
 - **DES authentication** — both VNC and helper connections use challenge-response auth (reads password from VNC server registry)
 - **On-screen indicator** — translucent overlay pill shows when an MCP client is connected
 - **Persistent connections** — connection pools for both VNC and helper, with automatic reconnection
+- **WinMCP capability negotiation and gating** — probes each endpoint with capability protocol 2, validates and caches the response bound to the live helper stream generation (re-probing after reconnect, re-checking the expected generation under the helper transaction lock before target dispatch, and binding invalid reply compatibility fallback or timeout retries to the generation that produced them), serializes probes per endpoint, performs one fresh probe per composite resource read within the resource deadline (marking stale-generation fields and `generation_stale:true` if the connection changes mid-read), falls back cleanly for minimal legacy agents, gates commands and native features (`screenshot`, OCR, cursor composition), and reports clear unsupported-command/native-capability or probe-phase errors
 - **Tool call timeout** — 45-second safety net prevents IDE hangs if a tool call stalls
 - **Multi-endpoint** — manage multiple remote desktops from a single MCP server instance
 - **CI/CD** — Forgejo Actions builds and releases the MCP server on tag push
@@ -104,7 +105,7 @@ Read-only MCP resources expose endpoint state and desktop views without a tool c
 | Resource / template | Content |
 |---------------------|---------|
 | `vnc://screenshot` (alias), `vnc://screenshot/{endpoint}` | JPEG screenshot; WinMCP agent DXGI capture when available, RFB fallback |
-| `desktop://{endpoint}` | Composite JSON: endpoint/protocol configuration, VNC connection state, and live WinMCP capabilities, screen info, cursor position, and active window when available |
+| `desktop://{endpoint}` | Composite JSON: endpoint/protocol configuration, VNC connection state, freshly probed WinMCP capabilities (protocol 2 own-session state/interactive/locked, integrity, monitors/completeness, logical DPI/provenance, command families when advertised), screen info, cursor position, and active window when available |
 | `desktop://{endpoint}/screenshot` | JPEG desktop screenshot; same agent-first/RFB fallback as `vnc_screenshot` |
 | `desktop://{endpoint}/monitor/{n}/screenshot` | JPEG crop of zero-based monitor `n`; requires the WinMCP agent `screen_info`/`screenshot` commands |
 | `desktop://{endpoint}/windows` | JSON window list from the WinMCP agent |
@@ -118,6 +119,9 @@ Endpoint IDs must be non-empty, NUL-free, and unique; IDs are percent-encoded in
 encoded with uppercase hex), so listed URIs round-trip exactly. Named reads accept only the
 canonical encoding (unreserved bytes literal, uppercase percent escapes for other bytes);
 equivalent noncanonical forms such as `%61` or lowercase hex are `Resource not found`.
+Resources that require a WinMCP command absent from the endpoint's negotiated capabilities
+report `Resource unavailable: endpoint capabilities do not advertise the required WinMCP
+command`; the composite resource marks gated fields with `"error":"unsupported"`.
 `resources/templates/list` advertises the parameterized template forms. Each resource read
 shares a 10-second deadline across helper/screenshot steps; subscriptions are not advertised.
 In composite state, per-field helper errors are normalized to `{"error":"unavailable"}`

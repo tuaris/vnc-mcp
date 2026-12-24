@@ -600,6 +600,7 @@ pub const McpServer = struct {
             switch (err) {
                 error.ResourceNotFound => try self.sendError(id, -32602, "Resource not found"),
                 error.ResourceUnavailable => try self.sendError(id, -32602, "Resource unavailable"),
+                error.ResourceUnsupported => try self.sendError(id, -32602, "Resource unavailable: endpoint capabilities do not advertise the required WinMCP command"),
                 else => try self.sendError(id, -32603, "Resource read failed"),
             }
             return;
@@ -765,9 +766,12 @@ const McpScriptedAgent = struct {
     screenshot_reply: ?[]const u8 = null,
     window_list_reply: ?[]const u8 = null,
     clipboard_reply: ?[]const u8 = null,
+    capabilities_reply: ?[]const u8 = null,
+    drop_capabilities_reply: bool = false,
     withhold_screen_info: bool = false,
     fragmented_scroll: bool = false,
     auth_challenge: bool = false,
+    capabilities_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     scroll_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     click_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     marker_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -930,10 +934,23 @@ const McpScriptedAgent = struct {
                     } else {
                         reply = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true}],\"dpi\":96}}\n";
                     }
+                } else if (serverTestHasCommand(req, "capabilities")) {
+                    _ = self.capabilities_calls.fetchAdd(1, .monotonic);
+                    if (self.drop_capabilities_reply) {
+                        reply = null;
+                    } else {
+                        reply = self.capabilities_reply orelse "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1}}\n";
+                    }
                 } else if (serverTestHasCommand(req, "window_list")) {
                     if (self.window_list_reply) |r| reply = r;
                 } else if (serverTestHasCommand(req, "clipboard_get")) {
                     if (self.clipboard_reply) |r| reply = r;
+                }
+                if (self.drop_capabilities_reply and serverTestHasCommand(req, "capabilities")) {
+                    s.close();
+                    active = null;
+                    plen = 0;
+                    break;
                 }
                 if (reply) |r| {
                     s.writeAll(r) catch {
@@ -1330,7 +1347,7 @@ test "MCP agent click skips stalled RFB confirmation acquisition" {
     var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
     defer out_file.close();
     var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
-    server.tool_deadline_override_ns = 2 * std.time.ns_per_s;
+    server.tool_deadline_override_ns = 5 * std.time.ns_per_s;
 
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -1347,7 +1364,7 @@ test "MCP agent click skips stalled RFB confirmation acquisition" {
     try std.testing.expectEqual(@as(u32, 1), agent.marker_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), writer.opened.load(.acquire));
-    try std.testing.expect(elapsed_ms < 1800);
+    try std.testing.expect(elapsed_ms < 4800);
 }
 
 test "MCP click screen_info lookup keeps zero-dimension image within deadline" {
@@ -1716,6 +1733,93 @@ test "MCP resource list, templates, and text reads use JSON-RPC shapes" {
     const weird_id_resp = try lastResponse(arena.allocator(), &out_file);
     try std.testing.expectEqualStrings("q\"\\\x0c", weird_id_resp.object.get("id").?.string);
     try std.testing.expectEqualStrings("Resource not found", weird_id_resp.object.get("error").?.object.get("message").?.string);
+}
+
+test "MCP input reports probe failure as unsent without sending input" {
+    const allocator = std.testing.allocator;
+    tools_mod.lockTestGlobals();
+    defer tools_mod.unlockTestGlobals();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = McpScriptedAgent{
+        .listener = try h_addr.listen(.{}),
+        .drop_capabilities_reply = true,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var reg = try serverTestLoadAgentRegistry(allocator, &tmp, agent.listener.listen_address.getPort());
+    defer reg.deinit();
+    var pool = tools_mod.ConnectionPool.init(allocator);
+    var h_pool = tools_mod.HelperPool.init(allocator);
+    tools_mod.setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        tools_mod.clearTestGlobals();
+    }
+
+    var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
+    defer out_file.close();
+    var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"name\":\"vnc_scroll\",\"arguments\":{\"x\":10,\"y\":20,\"amount\":3}}", .{});
+    try server.handleToolsCall(JsonValue{ .integer = 1 }, params);
+    const resp = try readMcpToolResponse(arena.allocator(), &out_file);
+    try std.testing.expect(resp.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "unsent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "outcome of the next") == null);
+    try std.testing.expect(std.mem.indexOf(u8, resp.text, "may have run") == null);
+    try std.testing.expectEqual(@as(u32, 0), agent.scroll_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.capabilities_calls.load(.acquire));
+}
+
+test "MCP resource read reports capability-gated command errors" {
+    const allocator = std.testing.allocator;
+    tools_mod.lockTestGlobals();
+    defer tools_mod.unlockTestGlobals();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = McpScriptedAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_reply = "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1,\"commands\":[\"capabilities\"]}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var reg = try serverTestLoadAgentRegistry(allocator, &tmp, agent.listener.listen_address.getPort());
+    defer reg.deinit();
+    var pool = tools_mod.ConnectionPool.init(allocator);
+    var h_pool = tools_mod.HelperPool.init(allocator);
+    tools_mod.setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        tools_mod.clearTestGlobals();
+    }
+
+    var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
+    defer out_file.close();
+    var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"uri\":\"desktop://agent/windows\"}", .{});
+    try server.handleResourcesRead(JsonValue{ .integer = 1 }, params);
+    try out_file.seekTo(0);
+    const raw = try out_file.readToEndAlloc(arena.allocator(), 1024 * 1024);
+    const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), raw, .{});
+    defer parsed.deinit();
+    const err_obj = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, -32602), err_obj.get("code").?.integer);
+    try std.testing.expectEqualStrings(
+        "Resource unavailable: endpoint capabilities do not advertise the required WinMCP command",
+        err_obj.get("message").?.string,
+    );
 }
 
 test "MCP resource read frees its scoped allocations" {

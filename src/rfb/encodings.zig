@@ -33,12 +33,20 @@ pub fn decodeCursor(client: *Client, fb: *Framebuffer, rect: protocol.RectHeader
     }
     const alloc = client.allocator;
 
-    const pixels = try alloc.alloc(u8, @as(usize, rect.width) * rect.height * bpp);
+    const pixels = alloc.alloc(u8, @as(usize, rect.width) * rect.height * bpp) catch |err| {
+        log.warn("cursor pixels allocation failed; dropping connection", .{});
+        client.retire();
+        return err;
+    };
     errdefer alloc.free(pixels);
     try client.readExact(pixels);
 
     const mask_len = ((@as(usize, rect.width) + 7) / 8) * rect.height;
-    const mask = try alloc.alloc(u8, mask_len);
+    const mask = alloc.alloc(u8, mask_len) catch |err| {
+        log.warn("cursor mask allocation failed; dropping connection", .{});
+        client.retire();
+        return err;
+    };
     errdefer alloc.free(mask);
     try client.readExact(mask);
 

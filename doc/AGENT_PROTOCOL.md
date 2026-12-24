@@ -84,6 +84,61 @@ Every response is a JSON object with a `"status"` field:
 
 ---
 
+## Capability negotiation
+
+Before the first non-capability command for an endpoint, the MCP server
+sends a capability probe requesting protocol 2:
+
+```json
+{"command":"capabilities","protocol":2}
+```
+
+The response is parsed and validated, including the legacy `version`,
+`protocol`, `native`, `commands` fields and, for protocol 2, the extended
+fields (`protocol_min`, `auth_modes`, `features`, `session`, `integrity`,
+`monitors`, `monitors_complete`, `dpi`, `dpi_known`, and `command_families`).
+The protocol 2 session object requires an id (`-1` or non-negative), a WTS
+session state enum (`active`, `connected`, `connect_query`, `shadow`,
+`disconnected`, `idle`, `listen`, `reset`, `down`, `init`, `unknown`),
+`interactive` boolean, and an explicit lock enum (`locked`, `unlocked`,
+`unknown`). The validated response is cached per endpoint. An explicit
+`Unknown command: capabilities` error is cached as unsupported for older
+agents; malformed or rejected responses are not trusted or cached. Minimal
+protocol 1 responses without `commands` or `native` lists continue without
+gating; when a legacy protocol 1 response includes either list, it gates the
+same way. Capability entries are bound to the helper stream generation and
+re-probed after reconnect before gating. Each gated command dispatch also
+verifies the live stream generation again under the helper transaction lock
+before writing the target; if the connection changed or went stale, the
+server releases the transaction, renegotiates capabilities within the same
+deadline, re-evaluates gating, and only then writes the target command. A
+target whose delivery is uncertain is never replayed. Capability probes are
+serialized per endpoint connection, not across unrelated endpoints. The
+composite resource performs one fresh protocol 2 probe per read within its
+resource deadline so displayed session/monitor state stays current; if the
+connection changes mid-read, fields from the stale generation are marked
+unavailable (`{"error":"stale generation"}`) and `generation_stale:true` is
+set instead of mixing snapshots.
+
+When a valid response is available, advertised support gates requests:
+commands absent from `commands` fail with a clear unsupported error (or fall
+back to RFB for agent-first tools), and native capabilities gate
+`screenshot`, `ocr_region`, and cursor composition. The composite
+`desktop://{endpoint}` resource requests protocol 2 capabilities and exposes
+the negotiated snapshot (including session lock state, integrity, monitor
+layout, DPI, and command families) alongside the live desktop fields.
+
+Transport failures during the capability probe are reported as probe-phase
+pre-send failures for the requested command (the target command was not sent
+and remains eligible for RFB fallback where configured); ambiguous-delivery
+handling applies only after the target command itself may have been written.
+An invalid capability response is not cached: an ungated compatibility
+fallback may proceed only on the same stream generation that returned it,
+and a replacement stream must renegotiate first. A soft probe read timeout
+retires the stream and renegotiates on the next generation; if negotiation
+does not complete within the bounded attempts and original deadline, the
+target is reported unsent as a pre-send failure.
+
 ## Commands
 
 ### Cursor & Input
