@@ -107,9 +107,18 @@ agents; malformed or rejected responses are not trusted or cached. Minimal
 protocol 1 responses without `commands` or `native` lists continue without
 gating; when a legacy protocol 1 response includes either list, it gates the
 same way. Capability entries are bound to the helper stream generation and
-re-probed after reconnect before gating; the composite resource performs one
-fresh protocol 2 probe per read within its resource deadline so displayed
-session/monitor state stays current.
+re-probed after reconnect before gating. Each gated command dispatch also
+verifies the live stream generation again under the helper transaction lock
+before writing the target; if the connection changed or went stale, the
+server releases the transaction, renegotiates capabilities within the same
+deadline, re-evaluates gating, and only then writes the target command. A
+target whose delivery is uncertain is never replayed. Capability probes are
+serialized per endpoint connection, not across unrelated endpoints. The
+composite resource performs one fresh protocol 2 probe per read within its
+resource deadline so displayed session/monitor state stays current; if the
+connection changes mid-read, fields from the stale generation are marked
+unavailable (`{"error":"stale generation"}`) and `generation_stale:true` is
+set instead of mixing snapshots.
 
 When a valid response is available, advertised support gates requests:
 commands absent from `commands` fail with a clear unsupported error (or fall

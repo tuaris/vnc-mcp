@@ -191,6 +191,8 @@ pub const HelperConnection = struct {
     password: ?[]const u8,
     stream: ?std.net.Stream = null,
     mutex: std.Thread.Mutex = .{},
+    /// Serializes capability negotiation probes for this endpoint connection.
+    capability_probe_mutex: std.Thread.Mutex = .{},
     /// Serializes socket close/replace against cancellation shutdowns so a
     /// shutdown can never target a descriptor that was closed and reused.
     stream_mutex: std.Thread.Mutex = .{},
@@ -530,11 +532,13 @@ pub const HelperConnection = struct {
         abort_ctx: ?*anyopaque,
         deadline_ns: u64,
     ) ![]u8 {
-        return self.callAbortWithDeadlineGen(request_json, timeout_secs, abort, abort_ctx, deadline_ns, null);
+        return self.callAbortWithDeadlineGen(request_json, timeout_secs, abort, abort_ctx, deadline_ns, null, null);
     }
 
     /// Like callAbortWithDeadline, and on success writes the stream
     /// generation that delivered the reply to generation_out (when set).
+    /// When expected_generation is set, the transaction refuses to write
+    /// unless the live stream is still that exact generation (no reconnect).
     pub fn callAbortWithDeadlineGen(
         self: *HelperConnection,
         request_json: []const u8,
@@ -543,6 +547,7 @@ pub const HelperConnection = struct {
         abort_ctx: ?*anyopaque,
         deadline_ns: u64,
         generation_out: ?*u32,
+        expected_generation: ?u32,
     ) ![]u8 {
         if (deadline_ns == 0) {
             self.mutex.lock();
@@ -568,18 +573,22 @@ pub const HelperConnection = struct {
         self.tx_generation = self.stream_generation;
         self.stream_mutex.unlock();
 
-        const first_result = self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx, deadline_ns);
+        const first_result = self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx, deadline_ns, expected_generation);
         if (first_result) |resp| {
             if (generation_out) |out| self.captureGeneration(out);
             return resp;
         } else |err| {
             switch (err) {
+                // A generation-bound transaction must not reconnect: the
+                // caller renegotiates capabilities before retrying.
+                error.StaleHelperGeneration => return error.StaleHelperGeneration,
                 // The request never reached the socket: safe to retry on a
                 // fresh connection only if the deadline has not expired.
                 error.ConnectionFailed => {
+                    if (expected_generation != null) return error.StaleHelperGeneration;
                     self.disconnect();
                     if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
-                    const retry = self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx, deadline_ns);
+                    const retry = self.sendAndReceive(request_json, timeout_secs, abort, abort_ctx, deadline_ns, null);
                     if (retry) |resp| {
                         if (generation_out) |out| self.captureGeneration(out);
                         return resp;
@@ -621,13 +630,20 @@ pub const HelperConnection = struct {
         return self.stream_generation;
     }
 
-    fn sendAndReceive(self: *HelperConnection, request_json: []const u8, timeout_secs: u32, abort: ?AbortCheck, abort_ctx: ?*anyopaque, deadline_ns: u64) ![]u8 {
+    fn sendAndReceive(self: *HelperConnection, request_json: []const u8, timeout_secs: u32, abort: ?AbortCheck, abort_ctx: ?*anyopaque, deadline_ns: u64, expected_generation: ?u32) ![]u8 {
         // The call may have been cancelled or the deadline may have expired
         // before the connection attempt: fail without connecting, so no
         // socket is opened for input that will not be sent.
         if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
 
-        const stream = try self.ensureConnected(abort, abort_ctx, deadline_ns);
+        const stream = if (expected_generation) |expected| blk: {
+            self.stream_mutex.lock();
+            defer self.stream_mutex.unlock();
+            if (self.stream_generation != expected) return error.StaleHelperGeneration;
+            const s = self.stream orelse return error.StaleHelperGeneration;
+            if (!isSocketAlive(s.handle)) return error.StaleHelperGeneration;
+            break :blk s;
+        } else try self.ensureConnected(abort, abort_ctx, deadline_ns);
 
         // Recheck after acquisition (connect/auth can consume the budget)
         // before writing the request: expiry here is pre-send, not ambiguous.
