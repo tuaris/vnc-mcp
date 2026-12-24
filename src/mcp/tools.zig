@@ -3632,7 +3632,7 @@ fn helperCapabilitiesForCall(
         if (err == error.CallCancelled) return err;
         if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
         if (err == error.ReadTimeout) {
-            log.warn("WinMCP capabilities probe timed out for {s}; re-probing next generation", .{ep.id});
+            log.warn("WinMCP capabilities probe timed out for {s}; re-probing", .{ep.id});
             return error.CapabilityProbeSoftTimeout;
         }
         return mapCapabilityProbeError(err);

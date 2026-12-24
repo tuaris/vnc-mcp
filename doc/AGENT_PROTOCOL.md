@@ -106,12 +106,17 @@ legacy serialized transport with no `id` fields.
   `ResponseTooLarge` to its parsed id when possible; other waiters fail
   ambiguously).
 - Responses are written under a per-connection send lock so concurrent
-  frames never interleave. Once the first byte of a request frame is written,
-  completing the id prefix/body/newline uses a fixed 30-second transport write
-  budget independent of that call's cancellation or deadline so a partial
-  frame can never be left on the shared stream; if the frame still cannot be
-  completed, the stream is retired. Cancellation or deadline expiry before the
-  frame starts returns without sending.
+  frames never interleave. The owning call's cancellation and deadline remain
+  in force until the first byte is successfully written; a cancellation or
+  expiry while backpressured before that first byte returns without sending
+  anything. Once the first byte is written, completing the id
+  prefix/body/newline uses a fixed 30-second transport write budget
+  independent of that call's cancellation or deadline so a partial frame can
+  never be left on the shared stream; if the frame still cannot be completed,
+  the stream is retired. Response lines are scanned incrementally as bytes
+  arrive so a large fragmented reply is read in linear time, and the 32 MiB
+  line cap counts raw bytes before LF consistently whether the terminator is
+  `\n` or segmented `\r\n`.
 - Per-request timeout or cancellation retires only that pending id after a
   frame has been sent; other concurrent requests keep the shared socket. A
   late reply for a retired id is discarded. The agent may still finish an

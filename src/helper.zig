@@ -314,6 +314,7 @@ const MuxSession = struct {
         var buf: [8192]u8 = undefined;
         var fatal = false;
         var oversized_id: ?u64 = null;
+        var scan_from: usize = 0;
         while (!fatal) {
             const n = self.stream.read(&buf) catch |err| {
                 if (err == error.WouldBlock) continue;
@@ -330,16 +331,23 @@ const MuxSession = struct {
                 break;
             };
             while (true) {
-                const nl = std.mem.indexOfScalar(u8, buffered.items, '\n') orelse break;
-                var line = buffered.items[0..nl];
-                if (line.len > 0 and line[line.len - 1] == '\r')
-                    line = line[0 .. line.len - 1];
-                if (line.len > self.max_response) {
-                    if (muxLineId(line)) |parsed| oversized_id = parsed.id;
+                const nl_rel = std.mem.indexOfScalar(u8, buffered.items[scan_from..], '\n') orelse {
+                    scan_from = buffered.items.len;
+                    break;
+                };
+                const nl = scan_from + nl_rel;
+                const raw_line = buffered.items[0..nl];
+                if (raw_line.len > self.max_response) {
+                    if (muxLineId(raw_line)) |parsed| oversized_id = parsed.id;
                     fatal = true;
                     break;
                 }
-                const copy = self.allocator.dupe(u8, line) catch {
+                const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
+                    raw_line[0 .. raw_line.len - 1]
+                else
+                    raw_line;
+                self.handleLine(line) catch |err| {
+                    log.warn("helper mux frame error: {}", .{err});
                     fatal = true;
                     break;
                 };
@@ -347,13 +355,7 @@ const MuxSession = struct {
                 const rest = buffered.items.len - consumed;
                 std.mem.copyForwards(u8, buffered.items[0..rest], buffered.items[consumed..]);
                 buffered.items.len = rest;
-                const result = self.handleLine(copy);
-                self.allocator.free(copy);
-                result catch |err| {
-                    log.warn("helper mux frame error: {}", .{err});
-                    fatal = true;
-                    break;
-                };
+                scan_from = 0;
             }
             if (!fatal and buffered.items.len > self.max_response) {
                 log.warn("helper mux line exceeded {d} bytes", .{self.max_response});
@@ -963,25 +965,36 @@ pub const HelperConnection = struct {
 
         var prefix_buf: [48]u8 = undefined;
         const prefix = std.fmt.bufPrint(&prefix_buf, "{{\"id\":{d},", .{id}) catch unreachable;
-        // Once the frame starts, completion uses a fixed transport write
-        // budget independent of this call's cancellation/deadline so a
-        // partial frame can never be left on the shared stream. If the frame
-        // cannot be completed, retire the stream for all waiters.
-        const frame_write_deadline = monotonic.nowNs() + 30 * std.time.ns_per_s;
+        const first_byte_deadline = if (deadline_ns != 0)
+            deadline_ns
+        else
+            monotonic.nowNs() + @as(u64, effectiveReadTimeoutSecs(timeout_secs)) * std.time.ns_per_s;
         var wrote_any = false;
         var write_err: ?anyerror = null;
-        writeAllDeadline(session.stream, prefix, null, null, frame_write_deadline, &wrote_any) catch |err| {
+        // Keep this call's cancellation/deadline in force until the first
+        // byte is actually written. A cancellation while backpressured
+        // before the first byte therefore sends nothing.
+        writeAllDeadline(session.stream, prefix[0..1], abort, abort_ctx, first_byte_deadline, &wrote_any) catch |err| {
             write_err = err;
         };
         if (write_err == null) {
-            writeAllDeadline(session.stream, request_json[1..], null, null, frame_write_deadline, &wrote_any) catch |err| {
+            // Once the frame starts, completion uses a fixed transport write
+            // budget independent of this call's cancellation/deadline so a
+            // partial frame can never be left on the shared stream.
+            const frame_write_deadline = monotonic.nowNs() + 30 * std.time.ns_per_s;
+            writeAllDeadline(session.stream, prefix[1..], null, null, frame_write_deadline, &wrote_any) catch |err| {
                 write_err = err;
             };
-        }
-        if (write_err == null) {
-            writeAllDeadline(session.stream, "\n", null, null, frame_write_deadline, &wrote_any) catch |err| {
-                write_err = err;
-            };
+            if (write_err == null) {
+                writeAllDeadline(session.stream, request_json[1..], null, null, frame_write_deadline, &wrote_any) catch |err| {
+                    write_err = err;
+                };
+            }
+            if (write_err == null) {
+                writeAllDeadline(session.stream, "\n", null, null, frame_write_deadline, &wrote_any) catch |err| {
+                    write_err = err;
+                };
+            }
         }
         if (write_err) |err| {
             session.pending_mutex.lock();
@@ -2002,6 +2015,327 @@ test "mux mid-write cancellation preserves framing and other pending requests" {
     const id_c = testMuxLineId(line_c) orelse return error.TestUnexpectedResult;
     try std.testing.expect(id_a > 0 and id_b > 0 and id_c > 0);
     try std.testing.expect(id_a != id_b and id_a != id_c and id_b != id_c);
+}
+
+const MuxFirstByteHook = struct {
+    var armed: bool = false;
+    var entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+    var release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
+
+    fn reset() void {
+        armed = false;
+        entered.store(false, .release);
+        release.store(false, .release);
+    }
+
+    fn hook(fd: std.posix.fd_t, events: i16, deadline_ns: u64) io_deadline.WaitError!void {
+        if (armed) {
+            armed = false;
+            entered.store(true, .release);
+            while (!release.load(.acquire)) std.Thread.sleep(1 * std.time.ns_per_ms);
+        }
+        const saved = io_deadline.test_wait_hook;
+        io_deadline.test_wait_hook = null;
+        defer io_deadline.test_wait_hook = saved;
+        return io_deadline.waitReady(fd, events, deadline_ns);
+    }
+};
+
+test "mux cancellation before first-byte readiness sends nothing" {
+    const allocator = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+
+    var stop = std.atomic.Value(bool).init(false);
+    const Agent = struct {
+        listener: std.net.Server,
+        stop: *std.atomic.Value(bool),
+        accepted: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        first_recorded: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        first_len: usize = 0,
+        first_buf: [128]u8 = undefined,
+
+        fn reply(stream: std.net.Stream, id: u64, command: []const u8) void {
+            var payload_buf: [128]u8 = undefined;
+            const payload = std.fmt.bufPrint(&payload_buf, "{{\"status\":\"ok\",\"data\":{{\"which\":\"{s}\"}}}}", .{command}) catch return;
+            var out_buf: [256]u8 = undefined;
+            const out = std.fmt.bufPrint(&out_buf, "{{\"id\":{d},{s}\n", .{ id, payload[1..] }) catch return;
+            stream.writeAll(out) catch {};
+        }
+
+        fn run(self: *@This()) void {
+            var accepted_stream: ?std.net.Stream = null;
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.listener.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch return;
+                if (rc == 0) continue;
+                const conn = self.listener.accept() catch return;
+                accepted_stream = conn.stream;
+                _ = self.accepted.fetchAdd(1, .acq_rel);
+                break;
+            }
+            const s = accepted_stream orelse return;
+            defer s.close();
+            var buf: [1024]u8 = undefined;
+            var plen: usize = 0;
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = s.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch break;
+                if (rc == 0) continue;
+                const n = s.read(buf[plen..]) catch break;
+                if (n == 0) break;
+                plen += n;
+                var start: usize = 0;
+                var i: usize = 0;
+                while (i < plen) : (i += 1) {
+                    if (buf[i] != '\n') continue;
+                    const line = buf[start..i];
+                    if (!self.first_recorded.load(.acquire)) {
+                        const copy_len = @min(line.len, self.first_buf.len);
+                        @memcpy(self.first_buf[0..copy_len], line[0..copy_len]);
+                        self.first_len = copy_len;
+                        self.first_recorded.store(true, .release);
+                    }
+                    if (testMuxLineId(line)) |id| {
+                        if (testMuxCommand(line)) |cmd| reply(s, id, cmd);
+                    }
+                    start = i + 1;
+                }
+                if (start > 0) {
+                    std.mem.copyForwards(u8, buf[0 .. plen - start], buf[start..plen]);
+                    plen -= start;
+                }
+            }
+            while (!self.stop.load(.acquire)) std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+    };
+    var agent = Agent{ .listener = listener, .stop = &stop };
+    const agent_thread = try std.Thread.spawn(.{}, Agent.run, .{&agent});
+    defer {
+        stop.store(true, .release);
+        agent_thread.join();
+    }
+
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", listener.listen_address.getPort(), null);
+    defer conn.deinit();
+    _ = try conn.ensureConnected(null, null, 0);
+    const generation = conn.liveStreamGeneration() orelse return error.TestUnexpectedResult;
+    try conn.enableMux(generation);
+
+    var cancel_ctx = MuxCancelCtx{};
+    MuxFirstByteHook.reset();
+    MuxFirstByteHook.armed = true;
+    io_deadline.test_wait_hook = MuxFirstByteHook.hook;
+
+    const CancelCtx = struct {
+        conn: *HelperConnection,
+        cancel: *MuxCancelCtx,
+        response: ?[]u8 = null,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            const deadline = monotonic.nowNs() + 5 * std.time.ns_per_s;
+            if (self.conn.callAbortWithDeadline("{\"command\":\"cancel_first\"}", 5, MuxCancelCtx.abort, @ptrCast(self.cancel), deadline)) |resp| {
+                self.response = resp;
+            } else |err| {
+                self.err = err;
+            }
+        }
+    };
+    var cancelled = CancelCtx{ .conn = &conn, .cancel = &cancel_ctx };
+    const cancelled_thread = try std.Thread.spawn(.{}, CancelCtx.run, .{&cancelled});
+    var cancelled_joined = false;
+    defer {
+        MuxFirstByteHook.release.store(true, .release);
+        io_deadline.test_wait_hook = null;
+        if (!cancelled_joined) cancelled_thread.join();
+        MuxFirstByteHook.reset();
+    }
+
+    const wait_deadline = monotonic.nowNs() + 2 * std.time.ns_per_s;
+    while (!MuxFirstByteHook.entered.load(.acquire) and monotonic.nowNs() < wait_deadline) {
+        std.Thread.sleep(1 * std.time.ns_per_ms);
+    }
+    const hook_entered = MuxFirstByteHook.entered.load(.acquire);
+    if (hook_entered) {
+        cancel_ctx.cancelled.store(true, .release);
+        conn.shutdownForCall(@ptrCast(&cancel_ctx));
+        MuxFirstByteHook.release.store(true, .release);
+    }
+    cancelled_thread.join();
+    cancelled_joined = true;
+    io_deadline.test_wait_hook = null;
+    MuxFirstByteHook.reset();
+
+    try std.testing.expect(hook_entered);
+    try std.testing.expect(cancelled.response == null);
+    try std.testing.expect(cancelled.err != null and cancelled.err.? == error.CallCancelled);
+
+    const after = try conn.callAbortWithDeadline(
+        "{\"command\":\"after\"}",
+        5,
+        null,
+        null,
+        monotonic.nowNs() + 5 * std.time.ns_per_s,
+    );
+    defer allocator.free(after);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\",\"data\":{\"which\":\"after\"}}", after);
+    try std.testing.expect(agent.first_recorded.load(.acquire));
+    const first_line = agent.first_buf[0..agent.first_len];
+    const first_cmd = testMuxCommand(first_line) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("after", first_cmd);
+    const first_id = testMuxLineId(first_line) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(first_id > 0);
+    try std.testing.expectEqual(@as(u32, 1), agent.accepted.load(.acquire));
+}
+
+fn testMuxPaddedResponse(out: []u8) []const u8 {
+    const prefix = "{\"status\":\"ok\",\"data\":{\"text\":\"";
+    const suffix = "\"}}";
+    var pos: usize = 0;
+    @memcpy(out[pos .. pos + prefix.len], prefix);
+    pos += prefix.len;
+    const pad_end = out.len - suffix.len;
+    @memset(out[pos..pad_end], 'a');
+    @memcpy(out[pad_end..], suffix);
+    return out;
+}
+
+test "mux response cap is consistent across fragmented CRLF replies" {
+    const allocator = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+
+    const max_response: usize = 4096;
+    const id_prefix_len: usize = "{\"id\":1,".len;
+    var fit_buf: [max_response]u8 = undefined;
+    var over_buf: [max_response + 1]u8 = undefined;
+    const fit_json = testMuxPaddedResponse(fit_buf[0 .. max_response - id_prefix_len]);
+    const over_json = testMuxPaddedResponse(over_buf[0 .. max_response - id_prefix_len + 1]);
+
+    var stop = std.atomic.Value(bool).init(false);
+    const Agent = struct {
+        listener: std.net.Server,
+        stop: *std.atomic.Value(bool),
+        accepted: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        fit_json: []const u8,
+        over_json: []const u8,
+
+        fn sendReply(stream: std.net.Stream, id: u64, json: []const u8) void {
+            var prefix_buf: [32]u8 = undefined;
+            const prefix = std.fmt.bufPrint(&prefix_buf, "{{\"id\":{d},", .{id}) catch return;
+            stream.writeAll(prefix) catch return;
+            var off: usize = 1;
+            while (off < json.len) {
+                const take = @min(@as(usize, 64), json.len - off);
+                stream.writeAll(json[off .. off + take]) catch return;
+                off += take;
+            }
+            stream.writeAll("\r") catch return;
+            std.Thread.sleep(10 * std.time.ns_per_ms);
+            stream.writeAll("\n") catch {};
+        }
+
+        fn run(self: *@This()) void {
+            var accepted_stream: ?std.net.Stream = null;
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.listener.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch return;
+                if (rc == 0) continue;
+                const conn = self.listener.accept() catch return;
+                accepted_stream = conn.stream;
+                _ = self.accepted.fetchAdd(1, .acq_rel);
+                break;
+            }
+            const s = accepted_stream orelse return;
+            defer s.close();
+            var buf: [1024]u8 = undefined;
+            var plen: usize = 0;
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = s.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch break;
+                if (rc == 0) continue;
+                const n = s.read(buf[plen..]) catch break;
+                if (n == 0) break;
+                plen += n;
+                var start: usize = 0;
+                var i: usize = 0;
+                while (i < plen) : (i += 1) {
+                    if (buf[i] != '\n') continue;
+                    const line = buf[start..i];
+                    if (testMuxCommand(line)) |cmd| {
+                        if (testMuxLineId(line)) |id| {
+                            if (std.mem.eql(u8, cmd, "fit")) sendReply(s, id, self.fit_json);
+                            if (std.mem.eql(u8, cmd, "over")) sendReply(s, id, self.over_json);
+                        }
+                    }
+                    start = i + 1;
+                }
+                if (start > 0) {
+                    std.mem.copyForwards(u8, buf[0 .. plen - start], buf[start..plen]);
+                    plen -= start;
+                }
+            }
+            while (!self.stop.load(.acquire)) std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+    };
+    var agent = Agent{
+        .listener = listener,
+        .stop = &stop,
+        .fit_json = fit_json,
+        .over_json = over_json,
+    };
+    const agent_thread = try std.Thread.spawn(.{}, Agent.run, .{&agent});
+    defer {
+        stop.store(true, .release);
+        agent_thread.join();
+    }
+
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", listener.listen_address.getPort(), null);
+    conn.max_response = max_response;
+    defer conn.deinit();
+    _ = try conn.ensureConnected(null, null, 0);
+    const generation = conn.liveStreamGeneration() orelse return error.TestUnexpectedResult;
+    try conn.enableMux(generation);
+
+    const fit = try conn.callAbortWithDeadline(
+        "{\"command\":\"fit\"}",
+        5,
+        null,
+        null,
+        monotonic.nowNs() + 5 * std.time.ns_per_s,
+    );
+    defer allocator.free(fit);
+    try std.testing.expectEqualStrings(fit_json, fit);
+
+    const over = conn.callAbortWithDeadline(
+        "{\"command\":\"over\"}",
+        5,
+        null,
+        null,
+        monotonic.nowNs() + 5 * std.time.ns_per_s,
+    );
+    try std.testing.expectError(error.ResponseTooLarge, over);
+    try std.testing.expectEqual(@as(?u32, null), conn.liveStreamGeneration());
+    try std.testing.expectEqual(@as(u32, 1), agent.accepted.load(.acquire));
 }
 
 test "mux reader failure shuts down peer socket and fails pending requests" {
