@@ -27,8 +27,11 @@ all supported commands with their request/response formats.
   whose validated capabilities advertise `request_ids` and
   `concurrent_requests` multiplex up to 16 in-flight id-carrying requests on
   one stream with out-of-order replies matched by id.
-- **Max request size:** 64 KB
-- **Max response size:** 2 MB (4 MB read limit on MCP server side)
+- **Max request size:** 16 MiB per LF-delimited frame (WinMCP agent
+  `MAX_REQUEST_BYTES` limit, raw bytes including LF)
+- **Max response size:** 32 MiB accepted by the MCP server helper transport;
+  per-command advertised limits (for example `rdp_network_detail` `body_max`)
+  are lower
 
 ## Authentication
 
@@ -88,22 +91,39 @@ legacy serialized transport with no `id` fields.
 - A multiplexed request carries a positive signed 32-bit integer `"id"`
   (`1..2147483647`) unique among in-flight requests on that connection; the
   server issues ids incrementally and waits when 16 pending requests are
-  already in flight.
+  already in flight. An id is never reused on a multiplexed stream; when the
+  id space is exhausted the stream is retired and a reconnect renegotiates.
 - Requests with `"id"` execute concurrently and replies may arrive out of
   order. Every reply, including errors, echoes the id as the first field:
   `{"id":7,"status":"ok","data":{...}}`. The server strips the echoed id and
   passes the remaining object to existing reply handling unchanged.
+- The echoed id/envelope is validated before resolving a pending slot: the id
+  must be a strict JSON positive integer with no leading zero, unique among
+  top-level fields, and the reply must contain a string `status` field.
+  Malformed ids (such as `01`), duplicate top-level `id` fields, malformed
+  JSON, or missing ids drop the multiplexed stream and fail pending requests
+  (a completed complete-line reply over the 32 MiB cap attributes
+  `ResponseTooLarge` to its parsed id when possible; other waiters fail
+  ambiguously).
 - Responses are written under a per-connection send lock so concurrent
-  frames never interleave. Reply lines are bounded by the same 32 MB cap as
-  the legacy path; violating framing or a malformed/missing id drops the
-  multiplexed stream and fails all pending requests ambiguously.
-- Per-request timeout or cancellation retires only that pending id; other
-  concurrent requests keep the shared socket. A late reply for a retired id
-  is discarded. The agent may still finish an orphaned command because
-  server-side command cancellation is not yet implemented.
+  frames never interleave. Once the first byte of a request frame is written,
+  completing the id prefix/body/newline uses a fixed 30-second transport write
+  budget independent of that call's cancellation or deadline so a partial
+  frame can never be left on the shared stream; if the frame still cannot be
+  completed, the stream is retired. Cancellation or deadline expiry before the
+  frame starts returns without sending.
+- Per-request timeout or cancellation retires only that pending id after a
+  frame has been sent; other concurrent requests keep the shared socket. A
+  late reply for a retired id is discarded. The agent may still finish an
+  orphaned command because server-side command cancellation is not yet
+  implemented.
+- On any terminal reader failure (missing/malformed id, malformed envelope,
+  oversized line, read error/EOF) the socket is shut down immediately so the
+  peer observes EOF, pending waiters are woken, and the final descriptor close
+  remains reference-counted with the multiplex session.
 - Duplicate in-flight ids are rejected by the agent (closing the connection
-  after an error); excess in-flight requests, out-of-memory, and worker
-  spawn failures return id-echoed errors.
+  after an error); excess in-flight requests, out-of-memory, worker budget,
+  and worker spawn failures return id-echoed errors.
 
 ### Deferred protocol 2 work
 
