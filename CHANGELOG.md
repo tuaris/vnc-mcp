@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **WinMCP protocol 2 request multiplexing** — when validated capabilities advertise both `request_ids` and `concurrent_requests`, the persistent helper connection enables a per-stream reader and dispatches concurrent tool calls with positive `id`s (bounded to 16 in flight, serialized writes, out-of-order response matching, echoed `id` stripped before existing tool processing). Timeout or per-call cancellation retires only the owning pending id, leaves the shared socket alive for other in-flight requests, and reader-side late replies for retired ids are discarded. Protocol 1 and protocol 2 featureless agents keep the serialized no-id legacy path. Cancellation of the agent-side command and asynchronous notifications remain planned follow-ups (documented in `doc/AGENT_PROTOCOL.md`).
+
+### Tests
+- Scripted helper tests cover out-of-order protocol 2 multiplexing, legacy protocol 1/featureless v2 no-id fallback, timeout retirement keeping the shared stream usable while dropping stale replies, and per-call cancellation isolation with a late stale response.
+
 ## [0.15.0] - 2026-12-13
 
 ### Added

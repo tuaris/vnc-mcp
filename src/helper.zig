@@ -182,8 +182,187 @@ fn authenticate(
     }
 }
 
+const MuxPending = struct {
+    owner: ?*anyopaque = null,
+    done: bool = false,
+    response: ?[]u8 = null,
+    err: ?anyerror = null,
+};
+
+const MuxLineId = struct { id: u64, end: usize };
+
+fn muxLineId(line: []const u8) ?MuxLineId {
+    const prefix = "{\"id\":";
+    if (!std.mem.startsWith(u8, line, prefix)) return null;
+    var i: usize = prefix.len;
+    if (i >= line.len) return null;
+    const digits_start = i;
+    var id: u64 = 0;
+    while (i < line.len) : (i += 1) {
+        const c = line[i];
+        if (c < '0' or c > '9') break;
+        id = id * 10 + @as(u64, c - '0');
+        if (id > 2147483647) return null;
+    }
+    if (i == digits_start) return null;
+    if (i >= line.len or line[i] != ',') return null;
+    if (id == 0) return null;
+    return .{ .id = id, .end = i + 1 };
+}
+
+const MuxSession = struct {
+    allocator: std.mem.Allocator,
+    stream: std.net.Stream,
+    generation: u32,
+    max_response: usize,
+    refs: std.atomic.Value(u32),
+    dead: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    pending_mutex: std.Thread.Mutex = .{},
+    pending_cond: std.Thread.Condition = .{},
+    pending: std.AutoHashMap(u64, *MuxPending),
+    next_id: u64 = 1,
+    write_mutex: std.Thread.Mutex = .{},
+    reader: ?std.Thread = null,
+
+    fn retain(self: *MuxSession) *MuxSession {
+        _ = self.refs.fetchAdd(1, .acq_rel);
+        return self;
+    }
+
+    fn release(self: *MuxSession) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) self.destroy();
+    }
+
+    fn destroy(self: *MuxSession) void {
+        if (self.reader) |reader| {
+            reader.join();
+            self.reader = null;
+        }
+        var it = self.pending.valueIterator();
+        while (it.next()) |pending_ptr| {
+            const pending = pending_ptr.*;
+            if (pending.response) |response| self.allocator.free(response);
+            self.allocator.destroy(pending);
+        }
+        self.pending.deinit();
+        self.stream.close();
+        self.allocator.destroy(self);
+    }
+
+    fn failAllPendingLocked(self: *MuxSession, err: anyerror) void {
+        var it = self.pending.valueIterator();
+        while (it.next()) |pending_ptr| {
+            const pending = pending_ptr.*;
+            if (pending.done) continue;
+            pending.done = true;
+            pending.err = err;
+        }
+    }
+
+    fn cancelOwner(self: *MuxSession, owner: ?*anyopaque) void {
+        self.pending_mutex.lock();
+        var it = self.pending.valueIterator();
+        while (it.next()) |pending_ptr| {
+            const pending = pending_ptr.*;
+            if (pending.owner != owner or pending.done) continue;
+            pending.done = true;
+            pending.err = error.AmbiguousReply;
+        }
+        self.pending_cond.broadcast();
+        self.pending_mutex.unlock();
+    }
+
+    fn handleLine(self: *MuxSession, line: []const u8) !void {
+        const parsed = muxLineId(line) orelse return error.ProtocolError;
+        if (parsed.end >= line.len) return error.ProtocolError;
+        const rest = line[parsed.end..];
+        const stripped = try self.allocator.alloc(u8, rest.len + 1);
+        stripped[0] = '{';
+        @memcpy(stripped[1..], rest);
+
+        self.pending_mutex.lock();
+        if (self.pending.get(parsed.id)) |pending| {
+            if (!pending.done) {
+                pending.response = stripped;
+                pending.done = true;
+                self.pending_cond.broadcast();
+                self.pending_mutex.unlock();
+                return;
+            }
+        }
+        self.pending_mutex.unlock();
+        self.allocator.free(stripped);
+    }
+
+    fn runReader(self: *MuxSession) void {
+        var buffered: std.ArrayList(u8) = .empty;
+        defer buffered.deinit(self.allocator);
+        var buf: [8192]u8 = undefined;
+        var fatal = false;
+        while (!fatal) {
+            const n = self.stream.read(&buf) catch |err| {
+                if (err == error.WouldBlock) continue;
+                log.warn("helper mux read error: {}", .{err});
+                fatal = true;
+                break;
+            };
+            if (n == 0) {
+                fatal = true;
+                break;
+            }
+            buffered.appendSlice(self.allocator, buf[0..n]) catch {
+                fatal = true;
+                break;
+            };
+            while (true) {
+                const nl = std.mem.indexOfScalar(u8, buffered.items, '\n') orelse break;
+                var line = buffered.items[0..nl];
+                if (line.len > 0 and line[line.len - 1] == '\r')
+                    line = line[0 .. line.len - 1];
+                if (line.len > self.max_response) {
+                    fatal = true;
+                    break;
+                }
+                const copy = self.allocator.dupe(u8, line) catch {
+                    fatal = true;
+                    break;
+                };
+                const consumed = nl + 1;
+                const rest = buffered.items.len - consumed;
+                std.mem.copyForwards(u8, buffered.items[0..rest], buffered.items[consumed..]);
+                buffered.items.len = rest;
+                const result = self.handleLine(copy);
+                self.allocator.free(copy);
+                result catch |err| {
+                    log.warn("helper mux frame error: {}", .{err});
+                    fatal = true;
+                    break;
+                };
+            }
+            if (!fatal and buffered.items.len > self.max_response) {
+                log.warn("helper mux line exceeded {d} bytes", .{self.max_response});
+                fatal = true;
+            }
+        }
+        self.pending_mutex.lock();
+        self.dead.store(true, .release);
+        self.failAllPendingLocked(error.AmbiguousReply);
+        self.pending_cond.broadcast();
+        self.pending_mutex.unlock();
+    }
+
+    fn stop(self: *MuxSession) void {
+        std.posix.shutdown(self.stream.handle, .both) catch {};
+        if (self.reader) |reader| {
+            reader.join();
+            self.reader = null;
+        }
+    }
+};
+
 /// Persistent helper connection with auto-reconnect.
-/// Thread-safe: uses a mutex to serialize requests on the shared TCP stream.
+/// Thread-safe: serializes legacy requests on a mutex; negotiated protocol 2
+/// endpoints use a per-connection reader and request ids for concurrent calls.
 pub const HelperConnection = struct {
     allocator: std.mem.Allocator,
     host: []const u8,
@@ -214,6 +393,9 @@ pub const HelperConnection = struct {
     /// Largest accepted response line. A longer one fails the call and drops
     /// the connection, since its unread tail would desync the next response.
     max_response: usize = 32 * 1024 * 1024,
+    /// Active multiplex session for the negotiated protocol 2 stream.
+    mux_mutex: std.Thread.Mutex = .{},
+    mux: ?*MuxSession = null,
 
     /// The password is duplicated — the connection owns its copy so that
     /// re-authentication after an idle drop never touches caller memory
@@ -319,6 +501,8 @@ pub const HelperConnection = struct {
     /// established must not leave the call entering blocking authentication.
     fn ensureConnected(self: *HelperConnection, abort: ?AbortCheck, abort_ctx: ?*anyopaque, deadline_ns: u64) !std.net.Stream {
         if (deadlineExpired(deadline_ns)) return error.CallCancelled;
+        // A legacy reconnect must not leave a dead mux session attached.
+        self.clearMuxForLegacy();
         self.stream_mutex.lock();
         if (self.stream) |s| {
             if (isSocketAlive(s.handle)) {
@@ -405,7 +589,117 @@ pub const HelperConnection = struct {
         }
     }
 
+    fn clearMuxForLegacy(self: *HelperConnection) void {
+        self.mux_mutex.lock();
+        const session = self.mux;
+        self.mux = null;
+        self.mux_mutex.unlock();
+        if (session) |s| {
+            s.stop();
+            s.release();
+        }
+    }
+
+    fn retainMux(self: *HelperConnection) ?*MuxSession {
+        self.mux_mutex.lock();
+        defer self.mux_mutex.unlock();
+        if (self.mux) |session| {
+            if (!session.dead.load(.acquire)) return session.retain();
+        }
+        return null;
+    }
+
+    fn cancelMuxOwner(self: *HelperConnection, owner: ?*anyopaque) bool {
+        self.mux_mutex.lock();
+        const session = if (self.mux) |s| s.retain() else null;
+        self.mux_mutex.unlock();
+        const s = session orelse return false;
+        defer s.release();
+        if (!s.dead.load(.acquire)) s.cancelOwner(owner);
+        return true;
+    }
+
+    /// Enable protocol 2 request multiplexing on the authenticated stream
+    /// that produced capability generation `expected_generation`. Serialized
+    /// with legacy transactions so the stream is quiescent when handed to
+    /// the reader; a legacy caller that queued behind this re-checks mux
+    /// state under `mutex` and routes its request through the mux.
+    pub fn enableMux(self: *HelperConnection, expected_generation: u32) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        self.mux_mutex.lock();
+        if (self.mux) |existing| {
+            if (!existing.dead.load(.acquire)) {
+                const generation = existing.generation;
+                self.mux_mutex.unlock();
+                if (generation != expected_generation) return error.StaleHelperGeneration;
+                return;
+            }
+            self.mux = null;
+            existing.stop();
+            existing.release();
+        }
+        self.stream_mutex.lock();
+        if (self.stream_generation != expected_generation) {
+            self.stream_mutex.unlock();
+            self.mux_mutex.unlock();
+            return error.StaleHelperGeneration;
+        }
+        const stream = self.stream orelse {
+            self.stream_mutex.unlock();
+            self.mux_mutex.unlock();
+            return error.Disconnected;
+        };
+        if (!isSocketAlive(stream.handle)) {
+            self.stream_mutex.unlock();
+            self.mux_mutex.unlock();
+            return error.Disconnected;
+        }
+        const generation = self.stream_generation;
+        self.stream = null;
+        self.stream_mutex.unlock();
+
+        const session = self.allocator.create(MuxSession) catch |err| {
+            self.stream_mutex.lock();
+            if (self.stream == null) self.stream = stream;
+            self.stream_mutex.unlock();
+            self.mux_mutex.unlock();
+            return err;
+        };
+        session.* = .{
+            .allocator = self.allocator,
+            .stream = stream,
+            .generation = generation,
+            .max_response = self.max_response,
+            .refs = std.atomic.Value(u32).init(1),
+            .pending = std.AutoHashMap(u64, *MuxPending).init(self.allocator),
+        };
+        setStreamReadTimeoutMs(stream, 0);
+        session.reader = std.Thread.spawn(.{}, MuxSession.runReader, .{session}) catch |err| {
+            session.pending.deinit();
+            self.allocator.destroy(session);
+            setStreamReadTimeoutMs(stream, DEFAULT_READ_TIMEOUT_SECS * 1000);
+            self.stream_mutex.lock();
+            if (self.stream == null) self.stream = stream;
+            self.stream_mutex.unlock();
+            self.mux_mutex.unlock();
+            return err;
+        };
+        self.mux = session;
+        self.mux_mutex.unlock();
+    }
+
     pub fn disconnect(self: *HelperConnection) void {
+        self.mux_mutex.lock();
+        const session = self.mux;
+        self.mux = null;
+        self.mux_mutex.unlock();
+        if (session) |s| {
+            s.stop();
+            s.release();
+            return;
+        }
         self.stream_mutex.lock();
         defer self.stream_mutex.unlock();
         if (self.stream) |s| {
@@ -421,6 +715,14 @@ pub const HelperConnection = struct {
     /// Serialized against disconnect's close under stream_mutex so the
     /// shutdown can never target a descriptor that was closed and reused.
     pub fn shutdown(self: *HelperConnection) void {
+        self.mux_mutex.lock();
+        const session = if (self.mux) |s| s.retain() else null;
+        self.mux_mutex.unlock();
+        if (session) |s| {
+            defer s.release();
+            std.posix.shutdown(s.stream.handle, .both) catch {};
+            return;
+        }
         self.stream_mutex.lock();
         defer self.stream_mutex.unlock();
         if (self.stream) |s| {
@@ -428,18 +730,14 @@ pub const HelperConnection = struct {
         }
     }
 
-    /// Cancellation shutdown bound to one call's transaction record: shuts
-    /// the live stream down in both directions only when `owner` is the call
-    /// that currently holds this connection's request mutex and the stream
-    /// is still the generation that transaction runs on. A cancelled call
-    /// that has not started a transaction (queued behind another request,
-    /// or still connecting) has nothing to interrupt here; its latch checks
-    /// fail the call before any send. This keeps one call's timeout from
-    /// tearing down the shared socket under another call's in-flight
-    /// request, and keeps a shutdown meant for an old stream generation
-    /// from hitting a fresh one.
+    /// Cancellation shutdown bound to one call's transaction record. For a
+    /// multiplexed connection only that owner's pending request is completed
+    /// with an ambiguous-reply error; other concurrent requests and the shared
+    /// stream remain intact. Legacy connections shut down the socket under the
+    /// same generation/owner checks as before.
     pub fn shutdownForCall(self: *HelperConnection, owner: ?*anyopaque) void {
         if (owner == null) return;
+        if (self.cancelMuxOwner(owner)) return;
         self.stream_mutex.lock();
         defer self.stream_mutex.unlock();
         if (self.active_owner.load(.acquire) != owner) return;
@@ -535,6 +833,172 @@ pub const HelperConnection = struct {
         return self.callAbortWithDeadlineGen(request_json, timeout_secs, abort, abort_ctx, deadline_ns, null, null);
     }
 
+    fn callMux(
+        self: *HelperConnection,
+        session: *MuxSession,
+        request_json: []const u8,
+        timeout_secs: u32,
+        abort: ?AbortCheck,
+        abort_ctx: ?*anyopaque,
+        deadline_ns: u64,
+        generation_out: ?*u32,
+    ) ![]u8 {
+        _ = self;
+        const max_mux_inflight: usize = 16;
+        if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+        if (request_json.len == 0 or request_json[0] != '{') return error.ConnectionFailed;
+        const start_now = monotonic.nowNs();
+        const write_deadline = if (deadline_ns != 0)
+            deadline_ns
+        else
+            start_now + @as(u64, effectiveReadTimeoutSecs(timeout_secs)) * std.time.ns_per_s;
+
+        while (!session.write_mutex.tryLock()) {
+            if (session.dead.load(.acquire)) return error.StaleHelperGeneration;
+            if (shouldAbort(abort, abort_ctx, deadline_ns) or
+                monotonic.nowNs() >= write_deadline)
+            {
+                return error.CallCancelled;
+            }
+            std.Thread.sleep(2 * std.time.ns_per_ms);
+        }
+        var write_locked = true;
+        defer if (write_locked) session.write_mutex.unlock();
+
+        session.pending_mutex.lock();
+        while (session.pending.count() >= max_mux_inflight) {
+            if (session.dead.load(.acquire)) {
+                session.pending_mutex.unlock();
+                return error.StaleHelperGeneration;
+            }
+            const now = monotonic.nowNs();
+            if (shouldAbort(abort, abort_ctx, deadline_ns) or now >= write_deadline) {
+                session.pending_mutex.unlock();
+                return error.CallCancelled;
+            }
+            const wait_limit = if (deadline_ns != 0 and deadline_ns < write_deadline)
+                deadline_ns
+            else
+                write_deadline;
+            const wait_ns = wait_limit - now;
+            session.pending_cond.timedWait(&session.pending_mutex, wait_ns) catch |err| switch (err) {
+                error.Timeout => {},
+            };
+        }
+        if (session.dead.load(.acquire)) {
+            session.pending_mutex.unlock();
+            return error.StaleHelperGeneration;
+        }
+        var id: u64 = 0;
+        var tries: usize = 0;
+        while (tries < 4096) : (tries += 1) {
+            if (session.next_id == 0 or session.next_id > 2147483647)
+                session.next_id = 1;
+            const candidate = session.next_id;
+            session.next_id += 1;
+            if (!session.pending.contains(candidate)) {
+                id = candidate;
+                break;
+            }
+        }
+        if (id == 0) {
+            session.pending_mutex.unlock();
+            return error.ConnectionFailed;
+        }
+        const pending = session.allocator.create(MuxPending) catch |err| {
+            session.pending_mutex.unlock();
+            return err;
+        };
+        pending.* = .{ .owner = abort_ctx };
+        session.pending.put(id, pending) catch |err| {
+            session.allocator.destroy(pending);
+            session.pending_mutex.unlock();
+            return err;
+        };
+        const generation = session.generation;
+        if (session.dead.load(.acquire)) {
+            _ = session.pending.remove(id);
+            session.pending_cond.broadcast();
+            session.pending_mutex.unlock();
+            session.allocator.destroy(pending);
+            return error.StaleHelperGeneration;
+        }
+        session.pending_mutex.unlock();
+
+        var prefix_buf: [48]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&prefix_buf, "{{\"id\":{d},", .{id}) catch unreachable;
+        var wrote_any = false;
+        var write_err: ?anyerror = null;
+        writeAllDeadline(session.stream, prefix, abort, abort_ctx, write_deadline, &wrote_any) catch |err| {
+            write_err = err;
+        };
+        if (write_err == null) {
+            writeAllDeadline(session.stream, request_json[1..], abort, abort_ctx, write_deadline, &wrote_any) catch |err| {
+                write_err = err;
+            };
+        }
+        if (write_err == null) {
+            writeAllDeadline(session.stream, "\n", abort, abort_ctx, write_deadline, &wrote_any) catch |err| {
+                write_err = err;
+            };
+        }
+        if (write_err) |err| {
+            session.pending_mutex.lock();
+            _ = session.pending.remove(id);
+            const stale_response = pending.response;
+            pending.response = null;
+            session.pending_cond.broadcast();
+            session.pending_mutex.unlock();
+            if (stale_response) |response| session.allocator.free(response);
+            session.allocator.destroy(pending);
+            if (err == error.CallCancelled and !wrote_any)
+                return error.CallCancelled;
+            std.posix.shutdown(session.stream.handle, .both) catch {};
+            return error.AmbiguousSend;
+        }
+        session.write_mutex.unlock();
+        write_locked = false;
+
+        const write_time = monotonic.nowNs();
+        var read_deadline = write_time + @as(u64, effectiveReadTimeoutSecs(timeout_secs)) * std.time.ns_per_s;
+        if (deadline_ns != 0 and deadline_ns < read_deadline) read_deadline = deadline_ns;
+
+        var result_response: ?[]u8 = null;
+        var result_err: ?anyerror = null;
+        session.pending_mutex.lock();
+        while (!pending.done) {
+            const now = monotonic.nowNs();
+            if (now >= read_deadline) {
+                result_err = error.ReadTimeout;
+                break;
+            }
+            const wait_ns = read_deadline - now;
+            session.pending_cond.timedWait(&session.pending_mutex, wait_ns) catch |err| switch (err) {
+                error.Timeout => {},
+            };
+        }
+        if (pending.done) {
+            if (pending.response) |response| {
+                result_response = response;
+                pending.response = null;
+            } else if (pending.err) |err| {
+                result_err = err;
+            } else {
+                result_err = error.AmbiguousReply;
+            }
+        }
+        _ = session.pending.remove(id);
+        session.pending_cond.broadcast();
+        session.pending_mutex.unlock();
+        session.allocator.destroy(pending);
+
+        if (result_response) |response| {
+            if (generation_out) |out| out.* = generation;
+            return response;
+        }
+        return result_err orelse error.AmbiguousReply;
+    }
+
     /// Like callAbortWithDeadline, and on success writes the stream
     /// generation that delivered the reply to generation_out (when set).
     /// When expected_generation is set, the transaction refuses to write
@@ -549,6 +1013,13 @@ pub const HelperConnection = struct {
         generation_out: ?*u32,
         expected_generation: ?u32,
     ) ![]u8 {
+        if (self.retainMux()) |session| {
+            defer session.release();
+            if (expected_generation) |expected| {
+                if (session.generation != expected) return error.StaleHelperGeneration;
+            }
+            return self.callMux(session, request_json, timeout_secs, abort, abort_ctx, deadline_ns, generation_out);
+        }
         if (deadline_ns == 0) {
             self.mutex.lock();
         } else {
@@ -557,12 +1028,26 @@ pub const HelperConnection = struct {
                 std.Thread.sleep(2 * std.time.ns_per_ms);
             }
         }
-        defer self.mutex.unlock();
+        var legacy_locked = true;
+        defer if (legacy_locked) self.mutex.unlock();
 
         // The wait for ownership above may have taken long enough for this
         // call to be cancelled or its budget to expire: never send input
         // after that point.
         if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+
+        // A concurrent capability probe may have enabled mux while this
+        // caller waited for the legacy lock. Re-check under the lock so no
+        // request is ever sent legacy after the stream moved to the reader.
+        if (self.retainMux()) |session| {
+            self.mutex.unlock();
+            legacy_locked = false;
+            defer session.release();
+            if (expected_generation) |expected| {
+                if (session.generation != expected) return error.StaleHelperGeneration;
+            }
+            return self.callMux(session, request_json, timeout_secs, abort, abort_ctx, deadline_ns, generation_out);
+        }
 
         // Bind cancellation to this transaction: shutdownForCall reaches
         // this connection only while abort_ctx owns it and the stream is
@@ -623,6 +1108,15 @@ pub const HelperConnection = struct {
     /// Return the generation of the live authenticated stream, or null when
     /// there is no live stream (never connected, dropped, or EOF pending).
     pub fn liveStreamGeneration(self: *HelperConnection) ?u32 {
+        self.mux_mutex.lock();
+        if (self.mux) |session| {
+            const dead = session.dead.load(.acquire);
+            const generation = session.generation;
+            self.mux_mutex.unlock();
+            if (!dead) return generation;
+            return null;
+        }
+        self.mux_mutex.unlock();
         self.stream_mutex.lock();
         defer self.stream_mutex.unlock();
         const s = self.stream orelse return null;
@@ -1062,6 +1556,316 @@ test "helper readiness across expiry blocks delimiter after body sent" {
     agent.close();
     try std.testing.expectEqualStrings(request, agent.received[0..agent.received_len]);
     try std.testing.expect(!agent.saw_newline);
+}
+
+test "mux session dispatches concurrent requests and matches out-of-order responses" {
+    const allocator = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+
+    var stop = std.atomic.Value(bool).init(false);
+    const MuxAgent = struct {
+        listener: std.net.Server,
+        stop: *std.atomic.Value(bool),
+        accepted: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        lines: [2][512]u8 = .{ [_]u8{0} ** 512, [_]u8{0} ** 512 },
+        lens: [2]usize = .{ 0, 0 },
+
+        fn extractId(line: []const u8) ?u64 {
+            const marker = "\"id\":";
+            const pos = std.mem.indexOf(u8, line, marker) orelse return null;
+            var i = pos + marker.len;
+            const start = i;
+            var id: u64 = 0;
+            while (i < line.len and line[i] >= '0' and line[i] <= '9') : (i += 1) {
+                id = id * 10 + @as(u64, line[i] - '0');
+            }
+            if (i == start or i >= line.len or line[i] != ',') return null;
+            return id;
+        }
+
+        fn extractCommand(line: []const u8) ?[]const u8 {
+            const marker = "\"command\":\"";
+            const pos = std.mem.indexOf(u8, line, marker) orelse return null;
+            const start = pos + marker.len;
+            const end = std.mem.indexOfScalarPos(u8, line, start, '"') orelse return null;
+            return line[start..end];
+        }
+
+        fn run(self: *@This()) void {
+            var accepted: ?std.net.Stream = null;
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.listener.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch return;
+                if (rc == 0) continue;
+                const conn = self.listener.accept() catch return;
+                accepted = conn.stream;
+                self.accepted.store(true, .release);
+                break;
+            }
+            const s = accepted orelse return;
+            defer s.close();
+            var buf: [2048]u8 = undefined;
+            var plen: usize = 0;
+            var count: usize = 0;
+            while (!self.stop.load(.acquire) and count < 2) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = s.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch break;
+                if (rc == 0) continue;
+                const n = s.read(buf[plen..]) catch break;
+                if (n == 0) break;
+                plen += n;
+                var start: usize = 0;
+                var i: usize = 0;
+                while (i < plen) : (i += 1) {
+                    if (buf[i] != '\n') continue;
+                    const line = buf[start..i];
+                    if (count < 2 and line.len <= self.lines[0].len) {
+                        @memcpy(self.lines[count][0..line.len], line);
+                        self.lens[count] = line.len;
+                        count += 1;
+                    }
+                    start = i + 1;
+                }
+                if (start > 0) {
+                    std.mem.copyForwards(u8, buf[0 .. plen - start], buf[start..plen]);
+                    plen -= start;
+                }
+            }
+            if (count == 2) {
+                // Reply in reverse receive order.
+                var reply_a: [256]u8 = undefined;
+                var reply_b: [256]u8 = undefined;
+                const line1 = self.lines[1][0..self.lens[1]];
+                const line0 = self.lines[0][0..self.lens[0]];
+                if (extractId(line1)) |id1| {
+                    if (extractCommand(line1)) |cmd1| {
+                        const out = std.fmt.bufPrint(&reply_a, "{{\"id\":{d},\"status\":\"ok\",\"data\":{{\"which\":\"{s}\"}}}}\n", .{ id1, cmd1 }) catch return;
+                        s.writeAll(out) catch return;
+                    }
+                }
+                if (extractId(line0)) |id0| {
+                    if (extractCommand(line0)) |cmd0| {
+                        const out = std.fmt.bufPrint(&reply_b, "{{\"id\":{d},\"status\":\"ok\",\"data\":{{\"which\":\"{s}\"}}}}\n", .{ id0, cmd0 }) catch return;
+                        s.writeAll(out) catch return;
+                    }
+                }
+            }
+            while (!self.stop.load(.acquire)) std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+    };
+    var agent = MuxAgent{ .listener = listener, .stop = &stop };
+    const agent_thread = try std.Thread.spawn(.{}, MuxAgent.run, .{&agent});
+    defer {
+        stop.store(true, .release);
+        agent_thread.join();
+    }
+
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", listener.listen_address.getPort(), null);
+    defer conn.deinit();
+    _ = try conn.ensureConnected(null, null, 0);
+    const generation = conn.liveStreamGeneration() orelse return error.TestUnexpectedResult;
+    try conn.enableMux(generation);
+
+    const CallCtx = struct {
+        conn: *HelperConnection,
+        request: []const u8,
+        response: ?[]u8 = null,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            const deadline = monotonic.nowNs() + 5 * std.time.ns_per_s;
+            if (self.conn.callAbortWithDeadline(self.request, 5, null, null, deadline)) |resp| {
+                self.response = resp;
+            } else |err| {
+                self.err = err;
+            }
+        }
+    };
+    var first = CallCtx{ .conn = &conn, .request = "{\"command\":\"one\"}" };
+    var second = CallCtx{ .conn = &conn, .request = "{\"command\":\"two\"}" };
+    const t1 = try std.Thread.spawn(.{}, CallCtx.run, .{&first});
+    const t2 = try std.Thread.spawn(.{}, CallCtx.run, .{&second});
+    t1.join();
+    t2.join();
+
+    try std.testing.expect(first.err == null);
+    try std.testing.expect(second.err == null);
+    const resp1 = first.response orelse return error.TestUnexpectedResult;
+    defer allocator.free(resp1);
+    const resp2 = second.response orelse return error.TestUnexpectedResult;
+    defer allocator.free(resp2);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\",\"data\":{\"which\":\"one\"}}", resp1);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\",\"data\":{\"which\":\"two\"}}", resp2);
+    try std.testing.expect(agent.accepted.load(.acquire));
+    const id1 = MuxAgent.extractId(agent.lines[0][0..agent.lens[0]]) orelse return error.TestUnexpectedResult;
+    const id2 = MuxAgent.extractId(agent.lines[1][0..agent.lens[1]]) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(id1 > 0 and id2 > 0 and id1 != id2);
+}
+
+fn testMuxLineId(line: []const u8) ?u64 {
+    const parsed = muxLineId(line) orelse return null;
+    return parsed.id;
+}
+
+test "mux timeout retires only the slow pending request" {
+    const allocator = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+
+    var stop = std.atomic.Value(bool).init(false);
+    const TimeoutAgent = struct {
+        listener: std.net.Server,
+        stop: *std.atomic.Value(bool),
+        accepted: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        slow_received: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        lines: [3][512]u8 = .{ [_]u8{0} ** 512, [_]u8{0} ** 512, [_]u8{0} ** 512 },
+        lens: [3]usize = .{ 0, 0, 0 },
+
+        fn reply(stream: std.net.Stream, id: u64, payload: []const u8) void {
+            var out: [256]u8 = undefined;
+            const line = std.fmt.bufPrint(&out, "{{\"id\":{d},{s}\n", .{ id, payload[1..] }) catch return;
+            stream.writeAll(line) catch {};
+        }
+
+        fn run(self: *@This()) void {
+            var accepted_stream: ?std.net.Stream = null;
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.listener.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch return;
+                if (rc == 0) continue;
+                const conn = self.listener.accept() catch return;
+                accepted_stream = conn.stream;
+                _ = self.accepted.fetchAdd(1, .acq_rel);
+                break;
+            }
+            const s = accepted_stream orelse return;
+            defer s.close();
+            var buf: [2048]u8 = undefined;
+            var plen: usize = 0;
+            var count: usize = 0;
+            while (!self.stop.load(.acquire) and count < 3) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = s.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch break;
+                if (rc == 0) continue;
+                const n = s.read(buf[plen..]) catch break;
+                if (n == 0) break;
+                plen += n;
+                var start: usize = 0;
+                var i: usize = 0;
+                while (i < plen) : (i += 1) {
+                    if (buf[i] != '\n') continue;
+                    const line = buf[start..i];
+                    if (count < 3 and line.len <= self.lines[0].len) {
+                        @memcpy(self.lines[count][0..line.len], line);
+                        self.lens[count] = line.len;
+                        count += 1;
+                        if (count == 1) self.slow_received.store(true, .release);
+                        if (count == 2) {
+                            const line2 = self.lines[1][0..self.lens[1]];
+                            if (testMuxLineId(line2)) |id2|
+                                reply(s, id2, "{\"status\":\"ok\",\"data\":{\"which\":\"fast\"}}");
+                        } else if (count == 3) {
+                            const line1 = self.lines[0][0..self.lens[0]];
+                            const line3 = self.lines[2][0..self.lens[2]];
+                            if (testMuxLineId(line1)) |id1|
+                                reply(s, id1, "{\"status\":\"ok\",\"data\":{\"which\":\"stale\"}}");
+                            if (testMuxLineId(line3)) |id3|
+                                reply(s, id3, "{\"status\":\"ok\",\"data\":{\"which\":\"third\"}}");
+                        }
+                    }
+                    start = i + 1;
+                }
+                if (start > 0) {
+                    std.mem.copyForwards(u8, buf[0 .. plen - start], buf[start..plen]);
+                    plen -= start;
+                }
+            }
+            while (!self.stop.load(.acquire)) std.Thread.sleep(5 * std.time.ns_per_ms);
+        }
+    };
+    var agent = TimeoutAgent{ .listener = listener, .stop = &stop };
+    const agent_thread = try std.Thread.spawn(.{}, TimeoutAgent.run, .{&agent});
+    defer {
+        stop.store(true, .release);
+        agent_thread.join();
+    }
+
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", listener.listen_address.getPort(), null);
+    defer conn.deinit();
+    _ = try conn.ensureConnected(null, null, 0);
+    const generation = conn.liveStreamGeneration() orelse return error.TestUnexpectedResult;
+    try conn.enableMux(generation);
+
+    const SlowCtx = struct {
+        conn: *HelperConnection,
+        response: ?[]u8 = null,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            const deadline = monotonic.nowNs() + 250 * std.time.ns_per_ms;
+            if (self.conn.callAbortWithDeadline("{\"command\":\"slow\"}", 5, null, null, deadline)) |resp| {
+                self.response = resp;
+            } else |err| {
+                self.err = err;
+            }
+        }
+    };
+    var slow = SlowCtx{ .conn = &conn };
+    const slow_thread = try std.Thread.spawn(.{}, SlowCtx.run, .{&slow});
+    var slow_joined = false;
+    defer if (!slow_joined) slow_thread.join();
+
+    const wait_deadline = monotonic.nowNs() + 2 * std.time.ns_per_s;
+    while (!agent.slow_received.load(.acquire) and monotonic.nowNs() < wait_deadline) {
+        std.Thread.sleep(2 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(agent.slow_received.load(.acquire));
+
+    const fast = try conn.callAbortWithDeadline(
+        "{\"command\":\"fast\"}",
+        5,
+        null,
+        null,
+        monotonic.nowNs() + 5 * std.time.ns_per_s,
+    );
+    defer allocator.free(fast);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\",\"data\":{\"which\":\"fast\"}}", fast);
+
+    slow_thread.join();
+    slow_joined = true;
+    try std.testing.expect(slow.response == null);
+    try std.testing.expect(slow.err != null and slow.err.? == error.ReadTimeout);
+    try std.testing.expectEqual(@as(?u32, generation), conn.liveStreamGeneration());
+
+    const third = try conn.callAbortWithDeadline(
+        "{\"command\":\"third\"}",
+        5,
+        null,
+        null,
+        monotonic.nowNs() + 5 * std.time.ns_per_s,
+    );
+    defer allocator.free(third);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\",\"data\":{\"which\":\"third\"}}", third);
+    try std.testing.expectEqual(@as(u32, 1), agent.accepted.load(.acquire));
 }
 
 test "effective read timeout always applies the default" {

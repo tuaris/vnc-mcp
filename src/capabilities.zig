@@ -54,6 +54,14 @@ pub const Capabilities = struct {
         }
         return false;
     }
+
+    pub fn supportsFeature(self: *const Capabilities, name: []const u8) ?bool {
+        if (self.protocol < 2) return null;
+        for (self.features) |item| {
+            if (std.mem.eql(u8, item.string, name)) return true;
+        }
+        return false;
+    }
 };
 
 pub const ParsedCapabilities = struct {
@@ -505,6 +513,8 @@ test "valid protocol 2 response exposes parsed capability state" {
             try std.testing.expect(!info.supportsCommand("ocr_region").?);
             try std.testing.expect(info.supportsNative("screenshot").?);
             try std.testing.expect(!info.supportsNative("bogus").?);
+            try std.testing.expect(info.supportsFeature("command_families").?);
+            try std.testing.expect(!info.supportsFeature("request_ids").?);
             try std.testing.expectEqual(@as(i64, 3), info.session_id.?);
             try std.testing.expectEqualStrings("active", info.session_state.?);
             try std.testing.expect(info.session_interactive.?);
