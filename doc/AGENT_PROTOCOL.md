@@ -21,10 +21,17 @@ all supported commands with their request/response formats.
 - **Encoding:** UTF-8
 - **Connection model:** Persistent — multiple request/response pairs per
   connection. The MCP server reuses the connection across tool calls.
-- **Concurrency:** Requests are serialized by the MCP server (mutex).
-  The agent processes one request at a time per connection.
-- **Max request size:** 64 KB
-- **Max response size:** 2 MB (4 MB read limit on MCP server side)
+- **Concurrency:** Legacy connections (protocol 1 or protocol 2 without the
+  multiplexing features) serialize requests with a mutex and the agent
+  processes one request at a time per connection. Protocol 2 connections
+  whose validated capabilities advertise `request_ids` and
+  `concurrent_requests` multiplex up to 16 in-flight id-carrying requests on
+  one stream with out-of-order replies matched by id.
+- **Max request size:** 16 MiB per LF-delimited frame (WinMCP agent
+  `MAX_REQUEST_BYTES` limit, raw bytes including LF)
+- **Max response size:** 32 MiB accepted by the MCP server helper transport;
+  per-command advertised limits (for example `rdp_network_detail` `body_max`)
+  are lower
 
 ## Authentication
 
@@ -67,6 +74,82 @@ Every request is a JSON object with a `"command"` field:
 ```json
 {"command": "command_name", ...parameters}
 ```
+
+### Protocol 2 request ids and concurrent requests
+
+A protocol 2 agent advertises `request_ids` and `concurrent_requests` in the
+capabilities `features` array. The MCP server enables its multiplexed helper
+transport only after validating a protocol 2 capabilities response that
+contains both features on the live stream generation; other agents keep the
+legacy serialized transport with no `id` fields.
+
+```json
+{"id":7,"command":"cursor_position"}
+{"id":8,"command":"run_command","cmd":"dir"}
+```
+
+- A multiplexed request carries a positive signed 32-bit integer `"id"`
+  (`1..2147483647`) unique among in-flight requests on that connection; the
+  server issues ids incrementally and waits when 16 pending requests are
+  already in flight. An id is never reused on a multiplexed stream; when the
+  id space is exhausted the stream is retired and a reconnect renegotiates.
+- Requests with `"id"` execute concurrently and replies may arrive out of
+  order. Every reply, including errors, echoes the id as the first field:
+  `{"id":7,"status":"ok","data":{...}}`. The server strips the echoed id and
+  passes the remaining object to existing reply handling unchanged.
+- The echoed id/envelope is validated before resolving a pending slot: the id
+  must be a strict JSON positive integer with no leading zero, unique among
+  top-level fields, and the reply must contain a string `status` field.
+  Malformed ids (such as `01`), duplicate top-level `id` fields, malformed
+  JSON, or missing ids drop the multiplexed stream and fail pending requests
+  (a completed complete-line reply over the 32 MiB cap attributes
+  `ResponseTooLarge` to its parsed id when possible; other waiters fail
+  ambiguously).
+- Responses are written under a per-connection send lock so concurrent
+  frames never interleave. The owning call's cancellation and deadline remain
+  in force until the first byte is successfully written; a cancellation or
+  expiry while backpressured before that first byte returns without sending
+  anything. Once the first byte is written, completing the id
+  prefix/body/newline uses a fixed 30-second transport write budget
+  independent of that call's cancellation or deadline so a partial frame can
+  never be left on the shared stream; if the frame still cannot be completed,
+  the stream is retired. If the MCP call times out while such a started frame
+  is still being completed, MCP reports an unknown-delivery warning
+  immediately (the request may still reach the target; verify before
+  retrying) rather than discarding the worker outcome behind a generic
+  timeout. Response lines are scanned incrementally as bytes arrive so a
+  large fragmented reply is read in linear time, and the 32 MiB line cap
+  counts raw bytes before LF consistently whether the terminator is `\n` or
+  segmented `\r\n`. Consuming a large reply releases exceptional receive
+  buffer capacity back to a modest reusable size while preserving any small
+  trailing partial frame.
+- Per-request timeout or cancellation retires only that pending id after a
+  frame has been sent; other concurrent requests keep the shared socket. A
+  late reply for a retired id is discarded. The agent may still finish an
+  orphaned command because server-side command cancellation is not yet
+  implemented.
+- On any terminal reader failure (missing/malformed id, malformed envelope,
+  oversized line, read error/EOF) the socket is shut down immediately so the
+  peer observes EOF, pending waiters are woken, and the final descriptor close
+  remains reference-counted with the multiplex session.
+- Duplicate in-flight ids are rejected by the agent (closing the connection
+  after an error); excess in-flight requests, out-of-memory, worker budget,
+  and worker spawn failures return id-echoed errors.
+
+### Deferred protocol 2 work
+
+The following follow-ups are planned and intentionally not part of the
+current request-id/concurrency slice:
+
+- **Command cancellation:** add an agent-side cancel control referencing an
+  active request id (with cancellation points in long-running command
+  workers) and a client path that sends it when a tool call times out,
+  without shutting down the shared multiplexed stream. Until then timeout or
+  cancellation only stops waiting for a reply.
+- **Asynchronous notifications:** add a notification envelope that is not a
+  request reply (for example session/display change events) with a
+  connection/subscriber dispatch path that never consumes a pending request
+  id and remains ignored harmlessly by clients that do not opt in.
 
 ## Response Format
 
@@ -134,10 +217,13 @@ and remains eligible for RFB fallback where configured); ambiguous-delivery
 handling applies only after the target command itself may have been written.
 An invalid capability response is not cached: an ungated compatibility
 fallback may proceed only on the same stream generation that returned it,
-and a replacement stream must renegotiate first. A soft probe read timeout
-retires the stream and renegotiates on the next generation; if negotiation
-does not complete within the bounded attempts and original deadline, the
-target is reported unsent as a pre-send failure.
+and a replacement stream must renegotiate first. On a legacy connection a
+soft probe read timeout retires the stream and renegotiates on the next
+generation; on a multiplexed stream it retires only the pending probe id so
+other in-flight calls keep the shared socket, and the next call re-probes
+when the cache entry is missing or stale. If negotiation does not complete
+within the bounded attempts and original deadline, the target is reported
+unsent as a pre-send failure.
 
 ## Commands
 

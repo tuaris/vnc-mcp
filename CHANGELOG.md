@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **WinMCP protocol 2 request multiplexing** — when validated capabilities advertise both `request_ids` and `concurrent_requests`, the persistent helper connection enables a per-stream reader and dispatches concurrent tool calls with positive `id`s (bounded to 16 in flight, serialized writes, out-of-order response matching, strict echoed-id/envelope validation with duplicate-field rejection, echoed `id` stripped before existing tool processing). The call's cancellation/deadline remains effective through the first successful frame byte; after that a fixed 30-second transport write budget completes or retires the frame independently of the owning call so a cancelled writer cannot corrupt or tear down the shared stream. When a tool call times out while its mux frame write is still in progress, MCP reports the unknown-delivery warning immediately (verify before retrying) without waiting for the frame writer. The reader scans incoming bytes incrementally (linear time for fragmented large replies), releases exceptional high-water buffer capacity after a large reply while preserving a trailing partial frame, applies the 32 MiB cap consistently to raw bytes before LF including segmented CRLF, retires only the owning pending id on timeout/cancel, discards late replies for retired ids, shuts the peer socket down immediately on terminal reader failure with refcounted final close, and attributes `ResponseTooLarge` to the parsed id when possible. Ids are never reused within a stream. Protocol 1 and protocol 2 featureless agents keep the serialized no-id legacy path. Cancellation of the agent-side command and asynchronous notifications remain planned follow-ups (documented in `doc/AGENT_PROTOCOL.md`).
+
+### Tests
+- Scripted helper and MCP tests cover out-of-order protocol 2 multiplexing, legacy protocol 1/featureless v2 no-id fallback, timeout retirement keeping the shared stream usable while dropping stale replies, per-call cancellation isolation with a late stale response, deterministic cancellation before first-byte readiness and mid-frame cancellation between frame stages, MCP-level stalled mux frame timeout reporting unknown delivery immediately, terminal reader failure closing the peer socket, strict malformed/duplicate echoed-id rejection, segmented CRLF/exact-cap response framing, and linear scanning of fragmented large replies with receive-buffer high-water release.
+
 ## [0.15.0] - 2026-12-13
 
 ### Added

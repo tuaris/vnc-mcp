@@ -35,6 +35,13 @@ pub const CallCancel = struct {
     /// handshake (when there is no socket to shut down yet) can never
     /// connect, register and send input after its timeout result.
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set while a multiplexed request frame has written its first byte and
+    /// has not yet completed or failed; the worker must finish that frame
+    /// even after this call's cancellation.
+    frame_write_in_progress: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set once any multiplexed request frame has started writing; delivery
+    /// outcome is unknown if this call later times out.
+    delivery_started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Absolute monotonic tool-budget deadline in nanoseconds (0 = none).
     /// The server sets this before its hard timeout so multi-step input
     /// tools stop between steps and return a partial outcome instead of
@@ -234,6 +241,19 @@ fn recordCancelled(cancel: ?*CallCancel) bool {
 fn helperAbortCheck(ctx: ?*anyopaque) bool {
     _ = ctx;
     return callCancelled();
+}
+
+fn deliveryFrameStarted(ctx: ?*anyopaque) void {
+    const raw = ctx orelse return;
+    const cancel: *CallCancel = @ptrCast(@alignCast(raw));
+    cancel.delivery_started.store(true, .release);
+    cancel.frame_write_in_progress.store(true, .release);
+}
+
+fn deliveryFrameFinished(ctx: ?*anyopaque) void {
+    const raw = ctx orelse return;
+    const cancel: *CallCancel = @ptrCast(@alignCast(raw));
+    cancel.frame_write_in_progress.store(false, .release);
 }
 
 /// True when the given cancellation record tracks this client. The record
@@ -3536,6 +3556,7 @@ fn fetchCapabilitiesReply(
 
 fn storeCapabilitiesReply(
     h_pool: *HelperPool,
+    conn: *helper.HelperConnection,
     endpoint_id: []const u8,
     reply: []const u8,
     generation: u32,
@@ -3548,6 +3569,13 @@ fn storeCapabilitiesReply(
                 parsed.deinit();
                 return err;
             };
+            if (parsed_caps.info.supportsFeature("request_ids") == true and
+                parsed_caps.info.supportsFeature("concurrent_requests") == true)
+            {
+                conn.enableMux(generation) catch |err| {
+                    log.warn("failed to enable WinMCP request multiplexing for {s}: {}", .{ endpoint_id, err });
+                };
+            }
             return try h_pool.capabilities.put(endpoint_id, raw, parsed, parsed_caps.info, generation);
         },
         .unsupported => {
@@ -3624,14 +3652,14 @@ fn helperCapabilitiesForCall(
         if (err == error.CallCancelled) return err;
         if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
         if (err == error.ReadTimeout) {
-            log.warn("WinMCP capabilities probe timed out for {s}; re-probing next generation", .{ep.id});
+            log.warn("WinMCP capabilities probe timed out for {s}; re-probing", .{ep.id});
             return error.CapabilityProbeSoftTimeout;
         }
         return mapCapabilityProbeError(err);
     };
     defer h_pool.allocator.free(fetched.reply);
 
-    const stored = storeCapabilitiesReply(h_pool, ep.id, fetched.reply, fetched.generation) catch |err| {
+    const stored = storeCapabilitiesReply(h_pool, conn, ep.id, fetched.reply, fetched.generation) catch |err| {
         return mapCapabilityProbeError(err);
     };
     if (stored) |entry| {
@@ -3674,7 +3702,7 @@ fn helperCapabilitiesRawForCall(
         return err;
     };
     defer h_pool.allocator.free(fetched.reply);
-    const stored = storeCapabilitiesReply(h_pool, ep.id, fetched.reply, fetched.generation) catch |err| {
+    const stored = storeCapabilitiesReply(h_pool, conn, ep.id, fetched.reply, fetched.generation) catch |err| {
         if (tls_capability_memo) |memo| memo.stale = true;
         return err;
     };
@@ -3729,7 +3757,12 @@ fn helperRequestWithDeadline(
     // timeout shutdown is allowed to interrupt (see
     // HelperConnection.shutdownForCall).
     const owner: ?*anyopaque = if (tls_cancel) |c| @ptrCast(c) else null;
-    const reply = try conn.callAbortWithDeadlineGen(
+    const observer: ?helper.DeliveryObserver = if (owner) |o| .{
+        .ctx = o,
+        .frame_started = deliveryFrameStarted,
+        .frame_finished = deliveryFrameFinished,
+    } else null;
+    const reply = try conn.callAbortWithDeadlineGenObserved(
         request,
         timeout_secs,
         helperAbortCheck,
@@ -3737,6 +3770,7 @@ fn helperRequestWithDeadline(
         deadline_ns,
         generation_out,
         expected_generation,
+        observer,
     );
     defer conn.allocator.free(reply);
     return allocator.dupe(u8, reply);
@@ -6834,7 +6868,17 @@ const TestAgent = struct {
                         std.Thread.sleep(5 * std.time.ns_per_ms);
                     }
                 }
-                if (!withhold_reply) s.writeAll(resp) catch return;
+                if (!withhold_reply) {
+                    const rid = testRequestId(req);
+                    if (rid > 0 and resp.len > 0 and resp[0] == '{') {
+                        var id_prefix: [40]u8 = undefined;
+                        const prefix = std.fmt.bufPrint(&id_prefix, "{{\"id\":{d},", .{rid}) catch return;
+                        s.writeAll(prefix) catch return;
+                        s.writeAll(resp[1..]) catch return;
+                    } else {
+                        s.writeAll(resp) catch return;
+                    }
+                }
                 if (hasCommand(req, "capabilities") and self.close_after_capabilities_connection != 0 and
                     active_connection_index + 1 == self.close_after_capabilities_connection)
                 {
@@ -6846,6 +6890,184 @@ const TestAgent = struct {
                 line_start = i + 1;
             }
             if (active == null) continue;
+            if (line_start > 0) {
+                std.mem.copyForwards(u8, buf[0 .. plen - line_start], buf[line_start..plen]);
+                plen -= line_start;
+            }
+        }
+    }
+};
+
+/// Protocol 2 helper with request ids enabled. The out_of_order mode withholds
+/// two target replies and answers them in reverse order; cancel_isolate mode
+/// withholds cursor_position until a late screen_info turn to verify stale-id
+/// reply filtering on the shared stream.
+const MuxTestAgent = struct {
+    const Mode = enum { out_of_order, cancel_isolate };
+    const max_requests = 16;
+    const max_request_len = 512;
+
+    listener: std.net.Server,
+    capabilities: []const u8,
+    mode: Mode,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+    connection_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    target_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    request_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    requests: [max_requests][max_request_len]u8 = undefined,
+    request_lens: [max_requests]usize = [_]usize{0} ** max_requests,
+    held_id: u64 = 0,
+
+    fn start(self: *MuxTestAgent) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn close(self: *MuxTestAgent) void {
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.listener.deinit();
+    }
+
+    fn recordRequest(self: *MuxTestAgent, req: []const u8) void {
+        const idx = self.request_count.load(.monotonic);
+        if (idx < max_requests) {
+            const n = @min(req.len, max_request_len);
+            @memcpy(self.requests[idx][0..n], req[0..n]);
+            self.request_lens[idx] = n;
+        }
+        _ = self.request_count.fetchAdd(1, .release);
+    }
+
+    fn recordedRequest(self: *const MuxTestAgent, idx: usize) []const u8 {
+        if (idx >= self.request_count.load(.acquire) or idx >= max_requests) return "";
+        return self.requests[idx][0..self.request_lens[idx]];
+    }
+
+    fn requestCount(self: *const MuxTestAgent) usize {
+        return @intCast(self.request_count.load(.acquire));
+    }
+
+    fn writeReplyId(self: *MuxTestAgent, stream: std.net.Stream, id: u64, resp: []const u8) void {
+        _ = self;
+        if (id > 0 and resp.len > 0 and resp[0] == '{') {
+            var out: [512]u8 = undefined;
+            const line = std.fmt.bufPrint(&out, "{{\"id\":{d},{s}", .{ id, resp[1..] }) catch return;
+            stream.writeAll(line) catch {};
+        } else {
+            stream.writeAll(resp) catch {};
+        }
+    }
+
+    fn replyForCommand(self: *MuxTestAgent, stream: std.net.Stream, req: []const u8) void {
+        const id = testRequestId(req);
+        const payload = if (TestAgent.hasCommand(req, "cursor_position"))
+            "{\"status\":\"ok\",\"data\":{\"x\":12,\"y\":34}}\n"
+        else if (TestAgent.hasCommand(req, "window_list"))
+            "{\"status\":\"ok\",\"data\":{\"windows\":[{\"title\":\"Mux\"}]}}\n"
+        else if (TestAgent.hasCommand(req, "screen_info"))
+            "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":800,\"h\":600,\"primary\":true}],\"dpi\":100}}\n"
+        else
+            "{\"status\":\"ok\"}\n";
+        self.writeReplyId(stream, @intCast(id), payload);
+    }
+
+    fn handleLine(self: *MuxTestAgent, stream: std.net.Stream, line: []const u8) void {
+        self.recordRequest(line);
+        const id_i64 = testRequestId(line);
+        if (TestAgent.hasCommand(line, "capabilities")) {
+            self.writeReplyId(stream, if (id_i64 > 0) @intCast(id_i64) else 0, self.capabilities);
+            return;
+        }
+        _ = self.target_count.fetchAdd(1, .acq_rel);
+        switch (self.mode) {
+            .out_of_order => {
+                if (self.target_count.load(.acquire) < 2) return;
+                var first_req: ?[]const u8 = null;
+                var second_req: ?[]const u8 = null;
+                var idx: usize = 0;
+                while (idx < self.request_count.load(.acquire)) : (idx += 1) {
+                    const req = self.recordedRequest(idx);
+                    if (testRequestId(req) <= 0) continue;
+                    if (first_req == null) {
+                        first_req = req;
+                    } else if (second_req == null) {
+                        second_req = req;
+                        break;
+                    }
+                }
+                self.replyForCommand(stream, second_req orelse return);
+                self.replyForCommand(stream, first_req orelse return);
+            },
+            .cancel_isolate => {
+                if (TestAgent.hasCommand(line, "cursor_position")) {
+                    if (id_i64 > 0) self.held_id = @intCast(id_i64);
+                    return;
+                }
+                if (TestAgent.hasCommand(line, "window_list")) {
+                    self.writeReplyId(stream, @intCast(id_i64), "{\"status\":\"ok\",\"data\":{\"windows\":[{\"title\":\"B\"}]}}\n");
+                    return;
+                }
+                if (TestAgent.hasCommand(line, "screen_info")) {
+                    if (self.held_id != 0)
+                        self.writeReplyId(stream, self.held_id, "{\"status\":\"ok\",\"data\":{\"x\":1,\"y\":1}}\n");
+                    self.writeReplyId(stream, @intCast(id_i64), "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":800,\"h\":600,\"primary\":true}],\"dpi\":100}}\n");
+                    return;
+                }
+                self.writeReplyId(stream, @intCast(id_i64), "{\"status\":\"ok\"}\n");
+            },
+        }
+    }
+
+    fn run(self: *MuxTestAgent) void {
+        var active: ?std.net.Stream = null;
+        defer if (active) |s| s.close();
+        var buf: [8192]u8 = undefined;
+        var plen: usize = 0;
+        while (!self.stop.load(.acquire)) {
+            if (active == null) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.listener.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch break;
+                if (rc == 0) continue;
+                const accepted = self.listener.accept() catch break;
+                active = accepted.stream;
+                _ = self.connection_count.fetchAdd(1, .monotonic);
+                plen = 0;
+                continue;
+            }
+            const s = active.?;
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = s.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch break;
+            if (rc == 0) continue;
+            if (plen >= buf.len) break;
+            const n = s.read(buf[plen..]) catch {
+                s.close();
+                active = null;
+                plen = 0;
+                continue;
+            };
+            if (n == 0) {
+                s.close();
+                active = null;
+                plen = 0;
+                continue;
+            }
+            plen += n;
+            var line_start: usize = 0;
+            var i: usize = 0;
+            while (i < plen) : (i += 1) {
+                if (buf[i] != '\n') continue;
+                self.handleLine(s, buf[line_start..i]);
+                line_start = i + 1;
+            }
             if (line_start > 0) {
                 std.mem.copyForwards(u8, buf[0 .. plen - line_start], buf[line_start..plen]);
                 plen -= line_start;
@@ -8751,11 +8973,30 @@ fn testArgs(arena: std.mem.Allocator, json: []const u8) !?JsonValue {
     return try std.json.parseFromSliceLeaky(JsonValue, arena, json, .{});
 }
 
+fn testRequestId(req: []const u8) i64 {
+    const marker = "\"id\":";
+    const pos = std.mem.indexOf(u8, req, marker) orelse return 0;
+    var i = pos + marker.len;
+    var value: i64 = 0;
+    var digits: usize = 0;
+    while (i < req.len) : (i += 1) {
+        const ch = req[i];
+        if (ch < '0' or ch > '9') break;
+        value = value * 10 + (ch - '0');
+        digits += 1;
+        if (value > 2147483647) return 0;
+    }
+    if (digits == 0) return 0;
+    if (i < req.len and req[i] != ',' and req[i] != '}') return 0;
+    return value;
+}
+
 const TestV2CapsConfig = struct {
     version: []const u8 = "0.9.0",
     commands: []const u8,
     native: []const u8,
     families: []const u8,
+    features: []const u8 = "\"command_families\"",
     monitors: []const u8 = "[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true}]",
     locked: bool = false,
 };
@@ -8768,7 +9009,7 @@ fn testV2Caps(allocator: std.mem.Allocator, config: TestV2CapsConfig) ![]u8 {
             "\"image_path\":\"C:\\\\WinMCP\\\\winmcp.exe\"," ++
             "\"native\":[{s}],\"commands\":[{s}],\"protocol_min\":1," ++
             "\"auth_mode\":\"none\",\"auth_modes\":[\"none\",\"vnc-des\"]," ++
-            "\"features\":[\"command_families\"]," ++
+            "\"features\":[{s}]," ++
             "\"session\":{{\"id\":1,\"state\":\"active\",\"interactive\":true,\"locked\":\"{s}\"}}," ++
             "\"integrity\":\"medium\",\"monitors\":{s},\"monitors_complete\":true," ++
             "\"dpi\":96,\"dpi_known\":true," ++
@@ -8777,6 +9018,7 @@ fn testV2Caps(allocator: std.mem.Allocator, config: TestV2CapsConfig) ![]u8 {
             config.version,
             config.native,
             config.commands,
+            config.features,
             if (config.locked) "locked" else "unlocked",
             config.monitors,
             config.families,
@@ -9093,6 +9335,284 @@ test "native capability gating skips unsupported cursor composition" {
     try std.testing.expectEqual(@as(u32, 1), agent.screenshot_cursor_count.load(.acquire));
     try std.testing.expectEqual(@as(i32, 0), agent.screenshot_cursor_modes[0]);
     try std.testing.expect(agent.findRequest("\"cursor\":1") == null);
+}
+
+fn testLegacyNoIdCase(allocator: std.mem.Allocator, caps_resp: []const u8) !void {
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = caps_resp,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const reply = try callHelperWithDeadline(
+        allocator,
+        null,
+        "cursor_position",
+        null,
+        5,
+        monotonic.nowNs() + 5 * std.time.ns_per_s,
+    );
+    defer allocator.free(reply);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\",\"data\":{\"x\":0,\"y\":0}}", reply);
+    try std.testing.expectEqual(@as(u32, 1), agent.capabilities_calls.load(.acquire));
+
+    var had_id = false;
+    var saw_cursor = false;
+    var idx: usize = 0;
+    while (idx < agent.requestCount()) : (idx += 1) {
+        const req = agent.recordedRequest(idx);
+        if (std.mem.indexOf(u8, req, "\"id\":") != null) had_id = true;
+        if (std.mem.eql(u8, req, "{\"command\":\"cursor_position\"}")) saw_cursor = true;
+    }
+    try std.testing.expect(!had_id);
+    try std.testing.expect(saw_cursor);
+}
+
+test "v1 and featureless protocol 2 keep serialized no-id transport" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    try testLegacyNoIdCase(allocator, "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1}}\n");
+    const caps_v2 = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"cursor_position\"",
+        .native = "",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"cursor_position\"]",
+    });
+    defer allocator.free(caps_v2);
+    try testLegacyNoIdCase(allocator, caps_v2);
+}
+
+fn testMuxCaps(allocator: std.mem.Allocator) ![]u8 {
+    return testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"cursor_position\",\"window_list\",\"screen_info\"",
+        .native = "",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"cursor_position\",\"screen_info\"],\"window\":[\"window_list\"]",
+        .features = "\"command_families\",\"session_state\",\"monitor_layout\",\"request_ids\",\"concurrent_requests\"",
+    });
+}
+
+const MuxCallResult = struct {
+    response: ?[]u8 = null,
+    err: ?anyerror = null,
+};
+
+test "protocol 2 multiplexes concurrent helper calls out of order" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps_v2 = try testMuxCaps(allocator);
+    defer allocator.free(caps_v2);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = MuxTestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities = caps_v2,
+        .mode = .out_of_order,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const CallWorker = struct {
+        allocator: std.mem.Allocator,
+        command: []const u8,
+        result: MuxCallResult = .{},
+
+        fn run(self: *@This()) void {
+            beginCallTracking(null);
+            defer beginCallTracking(null);
+            const deadline = monotonic.nowNs() + 5 * std.time.ns_per_s;
+            if (callHelperWithDeadline(self.allocator, null, self.command, null, 5, deadline)) |resp| {
+                self.result.response = resp;
+            } else |err| {
+                self.result.err = err;
+            }
+        }
+    };
+    var cursor = CallWorker{ .allocator = allocator, .command = "cursor_position" };
+    var windows = CallWorker{ .allocator = allocator, .command = "window_list" };
+    const tc = try std.Thread.spawn(.{}, CallWorker.run, .{&cursor});
+    var cursor_joined = false;
+    defer if (!cursor_joined) tc.join();
+    const tw = try std.Thread.spawn(.{}, CallWorker.run, .{&windows});
+    var windows_joined = false;
+    defer if (!windows_joined) tw.join();
+
+    tc.join();
+    cursor_joined = true;
+    tw.join();
+    windows_joined = true;
+
+    try std.testing.expect(cursor.result.err == null);
+    try std.testing.expect(windows.result.err == null);
+    const cursor_resp = cursor.result.response orelse return error.TestUnexpectedResult;
+    defer allocator.free(cursor_resp);
+    const windows_resp = windows.result.response orelse return error.TestUnexpectedResult;
+    defer allocator.free(windows_resp);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\",\"data\":{\"x\":12,\"y\":34}}", cursor_resp);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\",\"data\":{\"windows\":[{\"title\":\"Mux\"}]}}", windows_resp);
+    try std.testing.expectEqual(@as(u32, 1), agent.connection_count.load(.acquire));
+
+    try std.testing.expectEqual(@as(usize, 3), agent.requestCount());
+    const probe_req = agent.recordedRequest(0);
+    try std.testing.expect(std.mem.indexOf(u8, probe_req, "\"command\":\"capabilities\",\"protocol\":2") != null);
+    try std.testing.expectEqual(@as(i64, 0), testRequestId(probe_req));
+    const id1 = testRequestId(agent.recordedRequest(1));
+    const id2 = testRequestId(agent.recordedRequest(2));
+    try std.testing.expect(id1 > 0 and id2 > 0 and id1 != id2);
+}
+
+test "protocol 2 cancellation retires only the cancelled pending request" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps_v2 = try testMuxCaps(allocator);
+    defer allocator.free(caps_v2);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = MuxTestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities = caps_v2,
+        .mode = .cancel_isolate,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var cancel_a = CallCancel{};
+    defer cancel_a.deinit();
+    var cancel_b = CallCancel{};
+    defer cancel_b.deinit();
+    cancel_a.deadline_ns = monotonic.nowNs() + 5 * std.time.ns_per_s;
+    cancel_b.deadline_ns = monotonic.nowNs() + 5 * std.time.ns_per_s;
+
+    const CancelWorker = struct {
+        allocator: std.mem.Allocator,
+        cancel: *CallCancel,
+        command: []const u8,
+        result: MuxCallResult = .{},
+
+        fn run(self: *@This()) void {
+            beginCallTracking(self.cancel);
+            defer beginCallTracking(null);
+            const deadline = self.cancel.deadline_ns;
+            if (callHelperWithDeadline(self.allocator, null, self.command, null, 5, deadline)) |resp| {
+                self.result.response = resp;
+            } else |err| {
+                self.result.err = err;
+            }
+        }
+    };
+    var a = CancelWorker{ .allocator = allocator, .cancel = &cancel_a, .command = "cursor_position" };
+    var b = CancelWorker{ .allocator = allocator, .cancel = &cancel_b, .command = "window_list" };
+    const ta = try std.Thread.spawn(.{}, CancelWorker.run, .{&a});
+    var a_joined = false;
+    defer if (!a_joined) ta.join();
+    const tb = try std.Thread.spawn(.{}, CancelWorker.run, .{&b});
+    var b_joined = false;
+    defer if (!b_joined) tb.join();
+
+    const wait_deadline = monotonic.nowNs() + 5 * std.time.ns_per_s;
+    while (agent.target_count.load(.acquire) < 2 and monotonic.nowNs() < wait_deadline) {
+        std.Thread.sleep(2 * std.time.ns_per_ms);
+    }
+
+    tb.join();
+    b_joined = true;
+    cancel_a.shutdownAll();
+    ta.join();
+    a_joined = true;
+
+    try std.testing.expect(b.result.err == null);
+    const b_resp = b.result.response orelse return error.TestUnexpectedResult;
+    defer allocator.free(b_resp);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\",\"data\":{\"windows\":[{\"title\":\"B\"}]}}", b_resp);
+    try std.testing.expect(a.result.response == null);
+    try std.testing.expect(a.result.err != null and a.result.err.? == error.AmbiguousReply);
+
+    beginCallTracking(null);
+    const third = try callHelperWithDeadline(
+        allocator,
+        null,
+        "screen_info",
+        null,
+        5,
+        monotonic.nowNs() + 5 * std.time.ns_per_s,
+    );
+    defer allocator.free(third);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":800,\"h\":600,\"primary\":true}],\"dpi\":100}}", third);
+    try std.testing.expectEqual(@as(u32, 1), agent.connection_count.load(.acquire));
+
+    try std.testing.expectEqual(@as(usize, 4), agent.requestCount());
+    const probe_req = agent.recordedRequest(0);
+    try std.testing.expectEqual(@as(i64, 0), testRequestId(probe_req));
+    const seen_ids = [_]i64{ testRequestId(agent.recordedRequest(1)), testRequestId(agent.recordedRequest(2)), testRequestId(agent.recordedRequest(3)) };
+    try std.testing.expect(seen_ids[0] > 0 and seen_ids[1] > 0 and seen_ids[2] > 0);
+    try std.testing.expect(seen_ids[0] != seen_ids[1] and seen_ids[0] != seen_ids[2] and seen_ids[1] != seen_ids[2]);
 }
 
 test "legacy capability probe unsupported is cached and does not gate" {
