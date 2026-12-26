@@ -51,7 +51,8 @@ Conformance contract (enforced by `src/conformance.zig` tests in VncMcp):
 - Resource flags mirror the advertised features (`stable_window_ids` from
   `window_identity_v1`; `ui_snapshot` from `ui_snapshot_v1`;
   `window_capture` from `window_capture`; `subscriptions` from
-  `notifications`), and browser flags mirror advertised commands
+  `notifications`; `cancel` advertises one-way request cancellation frames
+  without changing resource flags), and browser flags mirror advertised commands
   (`browser.marionette` from any `browser_*` command, `browser.devtools`
   from any `rdp_*` command). Every modern command appears in exactly one
   `command_families` entry. Legacy endpoints advertise no protocol 2

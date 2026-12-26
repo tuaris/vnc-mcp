@@ -5766,7 +5766,8 @@ fn storeCapabilitiesReply(
             if (parsed_caps.info.supportsFeature("request_ids") == true and
                 parsed_caps.info.supportsFeature("concurrent_requests") == true)
             {
-                conn.enableMux(generation) catch |err| {
+                const supports_cancel = parsed_caps.info.supportsFeature("cancel") == true;
+                conn.enableMuxWithCancel(generation, supports_cancel) catch |err| {
                     log.warn("failed to enable WinMCP request multiplexing for {s}: {}", .{ endpoint_id, err });
                 };
             }
@@ -9164,6 +9165,8 @@ const MuxTestAgent = struct {
     request_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     requests: [max_requests][max_request_len]u8 = undefined,
     request_lens: [max_requests]usize = [_]usize{0} ** max_requests,
+    cancel_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    cancel_ids: [4]u64 = [_]u64{0} ** 4,
     held_id: u64 = 0,
 
     fn start(self: *MuxTestAgent) !void {
@@ -9219,7 +9222,26 @@ const MuxTestAgent = struct {
         self.writeReplyId(stream, @intCast(id), payload);
     }
 
+    fn parseCancelId(line: []const u8) ?u64 {
+        const prefix = "{\"cancel\":";
+        if (!std.mem.startsWith(u8, line, prefix)) return null;
+        var i = prefix.len;
+        var id: u64 = 0;
+        var digits: usize = 0;
+        while (i < line.len and line[i] >= '0' and line[i] <= '9') : (i += 1) {
+            id = id * 10 + (line[i] - '0');
+            digits += 1;
+        }
+        if (digits == 0 or i >= line.len or line[i] != '}' or i + 1 != line.len) return null;
+        return id;
+    }
+
     fn handleLine(self: *MuxTestAgent, stream: std.net.Stream, line: []const u8) void {
+        if (parseCancelId(line)) |cancel_id| {
+            const idx = self.cancel_count.fetchAdd(1, .acq_rel);
+            if (idx < self.cancel_ids.len) self.cancel_ids[idx] = cancel_id;
+            return;
+        }
         self.recordRequest(line);
         const id_i64 = testRequestId(line);
         if (TestAgent.hasCommand(line, "capabilities")) {
@@ -11722,7 +11744,7 @@ fn testMuxCaps(allocator: std.mem.Allocator) ![]u8 {
         .commands = "\"capabilities\",\"cursor_position\",\"window_list\",\"screen_info\"",
         .native = "",
         .families = "\"capability\":[\"capabilities\"],\"screen\":[\"cursor_position\",\"screen_info\"],\"window\":[\"window_list\"]",
-        .features = "\"command_families\",\"session_state\",\"monitor_layout\",\"request_ids\",\"concurrent_requests\"",
+        .features = "\"command_families\",\"session_state\",\"monitor_layout\",\"request_ids\",\"concurrent_requests\",\"cancel\"",
     });
 }
 
@@ -11924,6 +11946,11 @@ test "protocol 2 cancellation retires only the cancelled pending request" {
     const seen_ids = [_]i64{ testRequestId(agent.recordedRequest(1)), testRequestId(agent.recordedRequest(2)), testRequestId(agent.recordedRequest(3)) };
     try std.testing.expect(seen_ids[0] > 0 and seen_ids[1] > 0 and seen_ids[2] > 0);
     try std.testing.expect(seen_ids[0] != seen_ids[1] and seen_ids[0] != seen_ids[2] and seen_ids[1] != seen_ids[2]);
+    const cancel_deadline = monotonic.nowNs() + 2 * std.time.ns_per_s;
+    while (agent.cancel_count.load(.acquire) == 0 and monotonic.nowNs() < cancel_deadline)
+        std.Thread.sleep(2 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u32, 1), agent.cancel_count.load(.acquire));
+    try std.testing.expectEqual(@as(u64, @intCast(seen_ids[0])), agent.cancel_ids[0]);
 }
 
 test "legacy capability probe unsupported is cached and does not gate" {
