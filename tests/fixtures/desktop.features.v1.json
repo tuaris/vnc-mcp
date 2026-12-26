@@ -25,6 +25,7 @@
       "monitor_layout",
       "request_ids",
       "concurrent_requests",
+      "cancel",
       "window_identity_v1",
       "window_capture",
       "ui_snapshot_v1",
