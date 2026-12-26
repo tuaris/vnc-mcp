@@ -8,6 +8,7 @@ const registry_mod = @import("../registry.zig");
 const image = @import("../image.zig");
 const helper = @import("../helper.zig");
 const capabilities_mod = @import("../capabilities.zig");
+const subscriptions_mod = @import("../subscriptions.zig");
 const cal = @import("../calibration.zig");
 
 const log = std.log.scoped(.tools);
@@ -677,6 +678,8 @@ pub const HelperPool = struct {
         const conn = try self.allocator.create(helper.HelperConnection);
         errdefer self.allocator.destroy(conn);
         conn.* = try helper.HelperConnection.init(self.allocator, ep.host, ep.helper_port, password);
+        errdefer conn.deinit();
+        conn.endpoint_id = try self.allocator.dupe(u8, ep.id);
         try self.entries.put(ep.id, conn);
         return conn;
     }
@@ -1831,7 +1834,9 @@ fn featuresResource(
     try out.appendSlice(allocator, "},\"subscriptions\":");
     try out.appendSlice(allocator, if (notifications) "true" else "false");
     try out.appendSlice(allocator, ",\"subscription_events\":");
-    const notification_events: ?JsonValue = if (caps_data) |data|
+    const notification_events: ?JsonValue = if (legacy)
+        null
+    else if (caps_data) |data|
         (if (data.object.get("notifications")) |n|
             (if (n == .object) n.object.get("events") else null)
         else
@@ -3138,6 +3143,257 @@ pub fn readResource(allocator: std.mem.Allocator, uri: []const u8) !ResourceCont
     const ep = reg.getById(id) orelse return error.ResourceNotFound;
     const tail = if (slash) |p| rest[p..] else "";
     return readDesktopResource(allocator, ep, tail);
+}
+
+pub const SubscriptionTarget = struct {
+    endpoint_id: []const u8,
+    kind: subscriptions_mod.Kind,
+    /// Owned by the caller when non-null.
+    window_id: ?[]u8,
+};
+
+fn rejectSubscriptionQuery(raw_query: ?[]const u8) !void {
+    if (raw_query != null) return error.ResourceInvalidArgument;
+}
+
+fn validateSubscriptionTreeQuery(allocator: std.mem.Allocator, raw_query: ?[]const u8) !void {
+    const q = raw_query orelse return;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    _ = parseQueryString(arena.allocator(), q) catch return error.ResourceInvalidArgument;
+}
+
+fn decodeSubscriptionSegment(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    if (raw.len == 0 or std.mem.indexOfScalar(u8, raw, '/') != null)
+        return error.ResourceNotFound;
+    const decoded = percentDecodeEndpointId(allocator, raw) catch return error.ResourceNotFound;
+    if (decoded.len == 0) {
+        allocator.free(decoded);
+        return error.ResourceNotFound;
+    }
+    return decoded;
+}
+
+/// Parse and validate a resource URI as a subscription target. Returns the
+/// endpoint id (borrowed from the registry), resource kind and optionally an
+/// owned decoded window id. Unsupported subscription targets map to
+/// ResourceUnsupported so a subscriptions/listen acknowledgement can omit
+/// them without failing the whole stream.
+pub fn parseSubscriptionUri(allocator: std.mem.Allocator, uri: []const u8) !SubscriptionTarget {
+    const reg = global_registry orelse return error.ResourceUnavailable;
+    if (std.mem.startsWith(u8, uri, "vnc://screenshot")) {
+        const prefix = "vnc://screenshot";
+        if (uri.len > prefix.len and uri[prefix.len] != '/')
+            return error.ResourceNotFound;
+        var endpoint_id: ?[]u8 = null;
+        if (uri.len > prefix.len) {
+            const encoded = uri[prefix.len + 1 ..];
+            if (encoded.len == 0 or std.mem.indexOfScalar(u8, encoded, '/') != null)
+                return error.ResourceNotFound;
+            endpoint_id = percentDecodeEndpointId(allocator, encoded) catch return error.ResourceNotFound;
+        }
+        defer if (endpoint_id) |id| allocator.free(id);
+        const ep = if (endpoint_id) |id|
+            (reg.getById(id) orelse return error.ResourceNotFound)
+        else
+            (reg.getDefault() orelse return error.ResourceUnavailable);
+        if (!ep.winmcpEnabled()) return error.ResourceUnsupported;
+        return .{ .endpoint_id = ep.id, .kind = .screenshot, .window_id = null };
+    }
+    if (!std.mem.startsWith(u8, uri, "desktop://")) return error.ResourceNotFound;
+    const rest = uri["desktop://".len..];
+    const slash = std.mem.indexOfScalar(u8, rest, '/');
+    const encoded_id = if (slash) |p| rest[0..p] else rest;
+    if (encoded_id.len == 0) return error.ResourceNotFound;
+    const id = percentDecodeEndpointId(allocator, encoded_id) catch return error.ResourceNotFound;
+    defer allocator.free(id);
+    const ep = reg.getById(id) orelse return error.ResourceNotFound;
+    if (!ep.winmcpEnabled()) return error.ResourceUnsupported;
+    const tail0 = if (slash) |p| rest[p..] else "";
+    if (tail0.len == 0) return error.ResourceUnsupported;
+    const qmark = std.mem.indexOfScalar(u8, tail0, '?');
+    const path = if (qmark) |q| tail0[0..q] else tail0;
+    const raw_query: ?[]const u8 = if (qmark) |q| tail0[q + 1 ..] else null;
+
+    if (std.mem.eql(u8, path, "/features")) {
+        try rejectSubscriptionQuery(raw_query);
+        return .{ .endpoint_id = ep.id, .kind = .features, .window_id = null };
+    }
+    if (std.mem.eql(u8, path, "/windows")) {
+        try rejectSubscriptionQuery(raw_query);
+        return .{ .endpoint_id = ep.id, .kind = .windows, .window_id = null };
+    }
+    if (std.mem.eql(u8, path, "/clipboard")) {
+        try rejectSubscriptionQuery(raw_query);
+        return .{ .endpoint_id = ep.id, .kind = .clipboard, .window_id = null };
+    }
+    if (std.mem.eql(u8, path, "/screenshot")) {
+        try rejectSubscriptionQuery(raw_query);
+        return .{ .endpoint_id = ep.id, .kind = .screenshot, .window_id = null };
+    }
+    if (std.mem.eql(u8, path, "/ui-tree")) {
+        try validateSubscriptionTreeQuery(allocator, raw_query);
+        return .{ .endpoint_id = ep.id, .kind = .ui_tree, .window_id = null };
+    }
+    if (std.mem.startsWith(u8, path, "/windows/")) {
+        const restp = path["/windows/".len..];
+        const ui_marker = "/ui-tree";
+        if (std.mem.indexOf(u8, restp, ui_marker)) |marker_pos| {
+            const raw_id = restp[0..marker_pos];
+            if (raw_id.len == 0 or std.mem.indexOfScalar(u8, raw_id, '/') != null)
+                return error.ResourceNotFound;
+            const after = restp[marker_pos + ui_marker.len ..];
+            if (after.len > 0) {
+                if (after[0] != '/' or after.len == 1) return error.ResourceNotFound;
+                if (std.mem.indexOfScalar(u8, after[1..], '/') != null)
+                    return error.ResourceNotFound;
+                const node_id = try decodeSubscriptionSegment(allocator, after[1..]);
+                allocator.free(node_id);
+            }
+            try validateSubscriptionTreeQuery(allocator, raw_query);
+            const window_id = try decodeSubscriptionSegment(allocator, raw_id);
+            return .{ .endpoint_id = ep.id, .kind = .window_ui_tree, .window_id = window_id };
+        }
+        const screenshot_suffix = "/screenshot";
+        if (std.mem.endsWith(u8, restp, screenshot_suffix)) {
+            try rejectSubscriptionQuery(raw_query);
+            const raw_id = restp[0 .. restp.len - screenshot_suffix.len];
+            const window_id = try decodeSubscriptionSegment(allocator, raw_id);
+            return .{ .endpoint_id = ep.id, .kind = .window_screenshot, .window_id = window_id };
+        }
+        if (restp.len == 0 or std.mem.indexOfScalar(u8, restp, '/') != null)
+            return error.ResourceNotFound;
+        try rejectSubscriptionQuery(raw_query);
+        const window_id = try decodeSubscriptionSegment(allocator, restp);
+        return .{ .endpoint_id = ep.id, .kind = .window, .window_id = window_id };
+    }
+    if (std.mem.startsWith(u8, path, "/monitor/")) {
+        try rejectSubscriptionQuery(raw_query);
+        const restm = path["/monitor/".len..];
+        const suffix = "/screenshot";
+        if (!std.mem.endsWith(u8, restm, suffix)) return error.ResourceNotFound;
+        const label = restm[0 .. restm.len - suffix.len];
+        if (label.len == 0 or label.len > 4) return error.ResourceNotFound;
+        for (label) |ch| {
+            if (ch < '0' or ch > '9') return error.ResourceNotFound;
+        }
+        _ = std.fmt.parseInt(u32, label, 10) catch return error.ResourceNotFound;
+        return .{ .endpoint_id = ep.id, .kind = .monitor_screenshot, .window_id = null };
+    }
+    if (std.mem.eql(u8, path, "/browser") or std.mem.startsWith(u8, path, "/browser/"))
+        return error.ResourceUnsupported;
+    return error.ResourceNotFound;
+}
+
+pub const NotificationSupport = struct {
+    supported: bool = false,
+    events_mask: u8 = 0,
+};
+
+pub fn anyWinMCPEndpointConfigured() bool {
+    const reg = global_registry orelse return false;
+    for (reg.endpoints) |ep| {
+        if (ep.winmcpEnabled()) return true;
+    }
+    return false;
+}
+
+/// Probe fresh protocol 2 capabilities for an endpoint and return whether it
+/// advertises the notifications feature and which event kinds it supports.
+pub fn probeEndpointNotificationSupport(
+    allocator: std.mem.Allocator,
+    endpoint_id: []const u8,
+    deadline: u64,
+) !NotificationSupport {
+    const reg = global_registry orelse return error.ResourceUnavailable;
+    const ep = reg.getById(endpoint_id) orelse return error.ResourceNotFound;
+    if (!ep.winmcpEnabled()) return error.ResourceUnsupported;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const args = try endpointArguments(aa, ep.id);
+    const timeout = helperTimeoutForDeadline(deadline) orelse return error.ResourceUnavailable;
+    const response = callHelperWithDeadline(aa, args, "capabilities", "\"protocol\":2", timeout, deadline) catch |err| {
+        if (err == error.AgentCommandUnsupported) return .{};
+        return err;
+    };
+    const parsed = std.json.parseFromSlice(JsonValue, aa, response, .{ .ignore_unknown_fields = true }) catch
+        return error.ResourceUnavailable;
+    if (capabilities_mod.validateBoundedRoot(parsed.value, response.len) == null)
+        return .{};
+    if (parsed.value != .object) return .{};
+    const data_val = parsed.value.object.get("data") orelse return .{};
+    if (data_val != .object) return .{};
+    const data = data_val.object;
+    const protocol_val = data.get("protocol") orelse return .{};
+    if (protocol_val != .integer or protocol_val.integer != 2) return .{};
+    if (!jsonArrayContains(data.get("features"), "notifications")) return .{};
+    if (!jsonArrayContains(data.get("features"), "request_ids") or
+        !jsonArrayContains(data.get("features"), "concurrent_requests"))
+        return .{};
+    var support = NotificationSupport{ .supported = true };
+    if (data.get("notifications")) |n| {
+        if (n == .object) {
+            if (n.object.get("events")) |ev| {
+                if (ev == .array and ev.array.items.len <= 32) {
+                    for (ev.array.items) |item| {
+                        if (item != .string) continue;
+                        if (subscriptions_mod.eventKindFromName(item.string)) |kind| {
+                            support.events_mask |= subscriptions_mod.eventMask(kind);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return support;
+}
+
+/// Update the WinMCP agent's connection subscription mask for one endpoint.
+/// Mask 0 clears all event kinds on that connection.
+pub fn syncEndpointEventSubscription(
+    allocator: std.mem.Allocator,
+    endpoint_id: []const u8,
+    mask: u8,
+    deadline: u64,
+) !void {
+    const reg = global_registry orelse return error.ResourceUnavailable;
+    const ep = reg.getById(endpoint_id) orelse return error.ResourceNotFound;
+    if (!ep.winmcpEnabled()) return error.ResourceUnsupported;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var params: std.ArrayList(u8) = .empty;
+    try params.appendSlice(aa, "\"events\":[");
+    const defs = [_]struct { bit: u8, name: []const u8 }{
+        .{ .bit = subscriptions_mod.event_windows_changed, .name = "windows_changed" },
+        .{ .bit = subscriptions_mod.event_clipboard_changed, .name = "clipboard_changed" },
+        .{ .bit = subscriptions_mod.event_display_changed, .name = "display_changed" },
+        .{ .bit = subscriptions_mod.event_session_changed, .name = "session_changed" },
+        .{ .bit = subscriptions_mod.event_ui_changed, .name = "ui_changed" },
+    };
+    var first = true;
+    for (defs) |def| {
+        if ((mask & def.bit) == 0) continue;
+        if (!first) try params.append(aa, ',');
+        first = false;
+        try params.append(aa, '"');
+        try params.appendSlice(aa, def.name);
+        try params.append(aa, '"');
+    }
+    try params.append(aa, ']');
+    const args = try endpointArguments(aa, ep.id);
+    const timeout = helperTimeoutForDeadline(deadline) orelse return error.ResourceUnavailable;
+    const response = callHelperWithDeadline(aa, args, "subscribe_events", params.items, timeout, deadline) catch |err| {
+        if (err == error.AgentCommandUnsupported or err == error.AgentFeatureUnsupported)
+            return error.ResourceUnsupported;
+        return err;
+    };
+    const parsed = std.json.parseFromSlice(JsonValue, aa, response, .{ .ignore_unknown_fields = true }) catch
+        return error.ResourceUnavailable;
+    if (parsed.value != .object) return error.ResourceUnavailable;
+    if (helperClassifyParsedReply(parsed.value.object, "subscribe_events") != .ok)
+        return error.ResourceUnavailable;
 }
 
 /// MCP tool content response helpers
@@ -13897,6 +14153,122 @@ test "resource templates gate agent-only views by configured protocols" {
     try std.testing.expect(!templateHasUri(templates, "desktop://{endpoint}/ui-tree"));
     try std.testing.expect(!templateHasUri(templates, "desktop://{endpoint}/monitor/{n}/screenshot"));
     try std.testing.expect(!templateHasUri(templates, "desktop://{endpoint}/browser/marionette"));
+}
+
+test "subscription URI parser validates targets and endpoint protocols" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg =
+        \\{"endpoints":[
+        \\ {"id":"agent","host":"127.0.0.1","default":true,"protocols":{"winmcp":{"port":9800}}},
+        \\ {"id":"vnc","host":"127.0.0.1","protocols":{"vnc":{"port":5900}}}
+        \\]}
+    ;
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    const cases = [_]struct {
+        uri: []const u8,
+        kind: subscriptions_mod.Kind,
+        window_id: ?[]const u8,
+    }{
+        .{ .uri = "desktop://agent/features", .kind = .features, .window_id = null },
+        .{ .uri = "desktop://agent/windows", .kind = .windows, .window_id = null },
+        .{ .uri = "desktop://agent/windows/w-0123456789abcdef", .kind = .window, .window_id = "w-0123456789abcdef" },
+        .{ .uri = "desktop://agent/windows/w-0123456789abcdef/screenshot", .kind = .window_screenshot, .window_id = "w-0123456789abcdef" },
+        .{ .uri = "desktop://agent/windows/w-0123456789abcdef/ui-tree?depth=2&include=actions", .kind = .window_ui_tree, .window_id = "w-0123456789abcdef" },
+        .{ .uri = "desktop://agent/windows/w-0123456789abcdef/ui-tree/n-0123456789abcdef", .kind = .window_ui_tree, .window_id = "w-0123456789abcdef" },
+        .{ .uri = "desktop://agent/ui-tree?limit=10", .kind = .ui_tree, .window_id = null },
+        .{ .uri = "desktop://agent/clipboard", .kind = .clipboard, .window_id = null },
+        .{ .uri = "desktop://agent/screenshot", .kind = .screenshot, .window_id = null },
+        .{ .uri = "desktop://agent/monitor/0/screenshot", .kind = .monitor_screenshot, .window_id = null },
+        .{ .uri = "vnc://screenshot", .kind = .screenshot, .window_id = null },
+        .{ .uri = "vnc://screenshot/agent", .kind = .screenshot, .window_id = null },
+    };
+    for (cases) |case| {
+        const target = try parseSubscriptionUri(allocator, case.uri);
+        defer if (target.window_id) |w| allocator.free(w);
+        try std.testing.expectEqualStrings("agent", target.endpoint_id);
+        try std.testing.expectEqual(case.kind, target.kind);
+        if (case.window_id) |want| {
+            try std.testing.expect(target.window_id != null);
+            try std.testing.expectEqualStrings(want, target.window_id.?);
+        } else {
+            try std.testing.expect(target.window_id == null);
+        }
+    }
+    try std.testing.expectError(error.ResourceUnsupported, parseSubscriptionUri(allocator, "desktop://vnc/windows"));
+    try std.testing.expectError(error.ResourceUnsupported, parseSubscriptionUri(allocator, "desktop://agent/browser/dom?selector=h1"));
+    try std.testing.expectError(error.ResourceNotFound, parseSubscriptionUri(allocator, "desktop://missing/windows"));
+    try std.testing.expectError(error.ResourceNotFound, parseSubscriptionUri(allocator, "desktop://agent/windows/%77-1"));
+    try std.testing.expectError(error.ResourceInvalidArgument, parseSubscriptionUri(allocator, "desktop://agent/windows?depth=2"));
+    try std.testing.expectError(error.ResourceInvalidArgument, parseSubscriptionUri(allocator, "desktop://agent/ui-tree?depth=99"));
+    try std.testing.expectError(error.ResourceNotFound, parseSubscriptionUri(allocator, "http://example"));
+}
+
+test "features resource ignores notification events on protocol 1 agents" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps =
+        "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1," ++
+        "\"commands\":[\"capabilities\"]," ++
+        "\"notifications\":{\"events\":[\"windows_changed\"]}}}\n";
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = caps,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const res = try readResource(arena.allocator(), "desktop://agent/features");
+    const text = switch (res) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), text.body, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("agent").?.object.get("legacy").?.bool);
+    const events = parsed.value.object.get("resources").?.object.get("subscription_events").?.array.items;
+    try std.testing.expectEqual(@as(usize, 0), events.len);
 }
 
 test "desktop resources serve composite state and agent views" {

@@ -26,6 +26,36 @@ pub const DeliveryObserver = struct {
     frame_finished: *const fn (?*anyopaque) void,
 };
 
+/// Protocol 2 asynchronous notification observer. Called on the mux reader
+/// thread; implementations must not block or perform mux I/O. `on_disconnect`
+/// fires once when the mux stream fails without an explicit local stop.
+pub const EventCallback = struct {
+    ctx: ?*anyopaque = null,
+    on_event: *const fn (?*anyopaque, []const u8, []const u8) void,
+    on_disconnect: *const fn (?*anyopaque, []const u8) void,
+};
+
+var event_callback_mutex: std.Thread.Mutex = .{};
+var event_callback: ?EventCallback = null;
+
+pub fn setEventCallback(cb: ?EventCallback) void {
+    event_callback_mutex.lock();
+    event_callback = cb;
+    event_callback_mutex.unlock();
+}
+
+fn dispatchEvent(endpoint_id: []const u8, line: []const u8) void {
+    event_callback_mutex.lock();
+    defer event_callback_mutex.unlock();
+    if (event_callback) |cb| cb.on_event(cb.ctx, endpoint_id, line);
+}
+
+fn dispatchDisconnect(endpoint_id: []const u8) void {
+    event_callback_mutex.lock();
+    defer event_callback_mutex.unlock();
+    if (event_callback) |cb| cb.on_disconnect(cb.ctx, endpoint_id);
+}
+
 fn deadlineExpired(deadline_ns: u64) bool {
     return deadline_ns != 0 and monotonic.nowNs() >= deadline_ns;
 }
@@ -236,10 +266,12 @@ fn muxEnvelopeValid(allocator: std.mem.Allocator, line: []const u8, expected_id:
 const MuxSession = struct {
     allocator: std.mem.Allocator,
     stream: std.net.Stream,
+    endpoint_id: []const u8 = "",
     generation: u32,
     max_response: usize,
     refs: std.atomic.Value(u32),
     dead: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     pending_mutex: std.Thread.Mutex = .{},
     pending_cond: std.Thread.Condition = .{},
     pending: std.AutoHashMap(u64, *MuxPending),
@@ -298,7 +330,24 @@ const MuxSession = struct {
     }
 
     fn handleLine(self: *MuxSession, line: []const u8) !void {
-        const parsed = muxLineId(line) orelse return error.ProtocolError;
+        const parsed = muxLineId(line) orelse {
+            const EventEnvelope = struct {
+                schema: []const u8 = "",
+                event: []const u8 = "",
+            };
+            if (line.len > 1024 * 1024) return error.ProtocolError;
+            const event_parsed = std.json.parseFromSlice(EventEnvelope, self.allocator, line, .{
+                .ignore_unknown_fields = true,
+                .duplicate_field_behavior = .@"error",
+            }) catch return error.ProtocolError;
+            defer event_parsed.deinit();
+            if (!std.mem.eql(u8, event_parsed.value.schema, "desktop.event.v1") or
+                event_parsed.value.event.len == 0 or
+                event_parsed.value.event.len > 64)
+                return error.ProtocolError;
+            dispatchEvent(self.endpoint_id, line);
+            return;
+        };
         if (parsed.end >= line.len) return error.ProtocolError;
         if (!muxEnvelopeValid(self.allocator, line, parsed.id)) return error.ProtocolError;
         const rest = line[parsed.end..];
@@ -411,11 +460,15 @@ const MuxSession = struct {
         self.pending_mutex.unlock();
         // Terminal reader failure makes the stream unusable; shut it down so
         // the peer sees EOF immediately. Final close stays ref-counted in
-        // MuxSession.destroy.
+        // MuxSession.destroy. An unexpected stream loss invalidates agent
+        // event subscriptions; an explicit local stop does not.
         std.posix.shutdown(self.stream.handle, .both) catch {};
+        if (!self.stopping.load(.acquire))
+            dispatchDisconnect(self.endpoint_id);
     }
 
     fn stop(self: *MuxSession) void {
+        self.stopping.store(true, .release);
         std.posix.shutdown(self.stream.handle, .both) catch {};
         if (self.reader) |reader| {
             reader.join();
@@ -432,6 +485,9 @@ pub const HelperConnection = struct {
     host: []const u8,
     port: u16,
     password: ?[]const u8,
+    /// Registry endpoint id for routing protocol 2 event lines; null for
+    /// standalone/test connections.
+    endpoint_id: ?[]u8 = null,
     stream: ?std.net.Stream = null,
     mutex: std.Thread.Mutex = .{},
     /// Serializes capability negotiation probes for this endpoint connection.
@@ -479,6 +535,10 @@ pub const HelperConnection = struct {
         if (self.password) |pw| {
             self.allocator.free(pw);
             self.password = null;
+        }
+        if (self.endpoint_id) |id| {
+            self.allocator.free(id);
+            self.endpoint_id = null;
         }
     }
 
@@ -734,6 +794,7 @@ pub const HelperConnection = struct {
         session.* = .{
             .allocator = self.allocator,
             .stream = stream,
+            .endpoint_id = self.endpoint_id orelse "",
             .generation = generation,
             .max_response = self.max_response,
             .refs = std.atomic.Value(u32).init(1),
