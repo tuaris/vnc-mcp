@@ -11,8 +11,13 @@
 - **Consolidated Marionette browser actions**: `vnc_browser_navigate`, `vnc_browser_click`, `vnc_browser_type` and `vnc_browser_reset` are folded into `vnc_browser` with `action=navigate|click|type|reset`. The advertised browser tool surface is now four tools: `vnc_browser`, `vnc_browser_eval`, `vnc_browser_devtools_eval` and `vnc_browser_devtools`.
 - **MCP image resources carry their own MIME type**: resource reads preserve `image/png` for browser screenshots and `image/jpeg` for desktop captures instead of hardcoding `image/jpeg`.
 
+### Fixed
+- **RFB `vnc_screenshot` returned invalid MCP content**: RFB screenshot metadata was previously built in a temporary buffer released before MCP serialization; stale/non-UTF-8 text was serialized as a JSON array of byte values (`[170,...]`) instead of a string, causing MCP clients to reject the result (`invalid_union on content[0]`). `formatRfbScreenshotMeta` returns owned text, and `imageContentWithMeta` now copies metadata into result-owned memory across all image-returning tools.
+- **RFB-only clicks falsely reported an unacknowledged marker**: `vnc_click` invoked the WinMCP `click_marker` helper path even when no helper was configured; the helper call failed pre-send and the response still reported `marker request was not acknowledged` on an otherwise successful click and confirmation capture. Marker requests are now sent only when a helper is configured; RFB-only clicks report `Click completed` and return the confirmation capture with the cursor highlight ring when available. Tool and README wording now distinguish the agent yellow marker from the RFB cursor highlight.
+
 ### Tests
 - Added scripted coverage for browser resource listing/templates, all Marionette and devtools views and queries, canonical query validation, handle/id path validation, capability gating, agent error mapping, `desktop.browser.v1` envelopes, PNG resource MIME, browser feature flags, the 43-tool schema surface and `vnc_browser` action dispatch. Existing desktop resource tests were updated for the added browser resources and templates.
+- Added `imageContentWithMeta` metadata ownership regression (overwrites the source buffer before serializing and asserts the JSON text remains a string) and an RFB-only click test asserting no marker request is reported.
 
 ## [0.16.0] - 2026-12-26
 

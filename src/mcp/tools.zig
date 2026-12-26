@@ -3109,10 +3109,12 @@ fn imageContentWithMeta(allocator: std.mem.Allocator, jpeg_data: []const u8, met
 
     var content_arr = std.json.Array.init(allocator);
 
-    // Text metadata (resolution, etc.)
+    // Text metadata (resolution, etc.). Own the copy: callers build it in
+    // temporary buffers that are released when their function returns, while
+    // the serialized result is consumed after the tool handler returns.
     var text_item = std.json.ObjectMap.init(allocator);
     try text_item.put("type", JsonValue{ .string = "text" });
-    try text_item.put("text", JsonValue{ .string = meta_text });
+    try text_item.put("text", JsonValue{ .string = try allocator.dupe(u8, meta_text) });
     try content_arr.append(JsonValue{ .object = text_item });
 
     // Image data
@@ -3314,8 +3316,8 @@ fn toolScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
 }
 
 /// Resolution and cursor metadata so AI agents can compute coordinates, plus
-/// calibration state for this endpoint/resolution. The caller owns the text;
-/// imageContentWithMeta refers to it without copying.
+/// calibration state for this endpoint/resolution. Returns owned text;
+/// imageContentWithMeta copies it into the result.
 fn formatRfbScreenshotMeta(
     allocator: std.mem.Allocator,
     endpoint_id: []const u8,
@@ -4109,21 +4111,32 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
 
     // Visual confirmation is optional after the confirmed click: it shares
     // the call deadline and is skipped or allowed to expire without turning
-    // the completed click into a failure.
+    // the completed click into a failure. Only ask the WinMCP agent for a
+    // marker when a helper is configured; RFB-only endpoints have no marker
+    // command and must not report a failed marker request for a completed
+    // click.
     const marker_params = try std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d}", .{ x, y });
     defer allocator.free(marker_params);
+    var marker_attempted = false;
     var marker_posted = false;
-    if (helperTimeoutForDeadline(deadline)) |marker_timeout| {
-        switch (tryHelperInputWithDeadline(allocator, arguments, "click_marker", marker_params, marker_timeout, deadline)) {
-            .confirmed => marker_posted = true,
-            .rejected => |r| allocator.free(r),
-            else => {},
+    if (getEndpoint(arguments)) |ep| {
+        if (ep.helper_port != 0) {
+            if (helperTimeoutForDeadline(deadline)) |marker_timeout| {
+                marker_attempted = true;
+                switch (tryHelperInputWithDeadline(allocator, arguments, "click_marker", marker_params, marker_timeout, deadline)) {
+                    .confirmed => marker_posted = true,
+                    .rejected => |r| allocator.free(r),
+                    else => {},
+                }
+            }
         }
-    }
+    } else |_| {}
     const marker_note: []const u8 = if (marker_posted)
         "Click marker requested at click location (agent acknowledged; painting not confirmed)"
+    else if (marker_attempted)
+        "Click completed; marker request was not acknowledged"
     else
-        "Click completed; marker request was not acknowledged";
+        "Click completed";
 
     // Wait for marker to render + screen to settle after click, but only if
     // enough budget remains for at least a one-second capture attempt.
@@ -12751,6 +12764,68 @@ test "RFB second press readiness across expiry is not sent" {
     try std.testing.expect(std.mem.indexOf(u8, resultText(r), "second click was not sent") != null);
     try std.testing.expect(r.object.get("isError") != null and r.object.get("isError").?.bool);
     try std.testing.expect(RfbReadyHook.entered.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), fixture.mask_count.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 1), fixture.masks[0]);
+    try std.testing.expectEqual(@as(u8, 0), fixture.masks[1]);
+}
+
+test "imageContentWithMeta owns metadata text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const meta = try allocator.dupe(u8, "Resolution: 10x20 pixels\nCursor: visible=false");
+    const content = try imageContentWithMeta(allocator, "jpeg-bytes", meta);
+    @memset(meta, 0xAA);
+    const json = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(content, .{})});
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"text\":\"Resolution: 10x20 pixels\\nCursor: visible=false\"") != null);
+}
+
+test "RFB-only click does not report a missing agent marker" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    var cancel = CallCancel{};
+    cancel.deadline_ns = monotonic.nowNs() + 1200 * std.time.ns_per_ms;
+    beginCallTracking(&cancel);
+
+    var fixture = try RfbPointerRecordFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"port\":{d},\"default\":true}}]}}",
+        .{fixture.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        beginCallTracking(null);
+        cancel.deinit();
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const result = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
+    const text = resultText(result);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Clicked at (10, 20)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Click completed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "marker") == null);
+    var waited: usize = 0;
+    while (fixture.mask_count.load(.acquire) < 2 and waited < 200) : (waited += 1) {
+        std.Thread.sleep(2 * std.time.ns_per_ms);
+    }
     try std.testing.expectEqual(@as(u32, 2), fixture.mask_count.load(.acquire));
     try std.testing.expectEqual(@as(u8, 1), fixture.masks[0]);
     try std.testing.expectEqual(@as(u8, 0), fixture.masks[1]);
