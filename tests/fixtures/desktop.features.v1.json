@@ -32,7 +32,7 @@
     ]
   },
   "agent": {
-    "version": "0.11.0",
+    "version": "0.10.0",
     "legacy": false,
     "pid": 4242,
     "image_path": "C:\\Program Files\\WinMCP\\winmcp.exe"
@@ -68,6 +68,10 @@
     "clipboard_get",
     "subscribe_events",
     "unsubscribe_events",
+    "browser_eval",
+    "browser_state",
+    "rdp_state",
+    "rdp_tabs",
     "shutdown"
   ],
   "command_families": {
@@ -76,6 +80,8 @@
     "screen": ["screenshot"],
     "window": ["window_list", "active_window"],
     "clipboard": ["clipboard_get"],
+    "browser": ["browser_eval", "browser_state"],
+    "rdp": ["rdp_state", "rdp_tabs"],
     "uia": ["ui_snapshot"]
   },
   "resources": {

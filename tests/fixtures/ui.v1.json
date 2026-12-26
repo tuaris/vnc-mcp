@@ -143,6 +143,6 @@
   "provenance": {
     "source": "winmcp.uia",
     "source_version": "1",
-    "agent_version": "0.11.0"
+    "agent_version": "0.10.0"
   }
 }

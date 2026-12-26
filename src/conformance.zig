@@ -3,9 +3,14 @@ const std = @import("std");
 const JsonValue = std.json.Value;
 
 fn readFixture(allocator: std.mem.Allocator, name: []const u8) ![]u8 {
-    const path = try std.fmt.allocPrint(allocator, "tests/fixtures/{s}", .{name});
-    defer allocator.free(path);
-    return std.fs.cwd().readFileAlloc(allocator, path, 1024 * 1024);
+    const rel = try std.fmt.allocPrint(allocator, "tests/fixtures/{s}", .{name});
+    defer allocator.free(rel);
+    return std.fs.cwd().readFileAlloc(allocator, rel, 1024 * 1024) catch |err| {
+        const src_dir = std.fs.path.dirname(@src().file) orelse ".";
+        const candidate = try std.fs.path.join(allocator, &.{ src_dir, "..", "tests", "fixtures", name });
+        defer allocator.free(candidate);
+        return std.fs.cwd().readFileAlloc(allocator, candidate, 1024 * 1024) catch return err;
+    };
 }
 
 fn parseFixture(allocator: std.mem.Allocator, text: []const u8) !JsonValue {
@@ -15,40 +20,35 @@ fn parseFixture(allocator: std.mem.Allocator, text: []const u8) !JsonValue {
     });
 }
 
-fn objectField(allocator: std.mem.Allocator, parent: JsonValue, key: []const u8) !JsonValue {
-    _ = allocator;
+fn objectField(parent: JsonValue, key: []const u8) !JsonValue {
     if (parent != .object) return error.TestUnexpectedResult;
     const value = parent.object.get(key) orelse return error.TestUnexpectedResult;
     if (value != .object) return error.TestUnexpectedResult;
     return value;
 }
 
-fn arrayField(allocator: std.mem.Allocator, parent: JsonValue, key: []const u8) !JsonValue {
-    _ = allocator;
+fn arrayField(parent: JsonValue, key: []const u8) !JsonValue {
     if (parent != .object) return error.TestUnexpectedResult;
     const value = parent.object.get(key) orelse return error.TestUnexpectedResult;
     if (value != .array) return error.TestUnexpectedResult;
     return value;
 }
 
-fn stringField(allocator: std.mem.Allocator, parent: JsonValue, key: []const u8) ![]const u8 {
-    _ = allocator;
+fn stringField(parent: JsonValue, key: []const u8) ![]const u8 {
     if (parent != .object) return error.TestUnexpectedResult;
     const value = parent.object.get(key) orelse return error.TestUnexpectedResult;
     if (value != .string) return error.TestUnexpectedResult;
     return value.string;
 }
 
-fn boolField(allocator: std.mem.Allocator, parent: JsonValue, key: []const u8) !bool {
-    _ = allocator;
+fn boolField(parent: JsonValue, key: []const u8) !bool {
     if (parent != .object) return error.TestUnexpectedResult;
     const value = parent.object.get(key) orelse return error.TestUnexpectedResult;
     if (value != .bool) return error.TestUnexpectedResult;
     return value.bool;
 }
 
-fn integerField(allocator: std.mem.Allocator, parent: JsonValue, key: []const u8) !i64 {
-    _ = allocator;
+fn integerField(parent: JsonValue, key: []const u8) !i64 {
     if (parent != .object) return error.TestUnexpectedResult;
     const value = parent.object.get(key) orelse return error.TestUnexpectedResult;
     if (value != .integer) return error.TestUnexpectedResult;
@@ -60,6 +60,30 @@ fn contains(items: []const JsonValue, needle: []const u8) bool {
         if (item == .string and std.mem.eql(u8, item.string, needle)) return true;
     }
     return false;
+}
+
+fn containsPrefix(items: []const JsonValue, prefix: []const u8) bool {
+    for (items) |item| {
+        if (item == .string and std.mem.startsWith(u8, item.string, prefix)) return true;
+    }
+    return false;
+}
+
+fn isRfc3339Utc(value: []const u8) bool {
+    if (value.len != 20) return false;
+    const digits = [_]usize{ 0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18 };
+    for (digits) |idx| {
+        if (value[idx] < '0' or value[idx] > '9') return false;
+    }
+    if (value[4] != '-' or value[7] != '-' or value[10] != 'T' or
+        value[13] != ':' or value[16] != ':' or value[19] != 'Z') return false;
+    const month = (value[5] - '0') * 10 + (value[6] - '0');
+    const day = (value[8] - '0') * 10 + (value[9] - '0');
+    const hour = (value[11] - '0') * 10 + (value[12] - '0');
+    const minute = (value[14] - '0') * 10 + (value[15] - '0');
+    const second = (value[17] - '0') * 10 + (value[18] - '0');
+    return month >= 1 and month <= 12 and day >= 1 and day <= 31 and
+        hour <= 23 and minute <= 59 and second <= 60;
 }
 
 fn isNeutralRole(role: []const u8) bool {
@@ -120,6 +144,7 @@ fn isProvenanceSource(source: []const u8) bool {
 fn validateStringItems(items: []const JsonValue, allowed: ?[]const []const u8) !void {
     for (items) |item| {
         if (item != .string) return error.TestUnexpectedResult;
+        if (item.string.len == 0) return error.TestUnexpectedResult;
         if (allowed) |list| {
             var ok = false;
             for (list) |candidate| {
@@ -149,22 +174,39 @@ test "shared ui.v1 fixture matches the neutral schema contract" {
     const a = arena.allocator();
     const root = try parseFixture(a, try readFixture(a, "ui.v1.json"));
 
-    try std.testing.expectEqualStrings("ui.v1", try stringField(a, root, "schema"));
-    _ = try stringField(a, root, "endpoint");
-    _ = try stringField(a, root, "window_id");
-    const revision = try integerField(a, root, "revision");
+    try std.testing.expectEqualStrings("ui.v1", try stringField(root, "schema"));
+    try std.testing.expect((try stringField(root, "endpoint")).len > 0);
+    try std.testing.expect((try stringField(root, "window_id")).len > 0);
+    const revision = try integerField(root, "revision");
     try std.testing.expect(revision >= 0);
-    try std.testing.expectEqualStrings("preorder", try stringField(a, root, "order"));
-    const root_id = try stringField(a, root, "root_id");
+    try std.testing.expectEqualStrings("preorder", try stringField(root, "order"));
+    const root_id = try stringField(root, "root_id");
     try std.testing.expect(root_id.len > 0);
-    _ = try stringField(a, root, "captured_at");
+    try std.testing.expect(isRfc3339Utc(try stringField(root, "captured_at")));
+    if (root.object.get("settled_at")) |settled_at| {
+        if (settled_at != .string or !isRfc3339Utc(settled_at.string)) return error.TestUnexpectedResult;
+    }
+    if (root.object.get("settle_ms")) |settle_ms| {
+        if (settle_ms != .integer or settle_ms.integer < 0) return error.TestUnexpectedResult;
+    }
+    if (root.object.get("hints")) |page_hints| {
+        if (page_hints != .array) return error.TestUnexpectedResult;
+        try validateStringArrayNoDuplicates(page_hints, null);
+        for (page_hints.array.items) |hint| {
+            try std.testing.expect(isNeutralHint(hint.string));
+        }
+    }
 
-    const nodes = (try arrayField(a, root, "nodes")).array.items;
+    const nodes = (try arrayField(root, "nodes")).array.items;
     try std.testing.expect(nodes.len > 0);
-    try std.testing.expectEqualStrings(root_id, try stringField(a, nodes[0], "id"));
+    try std.testing.expectEqualStrings(root_id, try stringField(nodes[0], "id"));
     for (nodes, 0..) |node, i| {
-        const id = try stringField(a, node, "id");
+        const id = try stringField(node, "id");
         try std.testing.expect(id.len > 0);
+        for (nodes[0..i]) |earlier| {
+            const earlier_id = try stringField(earlier, "id");
+            try std.testing.expect(!std.mem.eql(u8, earlier_id, id));
+        }
         if (node.object.get("parent_id")) |parent| {
             if (parent == .null) {
                 try std.testing.expectEqual(@as(usize, 0), i);
@@ -172,7 +214,7 @@ test "shared ui.v1 fixture matches the neutral schema contract" {
                 try std.testing.expect(parent.string.len > 0);
                 var found_parent = false;
                 for (nodes[0..i]) |earlier| {
-                    const earlier_id = try stringField(a, earlier, "id");
+                    const earlier_id = try stringField(earlier, "id");
                     if (std.mem.eql(u8, earlier_id, parent.string)) {
                         found_parent = true;
                         break;
@@ -185,74 +227,96 @@ test "shared ui.v1 fixture matches the neutral schema contract" {
         } else {
             return error.TestUnexpectedResult;
         }
-        const role = try stringField(a, node, "role");
+        const role = try stringField(node, "role");
         try std.testing.expect(isNeutralRole(role));
-        _ = try stringField(a, node, "name");
+        _ = try stringField(node, "name");
         if (node.object.get("description")) |d| {
             if (d != .string) return error.TestUnexpectedResult;
         }
         if (node.object.get("value")) |v| {
             if (v != .string) {
                 if (v != .object) return error.TestUnexpectedResult;
-                _ = try stringField(a, v, "type");
+                _ = try stringField(v, "type");
             }
         }
-        const bounds = try objectField(a, node, "bounds");
-        _ = try integerField(a, bounds, "x");
-        _ = try integerField(a, bounds, "y");
-        const w = try integerField(a, bounds, "w");
-        const h = try integerField(a, bounds, "h");
+        if (node.object.get("text_selection")) |ts| {
+            if (ts != .object and ts != .string and ts != .null) return error.TestUnexpectedResult;
+            if (ts == .object) {
+                if (ts.object.get("start")) |start| {
+                    if (start != .integer or start.integer < 0) return error.TestUnexpectedResult;
+                }
+                if (ts.object.get("end")) |end| {
+                    if (end != .integer or end.integer < 0) return error.TestUnexpectedResult;
+                }
+                if (ts.object.get("text")) |text| {
+                    if (text != .string) return error.TestUnexpectedResult;
+                }
+            }
+        }
+        const bounds = try objectField(node, "bounds");
+        _ = try integerField(bounds, "x");
+        _ = try integerField(bounds, "y");
+        const w = try integerField(bounds, "w");
+        const h = try integerField(bounds, "h");
         try std.testing.expect(w >= 0 and h >= 0);
-        try std.testing.expectEqualStrings("framebuffer", try stringField(a, bounds, "coordinate_space"));
+        try std.testing.expectEqualStrings("framebuffer", try stringField(bounds, "coordinate_space"));
 
-        try validateStringArrayNoDuplicates(try arrayField(a, node, "states"), null);
-        for ((try arrayField(a, node, "states")).array.items) |state| {
+        try validateStringArrayNoDuplicates(try arrayField(node, "states"), null);
+        for ((try arrayField(node, "states")).array.items) |state| {
             try std.testing.expect(isNeutralState(state.string));
         }
-        try validateStringArrayNoDuplicates(try arrayField(a, node, "hints"), null);
-        for ((try arrayField(a, node, "hints")).array.items) |hint| {
+        try validateStringArrayNoDuplicates(try arrayField(node, "hints"), null);
+        for ((try arrayField(node, "hints")).array.items) |hint| {
             try std.testing.expect(isNeutralHint(hint.string));
         }
-        for ((try arrayField(a, node, "actions")).array.items) |action| {
+        for ((try arrayField(node, "actions")).array.items) |action| {
             if (action != .object) return error.TestUnexpectedResult;
-            try std.testing.expect(isNeutralAction(try stringField(a, action, "id")));
+            try std.testing.expect(isNeutralAction(try stringField(action, "id")));
             if (action.object.get("tool")) |tool| {
                 if (tool != .null and tool != .string) return error.TestUnexpectedResult;
             } else {
                 return error.TestUnexpectedResult;
             }
-            _ = try stringField(a, action, "capability");
-            try validateStringArrayNoDuplicates(try arrayField(a, action, "hints"), null);
+            try std.testing.expect((try stringField(action, "capability")).len > 0);
+            try validateStringArrayNoDuplicates(try arrayField(action, "hints"), null);
+            for ((try arrayField(action, "hints")).array.items) |hint| {
+                try std.testing.expect(isNeutralHint(hint.string));
+            }
         }
         if (node.object.get("provenance")) |prov| {
             if (prov != .object) return error.TestUnexpectedResult;
         }
     }
 
-    const page = try objectField(a, root, "page");
+    const page = try objectField(root, "page");
     if (page.object.get("cursor")) |cursor| {
         if (cursor != .null and cursor != .string) return error.TestUnexpectedResult;
     } else {
         return error.TestUnexpectedResult;
     }
     const next_cursor = page.object.get("next_cursor") orelse return error.TestUnexpectedResult;
-    const truncated = try boolField(a, page, "truncated");
+    const truncated = try boolField(page, "truncated");
     if (truncated) {
         try std.testing.expect(next_cursor == .string);
     } else {
         try std.testing.expect(next_cursor == .null);
     }
-    const limit = try integerField(a, page, "limit");
-    const depth = try integerField(a, page, "depth");
+    const limit = try integerField(page, "limit");
+    const depth = try integerField(page, "depth");
     try std.testing.expect(limit >= 1 and limit <= 2048);
     try std.testing.expect(depth >= 0 and depth <= 16);
     try std.testing.expect(nodes.len <= @as(usize, @intCast(limit)));
 
-    const provenance = try objectField(a, root, "provenance");
-    try std.testing.expect(isProvenanceSource(try stringField(a, provenance, "source")));
-    _ = try stringField(a, provenance, "source_version");
-    _ = try stringField(a, provenance, "agent_version");
+    const provenance = try objectField(root, "provenance");
+    try std.testing.expect(isProvenanceSource(try stringField(provenance, "source")));
+    try std.testing.expect((try stringField(provenance, "source_version")).len > 0);
+    try std.testing.expect((try stringField(provenance, "agent_version")).len > 0);
 }
+
+const canonical_event_names = [_][]const u8{
+    "windows_changed", "clipboard_changed", "display_changed",
+    "session_changed", "ui_changed",
+};
 
 fn validateFeaturesFixture(
     allocator: std.mem.Allocator,
@@ -260,69 +324,92 @@ fn validateFeaturesFixture(
     legacy_expected: bool,
 ) !void {
     const root = try parseFixture(allocator, text);
-    try std.testing.expectEqualStrings("desktop.features.v1", try stringField(allocator, root, "schema"));
-    const captured_at = try stringField(allocator, root, "captured_at");
-    try std.testing.expect(std.mem.indexOfScalar(u8, captured_at, 'T') != null);
-    try std.testing.expect(std.mem.endsWith(u8, captured_at, "Z"));
-    _ = try boolField(allocator, root, "stale_generation");
+    try std.testing.expectEqualStrings("desktop.features.v1", try stringField(root, "schema"));
+    try std.testing.expect(isRfc3339Utc(try stringField(root, "captured_at")));
+    _ = try boolField(root, "stale_generation");
 
-    const endpoint = try objectField(allocator, root, "endpoint");
-    try std.testing.expect((try stringField(allocator, endpoint, "id")).len > 0);
-    const protocols = try objectField(allocator, endpoint, "protocols");
-    _ = try boolField(allocator, protocols, "vnc");
-    _ = try boolField(allocator, protocols, "winmcp");
+    const endpoint = try objectField(root, "endpoint");
+    try std.testing.expect((try stringField(endpoint, "id")).len > 0);
+    const protocols = try objectField(endpoint, "protocols");
+    _ = try boolField(protocols, "vnc");
+    _ = try boolField(protocols, "winmcp");
 
-    const transport = try objectField(allocator, root, "transport");
-    _ = try boolField(allocator, transport, "vnc");
-    _ = try boolField(allocator, transport, "winmcp");
-    const protocol = try integerField(allocator, transport, "protocol");
+    const transport = try objectField(root, "transport");
+    _ = try boolField(transport, "vnc");
+    _ = try boolField(transport, "winmcp");
+    const protocol = try integerField(transport, "protocol");
     try std.testing.expect(protocol == 1 or protocol == 2);
-    if (protocol == 2) {
-        try validateStringArrayNoDuplicates(try arrayField(allocator, transport, "features"), null);
-    } else {
-        try std.testing.expect(transport.object.get("features") == null);
+    const features_val = transport.object.get("features") orelse return error.TestUnexpectedResult;
+    try validateStringArrayNoDuplicates(features_val, null);
+    const features = features_val.array.items;
+    if (legacy_expected) {
+        try std.testing.expectEqual(@as(usize, 0), features.len);
     }
-    _ = try boolField(allocator, transport, "auth_enabled");
+    _ = try boolField(transport, "auth_enabled");
+    if (transport.object.get("bind")) |bind| {
+        if (bind != .string or bind.string.len == 0) return error.TestUnexpectedResult;
+    }
+    if (transport.object.get("port")) |port| {
+        if (port != .integer or port.integer < 1 or port.integer > 65535) return error.TestUnexpectedResult;
+    }
+    if (transport.object.get("auth_mode")) |mode| {
+        if (mode != .string or mode.string.len == 0) return error.TestUnexpectedResult;
+    }
+    if (transport.object.get("auth_modes")) |modes| {
+        try validateStringArrayNoDuplicates(modes, null);
+    }
 
-    const agent = try objectField(allocator, root, "agent");
-    _ = try stringField(allocator, agent, "version");
-    const legacy = try boolField(allocator, agent, "legacy");
+    const agent = try objectField(root, "agent");
+    try std.testing.expect((try stringField(agent, "version")).len > 0);
+    const legacy = try boolField(agent, "legacy");
     try std.testing.expectEqual(legacy_expected, legacy);
+    if (agent.object.get("pid")) |pid| {
+        if (pid != .integer or pid.integer <= 0) return error.TestUnexpectedResult;
+    }
+    if (agent.object.get("image_path")) |path| {
+        if (path != .string or path.string.len == 0) return error.TestUnexpectedResult;
+    }
     if (legacy) {
         try std.testing.expectEqual(@as(i64, 1), protocol);
         try std.testing.expect(root.object.get("session") == null);
         try std.testing.expect(root.object.get("integrity") == null);
         try std.testing.expect(root.object.get("monitors") == null);
-    }
-
-    try validateStringArrayNoDuplicates(try arrayField(allocator, root, "native"), null);
-    const commands = (try arrayField(allocator, root, "commands")).array.items;
-    try validateStringItems(commands, null);
-
-    if (!legacy) {
-        const session = try objectField(allocator, root, "session");
-        const locked = try stringField(allocator, session, "locked");
+    } else {
+        try std.testing.expectEqual(@as(i64, 2), protocol);
+        const session = try objectField(root, "session");
+        const session_id = try integerField(session, "id");
+        try std.testing.expect(session_id >= -1);
+        try std.testing.expect((try stringField(session, "state")).len > 0);
+        const locked = try stringField(session, "locked");
         try std.testing.expect(std.mem.eql(u8, locked, "locked") or
             std.mem.eql(u8, locked, "unlocked") or
             std.mem.eql(u8, locked, "unknown"));
-        _ = try boolField(allocator, session, "interactive");
-        _ = try stringField(allocator, root, "integrity");
-        const monitors = try objectField(allocator, root, "monitors");
-        const list = (try arrayField(allocator, monitors, "list")).array.items;
+        _ = try boolField(session, "interactive");
+        try std.testing.expect((try stringField(root, "integrity")).len > 0);
+        const monitors = try objectField(root, "monitors");
+        const list = (try arrayField(monitors, "list")).array.items;
         try std.testing.expect(list.len <= 16);
+        var primary_count: usize = 0;
         for (list) |monitor| {
-            _ = try integerField(allocator, monitor, "x");
-            _ = try integerField(allocator, monitor, "y");
-            _ = try integerField(allocator, monitor, "w");
-            _ = try integerField(allocator, monitor, "h");
-            _ = try boolField(allocator, monitor, "primary");
+            _ = try integerField(monitor, "x");
+            _ = try integerField(monitor, "y");
+            const mw = try integerField(monitor, "w");
+            const mh = try integerField(monitor, "h");
+            if (mw <= 0 or mh <= 0) return error.TestUnexpectedResult;
+            if (try boolField(monitor, "primary")) primary_count += 1;
         }
-        _ = try boolField(allocator, monitors, "complete");
-        _ = try integerField(allocator, monitors, "dpi");
-        _ = try boolField(allocator, monitors, "dpi_known");
+        try std.testing.expect(primary_count <= 1);
+        _ = try boolField(monitors, "complete");
+        const dpi = try integerField(monitors, "dpi");
+        try std.testing.expect(dpi > 0 and dpi <= 10000);
+        _ = try boolField(monitors, "dpi_known");
     }
 
-    const families = try objectField(allocator, root, "command_families");
+    try validateStringArrayNoDuplicates(try arrayField(root, "native"), null);
+    const commands = (try arrayField(root, "commands")).array.items;
+    try validateStringItems(commands, null);
+
+    const families = try objectField(root, "command_families");
     var family_it = families.object.iterator();
     var seen_commands: usize = 0;
     while (family_it.next()) |entry| {
@@ -336,44 +423,48 @@ fn validateFeaturesFixture(
     }
     if (!legacy) try std.testing.expectEqual(commands.len, seen_commands);
 
-    const resources = try objectField(allocator, root, "resources");
-    const schemas = (try arrayField(allocator, resources, "schemas")).array.items;
+    const resources = try objectField(root, "resources");
+    const schemas = (try arrayField(resources, "schemas")).array.items;
+    try validateStringItems(schemas, null);
     try std.testing.expect(contains(schemas, "ui.v1"));
     try std.testing.expect(contains(schemas, "desktop.browser.v1"));
-    const stable_ids = try boolField(allocator, resources, "stable_window_ids");
-    const ui_snapshot = try boolField(allocator, resources, "ui_snapshot");
-    const window_capture = try boolField(allocator, resources, "window_capture");
-    const browser = try objectField(allocator, resources, "browser");
-    _ = try boolField(allocator, browser, "marionette");
-    _ = try boolField(allocator, browser, "devtools");
-    const subscriptions = try boolField(allocator, resources, "subscriptions");
-    const events = (try arrayField(allocator, resources, "subscription_events")).array.items;
-    try std.testing.expectEqual(legacy_expected, !stable_ids);
-    try std.testing.expectEqual(legacy_expected, !ui_snapshot);
-    try std.testing.expectEqual(legacy_expected, !window_capture);
-    try std.testing.expectEqual(legacy_expected, !subscriptions);
-    if (legacy) {
-        try std.testing.expectEqual(@as(usize, 0), events.len);
-    } else {
-        const expected_events = [_][]const u8{
-            "windows_changed", "clipboard_changed", "display_changed",
-            "session_changed", "ui_changed",
-        };
-        try std.testing.expectEqual(expected_events.len, events.len);
-        for (expected_events, 0..) |name, i| {
-            if (events[i] != .string) return error.TestUnexpectedResult;
+    const stable_ids = try boolField(resources, "stable_window_ids");
+    const ui_snapshot = try boolField(resources, "ui_snapshot");
+    const window_capture = try boolField(resources, "window_capture");
+    const browser = try objectField(resources, "browser");
+    const marionette = try boolField(browser, "marionette");
+    const devtools = try boolField(browser, "devtools");
+    const subscriptions = try boolField(resources, "subscriptions");
+    const events = (try arrayField(resources, "subscription_events")).array.items;
+
+    try std.testing.expectEqual(contains(features, "window_identity_v1"), stable_ids);
+    try std.testing.expectEqual(contains(features, "ui_snapshot_v1"), ui_snapshot);
+    try std.testing.expectEqual(contains(features, "window_capture"), window_capture);
+    try std.testing.expectEqual(containsPrefix(commands, "browser_"), marionette);
+    try std.testing.expectEqual(containsPrefix(commands, "rdp_"), devtools);
+    try std.testing.expectEqual(contains(features, "notifications"), subscriptions);
+    if (legacy_expected) {
+        try std.testing.expect(!stable_ids and !ui_snapshot and !window_capture);
+        try std.testing.expect(!marionette and !devtools and !subscriptions);
+    }
+    if (subscriptions) {
+        try std.testing.expectEqual(canonical_event_names.len, events.len);
+        try validateStringItems(events, canonical_event_names[0..]);
+        for (canonical_event_names, 0..) |name, i| {
             try std.testing.expectEqualStrings(name, events[i].string);
         }
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), events.len);
     }
 
-    const limits = try objectField(allocator, root, "limits");
-    try std.testing.expectEqual(@as(i64, 256), try integerField(allocator, limits, "page_default"));
-    try std.testing.expectEqual(@as(i64, 2048), try integerField(allocator, limits, "page_max"));
-    try std.testing.expectEqual(@as(i64, 4), try integerField(allocator, limits, "depth_default"));
-    try std.testing.expectEqual(@as(i64, 16), try integerField(allocator, limits, "depth_max"));
-    try std.testing.expectEqual(@as(i64, 10000), try integerField(allocator, limits, "read_deadline_ms"));
-    try std.testing.expectEqual(@as(i64, 100), try integerField(allocator, limits, "notification_coalesce_ms"));
-    try std.testing.expectEqual(@as(i64, 64), try integerField(allocator, limits, "coalesce_queue_max"));
+    const limits = try objectField(root, "limits");
+    try std.testing.expectEqual(@as(i64, 256), try integerField(limits, "page_default"));
+    try std.testing.expectEqual(@as(i64, 2048), try integerField(limits, "page_max"));
+    try std.testing.expectEqual(@as(i64, 4), try integerField(limits, "depth_default"));
+    try std.testing.expectEqual(@as(i64, 16), try integerField(limits, "depth_max"));
+    try std.testing.expectEqual(@as(i64, 10000), try integerField(limits, "read_deadline_ms"));
+    try std.testing.expectEqual(@as(i64, 100), try integerField(limits, "notification_coalesce_ms"));
+    try std.testing.expectEqual(@as(i64, 64), try integerField(limits, "coalesce_queue_max"));
 }
 
 test "shared desktop.features.v1 fixtures match the schema contract" {

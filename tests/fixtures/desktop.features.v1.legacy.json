@@ -14,12 +14,16 @@
     "vnc": false,
     "winmcp": true,
     "protocol": 1,
+    "bind": "127.0.0.1",
     "port": 9800,
-    "auth_enabled": false
+    "auth_enabled": false,
+    "features": []
   },
   "agent": {
     "version": "0.9.0",
-    "legacy": true
+    "legacy": true,
+    "pid": 4242,
+    "image_path": "C:\\Program Files\\WinMCP\\winmcp.exe"
   },
   "native": [],
   "commands": ["capabilities"],
