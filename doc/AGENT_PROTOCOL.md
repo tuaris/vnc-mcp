@@ -156,9 +156,10 @@ legacy serialized transport with no `id` fields.
   native capability `raw_frame` accept a dedicated authenticated binary
   channel (`{"command":"binary_channel","version":1}` handshake then 16-byte
   `WBM1` framed `capture_raw` requests returning RGB888 frames). VncMcp uses it
-  for `vnc_probe`, `vnc_grid`, `vnc_calibrate` and `vnc_capture_burst` capture
-  with RFB fallback on VNC-enabled endpoints; the full wire format is in the
-  WinMCP agent protocol specification.
+  for `vnc_probe`, `vnc_grid`, `vnc_calibrate`, `vnc_capture_burst` and
+  agent-confirmed click confirmation capture with RFB or legacy agent
+  screenshot fallback; the full wire format is in the WinMCP agent protocol
+  specification.
 
 ## Response Format
 
