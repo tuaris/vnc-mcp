@@ -129,7 +129,7 @@ Read-only MCP resources expose endpoint state and desktop views without a tool c
 |---------------------|---------|
 | `vnc://screenshot` (alias), `vnc://screenshot/{endpoint}` | JPEG screenshot; WinMCP agent DXGI capture when available, RFB fallback |
 | `desktop://{endpoint}` | Composite JSON: endpoint/protocol configuration, VNC connection state, freshly probed WinMCP capabilities (protocol 2 own-session state/interactive/locked, integrity, monitors/completeness, logical DPI/provenance, command families when advertised), screen info, cursor position, and active window when available |
-| `desktop://{endpoint}/features` | Normalized `desktop.features.v1` capability map: endpoint protocols, transport/agent negotiation, session/integrity, monitors/DPI, native/commands/command families, server resource support flags (`ui.v1`, `desktop.browser.v1`, stable ids, UI snapshot, window capture, browser Marionette/devtools, subscriptions) and resource limits; legacy protocol 1 and VNC-only endpoints return valid envelopes, unsupported capabilities are reported in `errors` |
+| `desktop://{endpoint}/features` | Normalized `desktop.features.v1` capability map: endpoint protocols, transport/agent negotiation, session/integrity, monitors/DPI, native/commands/command families, server resource support flags (`ui.v1`, `desktop.browser.v1`, stable ids, UI snapshot, window capture, browser Marionette/devtools, subscriptions, advertised subscription event names) and resource limits; legacy protocol 1 and VNC-only endpoints return valid envelopes, unsupported capabilities are reported in `errors` |
 | `desktop://{endpoint}/screenshot` | JPEG desktop screenshot; same agent-first/RFB fallback as `vnc_screenshot`, with cursor highlight and metadata |
 | `desktop://{endpoint}/monitor/{n}/screenshot` | JPEG crop of zero-based monitor `n`; requires the WinMCP agent `screen_info`/`screenshot` commands |
 | `desktop://{endpoint}/windows` | JSON window list from the WinMCP agent: normalized `desktop.windows.v1` (`schema`, `revision`, `active_window_id`, per-window `window_id`/`states` when the agent advertises `window_identity_v1`), or a `desktop.windows.v0` wrapper around the legacy list (no stable ids) |
@@ -168,14 +168,20 @@ pagination/include requests. Continuation cursors are opaque and passed through 
 or mismatched snapshot reports `stale_revision`.
 Resources that require a WinMCP command absent from the endpoint's negotiated capabilities
 report `Resource unavailable: endpoint capabilities do not advertise the required WinMCP
-command`; the composite resource marks gated fields with `"error":"unsupported"`.
-`resources/templates/list` advertises the parameterized template forms. Each desktop resource read
+command`; VNC-only endpoints return Resource unsupported for agent-only views (windows, window
+screenshots, monitor screenshots, UI trees and browser views) instead of reporting unavailable;
+the composite resource marks gated fields with `"error":"unsupported"`. `/features` reports the
+agent's advertised notification event names in `resources.subscription_events` (empty when the
+protocol 1 or VNC-only endpoint does not advertise them).
+`resources/templates/list` advertises the parameterized template forms supported by the configured
+endpoints: agent-only templates are omitted when no endpoint enables WinMCP, and screenshot/clipboard
+templates are omitted when no endpoint enables VNC or WinMCP. Each desktop resource read
 shares a 10-second deadline across helper/screenshot steps; browser resources use a per-read
 deadline of `timeout_ms + 10 s` (capped at 60 s), with `timeout_ms` accepted in 1000-50000 ms and
 backend defaults of 30 s for Marionette and 15 s for devtools. Subscriptions are not advertised.
 Browser resources are listed only for WinMCP-configured endpoints and require the matching
 advertised WinMCP command (`browser_*` or `rdp_*`); missing commands return Resource unavailable
-with the capability-gating message, and VNC-only endpoints return Resource unavailable. JSON
+with the capability-gating message, and VNC-only endpoints return Resource unsupported. JSON
 browser resources wrap the agent payload as `{"schema":"desktop.browser.v1","backend":"marionette"|"devtools","view":...,"endpoint":...,"captured_at":...,"data":{...}}`.
 Browser query names are fixed ASCII names; unknown or duplicate names, bad booleans (only
 `true`/`false`), out-of-range integers or invalid percent encoding return Invalid argument.
