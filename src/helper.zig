@@ -532,8 +532,11 @@ pub const RawCaptureReply = union(enum) {
 };
 
 pub const binary_frame_max_request: usize = 65536;
-pub const binary_frame_max_payload_hard: usize = 64 * 1024 * 1024;
+/// Protocol maximum response frame payload (32 MiB).
+pub const binary_frame_max_payload_hard: usize = 32 * 1024 * 1024;
 pub const binary_frame_max_pixels: u64 = 4096 * 2160;
+const binary_frame_max_error_json: u32 = 256 * 1024;
+const binary_default_capture_timeout_ns: u64 = 60 * std.time.ns_per_s;
 const binary_header_size: usize = 16;
 const binary_raw_header_size: usize = 12;
 
@@ -1100,6 +1103,10 @@ pub const HelperConnection = struct {
             return error.InvalidHelperReply;
         }
         if (resp_hdr[4] == 2) {
+            if (resp_len > binary_frame_max_error_json) {
+                self.closeBinaryLocked();
+                return error.InvalidHelperReply;
+            }
             const json = allocator.alloc(u8, resp_len) catch |err| {
                 self.closeBinaryLocked();
                 return err;
@@ -1176,6 +1183,7 @@ pub const HelperConnection = struct {
 
     /// Capture one packed RGB888 frame over the dedicated protocol 2 binary
     /// channel. The channel is lazily connected and reconnected when dead.
+    /// A zero deadline selects the bounded one-minute default capture budget.
     pub fn captureRawFrame(
         self: *HelperConnection,
         allocator: std.mem.Allocator,
@@ -1184,16 +1192,20 @@ pub const HelperConnection = struct {
         abort_ctx: ?*anyopaque,
         deadline_ns: u64,
     ) !RawCaptureReply {
+        const effective_deadline = if (deadline_ns != 0)
+            deadline_ns
+        else
+            monotonic.nowNs() + binary_default_capture_timeout_ns;
         while (!self.binary_mutex.tryLock()) {
-            if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+            if (shouldAbort(abort, abort_ctx, effective_deadline)) return error.CallCancelled;
             std.Thread.sleep(2 * std.time.ns_per_ms);
         }
         defer self.binary_mutex.unlock();
-        if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
-        const first = self.binaryCaptureOnceLocked(allocator, req, abort, abort_ctx, deadline_ns);
+        if (shouldAbort(abort, abort_ctx, effective_deadline)) return error.CallCancelled;
+        const first = self.binaryCaptureOnceLocked(allocator, req, abort, abort_ctx, effective_deadline);
         if (first) |reply| return reply else |err| {
-            if (err == error.ConnectionFailed and !shouldAbort(abort, abort_ctx, deadline_ns)) {
-                return self.binaryCaptureOnceLocked(allocator, req, abort, abort_ctx, deadline_ns);
+            if (err == error.ConnectionFailed and !shouldAbort(abort, abort_ctx, effective_deadline)) {
+                return self.binaryCaptureOnceLocked(allocator, req, abort, abort_ctx, effective_deadline);
             }
             return err;
         }
@@ -3461,12 +3473,12 @@ test "binary channel captures raw frame, reuses after rejection, reconnects afte
     try std.testing.expectEqual(@as(u32, 2), agent.requests.load(.acquire));
 
     // The agent closed the channel after the raw reply: the next capture
-    // reconnects transparently and re-handshakes on a fresh connection.
-    const second = try conn.captureRawFrame(allocator, .{}, null, null, deadline);
+    // reconnects transparently and re-handshakes on a fresh connection. A
+    // zero deadline exercises the bounded default capture timeout.
+    const second = try conn.captureRawFrame(allocator, .{}, null, null, 0);
     try expectGradient.check(second);
     try std.testing.expectEqual(@as(u32, 2), agent.connections.load(.acquire));
     try std.testing.expectEqual(@as(u32, 3), agent.requests.load(.acquire));
-    conn.deinit();
 }
 
 test "effective read timeout always applies the default" {

@@ -3687,8 +3687,8 @@ fn toolCaptureBurst(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
 
     var snaps: std.ArrayList([]u8) = .empty;
     defer for (snaps.items) |s| allocator.free(s);
-    var snap_w: u16 = 0;
-    var snap_h: u16 = 0;
+    var snap_dims: std.ArrayList([2]u16) = .empty;
+    defer snap_dims.deinit(allocator);
     var stamps: std.ArrayList(i64) = .empty;
     defer stamps.deinit(allocator);
     var fb_w: u16 = 0;
@@ -3724,6 +3724,7 @@ fn toolCaptureBurst(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
             }
         }
         var frame: helper.RawFrame = undefined;
+        var acquire_rfb_client = false;
         if (i > 0 and backend == .rfb) {
             const client = rfb_client_opt orelse return error.FramebufferNotReady;
             var comp: ?rfb_client.Framebuffer = null;
@@ -3745,13 +3746,20 @@ fn toolCaptureBurst(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
             if (i == 0) {
                 backend = captured.backend;
                 if (backend == .rfb) {
-                    rfb_client_opt = try getClient(arguments);
+                    acquire_rfb_client = true;
                     frame_ok = !captured.all_black;
                 }
+            } else if (backend == null or backend.? != captured.backend) {
+                // A mid-burst fallback (for example the agent binary channel
+                // became unavailable on a dual endpoint) switches remaining
+                // ticks to the RFB delta path.
+                backend = captured.backend;
+                if (backend == .rfb) acquire_rfb_client = true;
             }
             frame = captured.raw;
         }
         defer frame.deinit();
+        if (acquire_rfb_client) rfb_client_opt = try getClient(arguments);
         const dims = frameDims(&frame) catch |err| {
             const text = try std.fmt.allocPrint(allocator, "ERROR: frame capture returned invalid dimensions: {s}", .{@errorName(err)});
             return errorTextContent(allocator, text);
@@ -3760,10 +3768,16 @@ fn toolCaptureBurst(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
             fb_w = dims.w;
             fb_h = dims.h;
             first_rect = region orelse .{ 0, 0, dims.w, dims.h };
+        } else if (dims.w != fb_w or dims.h != fb_h) {
+            const text = try std.fmt.allocPrint(allocator, "ERROR: display resolution changed during burst capture (started {d}x{d}, got {d}x{d}); no frames returned.", .{ fb_w, fb_h, dims.w, dims.h });
+            return errorTextContent(allocator, text);
         }
-        const rect: [4]u16 = region orelse .{ 0, 0, dims.w, dims.h };
+        const rect: [4]u16 = first_rect;
+        var snap_w: u16 = 0;
+        var snap_h: u16 = 0;
         const snap = try image.snapshotRegionRgbFromRgb(allocator, frame.rgb, dims.w, dims.h, rect[0], rect[1], rect[2], rect[3], scale, &snap_w, &snap_h);
         try snaps.append(allocator, snap);
+        try snap_dims.append(allocator, .{ snap_w, snap_h });
         try stamps.append(allocator, @intCast(timer.read() / std.time.ns_per_ms));
     }
     if (rfb_client_opt) |client| client.drainInflight(200);
@@ -3775,8 +3789,9 @@ fn toolCaptureBurst(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
     var jpegs = std.ArrayList([]u8){};
     defer for (jpegs.items) |j| allocator.free(j);
     while (true) {
-        for (snaps.items) |s| {
-            try jpegs.append(allocator, try image.encodeJpegRgb(allocator, s, snap_w, snap_h, q));
+        for (snaps.items, 0..) |s, idx| {
+            const sd = snap_dims.items[idx];
+            try jpegs.append(allocator, try image.encodeJpegRgb(allocator, s, sd[0], sd[1], q));
         }
         var total: usize = 0;
         for (jpegs.items) |j| total += j.len;
@@ -4172,38 +4187,63 @@ const FrameCaptureOutcome = union(enum) {
     unavailable: anyerror,
 };
 
+const AgentRawPrep = struct {
+    password: ?[]u8,
+
+    fn deinit(self: *AgentRawPrep, allocator: std.mem.Allocator) void {
+        if (self.password) |pw| allocator.free(pw);
+        self.password = null;
+    }
+};
+
+/// Validate that the endpoint's agent advertises the raw frame backend
+/// (protocol 2 feature binary_channel + native raw_frame) and return the
+/// resolved helper password for the capture connection.
+fn prepareAgentRawFrame(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    deadline_ns: u64,
+) !AgentRawPrep {
+    if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
+    const timeout_secs: u32 = if (deadline_ns != 0)
+        (helperTimeoutForDeadline(deadline_ns) orelse return error.CallCancelled)
+    else
+        0;
+    const password = try readHelperPasswordDeadline(allocator, ep, deadline_ns);
+    errdefer if (password) |pw| allocator.free(pw);
+    if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
+    const decision = helperCapabilitiesForCall(ep, if (password) |pw| pw else null, timeout_secs, deadline_ns) catch |err| {
+        if (err == error.CallCancelled) return error.CallCancelled;
+        return err;
+    };
+    defer if (decision.entry) |entry| entry.release();
+    const entry = decision.entry orelse return error.AgentFeatureUnsupported;
+    const caps = entry.available() orelse return error.AgentFeatureUnsupported;
+    if (caps.supportsFeature("binary_channel") != true or
+        caps.supportsNative("raw_frame") != true)
+        return error.AgentFeatureUnsupported;
+    return .{ .password = password };
+}
+
 fn fetchAgentRawFrame(
     allocator: std.mem.Allocator,
     arguments: ?JsonValue,
     req: helper.RawCaptureRequest,
     deadline_ns: u64,
 ) FrameCaptureOutcome {
-    const ep = getEndpoint(arguments) catch |err| return .{ .unsupported = err };
+    const ep = getEndpoint(arguments) catch |err| return .{ .unavailable = err };
     if (!ep.winmcpEnabled()) return .{ .unsupported = error.AgentFeatureUnsupported };
-    if (callCancelled() or deadlineExpired(deadline_ns)) return .{ .unsupported = error.CallCancelled };
-    const timeout_secs: u32 = if (deadline_ns != 0)
-        (helperTimeoutForDeadline(deadline_ns) orelse return .{ .unsupported = error.CallCancelled })
-    else
-        0;
-    const password = readHelperPasswordDeadline(allocator, ep, deadline_ns) catch |err| {
+    var prep = prepareAgentRawFrame(allocator, ep, deadline_ns) catch |err| {
+        if (err == error.CallCancelled or err == error.AgentFeatureUnsupported)
+            return .{ .unsupported = err };
         return .{ .unavailable = err };
     };
-    defer if (password) |pw| allocator.free(pw);
-    if (callCancelled() or deadlineExpired(deadline_ns)) return .{ .unsupported = error.CallCancelled };
-    const decision = helperCapabilitiesForCall(ep, if (password) |pw| pw else null, timeout_secs, deadline_ns) catch |err| {
-        if (err == error.CallCancelled) return .{ .unsupported = error.CallCancelled };
-        return .{ .unsupported = err };
-    };
-    defer if (decision.entry) |entry| entry.release();
-    const entry = decision.entry orelse return .{ .unsupported = error.AgentFeatureUnsupported };
-    const caps = entry.available() orelse return .{ .unsupported = error.AgentFeatureUnsupported };
-    if (caps.supportsFeature("binary_channel") != true or
-        caps.supportsNative("raw_frame") != true)
-        return .{ .unsupported = error.AgentFeatureUnsupported };
+    defer prep.deinit(allocator);
     const h_pool = helper_connections orelse return .{ .unavailable = error.ConnectionFailed };
-    const conn = h_pool.getOrCreate(ep, if (password) |pw| pw else null) catch |err| {
+    const conn = h_pool.getOrCreate(ep, if (prep.password) |pw| pw else null) catch |err| {
         return .{ .unavailable = err };
     };
+    trackHelperConn(conn) catch return .{ .unavailable = error.OutOfMemory };
     const owner: ?*anyopaque = if (tls_cancel) |c| @ptrCast(c) else null;
     const reply = conn.captureRawFrame(allocator, req, helperAbortCheck, owner, deadline_ns) catch |err| {
         if (err == error.CallCancelled) return .{ .unsupported = error.CallCancelled };
@@ -4266,6 +4306,7 @@ fn captureFrame(
     highlight: bool,
     deadline_ns: u64,
 ) FrameCaptureOutcome {
+    if (callCancelled() or deadlineExpired(deadline_ns)) return .{ .unsupported = error.CallCancelled };
     const agent_outcome = fetchAgentRawFrame(allocator, arguments, .{
         .cursor = cursor_mode,
         .cursor_highlight = cursor_mode == 1 and highlight,
@@ -4275,12 +4316,14 @@ fn captureFrame(
         .rejected => |msg| return .{ .rejected = msg },
         .unsupported => |err| {
             if (err == error.CallCancelled) return .{ .unsupported = err };
+            if (callCancelled() or deadlineExpired(deadline_ns)) return .{ .unsupported = error.CallCancelled };
             const ep = getEndpoint(arguments) catch return .{ .unsupported = err };
             if (!ep.vncEnabled()) return .{ .unsupported = err };
             return captureRfbFrame(allocator, arguments, cursor_mode, highlight);
         },
         .unavailable => |err| {
             if (err == error.CallCancelled) return .{ .unsupported = err };
+            if (callCancelled() or deadlineExpired(deadline_ns)) return .{ .unsupported = error.CallCancelled };
             const ep = getEndpoint(arguments) catch return .{ .unavailable = err };
             if (!ep.vncEnabled()) return .{ .unavailable = err };
             return captureRfbFrame(allocator, arguments, cursor_mode, highlight);
@@ -7591,23 +7634,13 @@ fn getFloat(obj: std.json.ObjectMap, key: []const u8) ?f64 {
     return null;
 }
 
-/// Current framebuffer dimensions for the endpoint in these arguments.
-/// VNC endpoints keep using handshake dimensions right after connect; agent
-/// endpoints use the primary monitor from screen_info.
-fn currentDims(
+const ScreenDims = struct { w: u16, h: u16 };
+
+fn agentScreenDims(
     allocator: std.mem.Allocator,
     arguments: ?JsonValue,
     deadline_ns: u64,
-) !struct { w: u16, h: u16 } {
-    const ep = try getEndpoint(arguments);
-    if (ep.vncEnabled()) {
-        if (getClient(arguments)) |client| {
-            return .{ .w = client.width, .h = client.height };
-        } else |err| {
-            if (!ep.winmcpEnabled()) return err;
-        }
-    }
-    if (!ep.winmcpEnabled()) return error.AgentFeatureUnsupported;
+) !ScreenDims {
     const timeout_secs: u32 = if (deadline_ns != 0)
         (helperTimeoutForDeadline(deadline_ns) orelse return error.CallCancelled)
     else
@@ -7643,6 +7676,41 @@ fn currentDims(
         wv.integer > 65535 or hv.integer > 65535)
         return error.InvalidHelperReply;
     return .{ .w = @intCast(wv.integer), .h = @intCast(hv.integer) };
+}
+
+/// Current framebuffer dimensions for the endpoint in these arguments.
+/// Follow the same backend selection as captureFrame: when the agent
+/// advertises binary_channel + native raw_frame, use its primary monitor from
+/// screen_info; otherwise use RFB handshake dimensions when VNC is enabled,
+/// falling back to agent screen_info for agent-only endpoints.
+fn currentDims(
+    allocator: std.mem.Allocator,
+    arguments: ?JsonValue,
+    deadline_ns: u64,
+) !ScreenDims {
+    const ep = try getEndpoint(arguments);
+    if (ep.winmcpEnabled()) {
+        if (prepareAgentRawFrame(allocator, ep, deadline_ns)) |prep_value| {
+            var prep = prep_value;
+            prep.deinit(allocator);
+            if (agentScreenDims(allocator, arguments, deadline_ns)) |dims| {
+                return dims;
+            } else |err| {
+                if (!ep.vncEnabled()) return err;
+            }
+        } else |err| {
+            if (err == error.CallCancelled) return error.CallCancelled;
+        }
+    }
+    if (ep.vncEnabled()) {
+        if (getClient(arguments)) |client| {
+            return .{ .w = client.width, .h = client.height };
+        } else |err| {
+            if (!ep.winmcpEnabled()) return err;
+        }
+    }
+    if (!ep.winmcpEnabled()) return error.AgentFeatureUnsupported;
+    return agentScreenDims(allocator, arguments, deadline_ns);
 }
 
 const ResolvedCoords = struct { x: u16, y: u16, note: []const u8 };
@@ -9120,6 +9188,8 @@ const RawBackendAgent = struct {
     mode: Mode = .frame,
     frame_w: u32 = 64,
     frame_h: u32 = 48,
+    second_frame_w: ?u32 = null,
+    second_frame_h: ?u32 = null,
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     thread: ?std.Thread = null,
     connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -9227,13 +9297,16 @@ const RawBackendAgent = struct {
             try stream.writeAll(msg);
             return;
         }
-        const pixel_len = @as(usize, self.frame_w) * @as(usize, self.frame_h) * 3;
+        const request_index = self.binary_requests.load(.acquire) -| 1;
+        const use_w = if (request_index > 0) (self.second_frame_w orelse self.frame_w) else self.frame_w;
+        const use_h = if (request_index > 0) (self.second_frame_h orelse self.frame_h) else self.frame_h;
+        const pixel_len = @as(usize, use_w) * @as(usize, use_h) * 3;
         hdr[4] = 3;
         std.mem.writeInt(u32, hdr[12..16], @intCast(12 + pixel_len), .little);
         try stream.writeAll(&hdr);
         var raw_hdr: [12]u8 = undefined;
-        std.mem.writeInt(u32, raw_hdr[0..4], self.frame_w, .little);
-        std.mem.writeInt(u32, raw_hdr[4..8], self.frame_h, .little);
+        std.mem.writeInt(u32, raw_hdr[0..4], use_w, .little);
+        std.mem.writeInt(u32, raw_hdr[4..8], use_h, .little);
         std.mem.writeInt(u32, raw_hdr[8..12], 0, .little);
         try stream.writeAll(&raw_hdr);
         var chunk_buf: [2048]u8 = undefined;
@@ -9313,6 +9386,8 @@ const RfbFrameFixture = struct {
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     thread: ?std.Thread = null,
     connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    full_requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    incremental_requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     fn init() !RfbFrameFixture {
         var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
@@ -9391,7 +9466,14 @@ const RfbFrameFixture = struct {
                     else => return,
                 }
                 if (plen < need) break;
-                if (typ == 3) sendFrameUpdate(s) catch return;
+                if (typ == 3) {
+                    if (buf[1] == 0) {
+                        _ = self.full_requests.fetchAdd(1, .acq_rel);
+                    } else {
+                        _ = self.incremental_requests.fetchAdd(1, .acq_rel);
+                    }
+                    sendFrameUpdate(s) catch return;
+                }
                 const rest = plen - need;
                 std.mem.copyForwards(u8, buf[0..rest], buf[need..plen]);
                 plen = rest;
@@ -17380,6 +17462,58 @@ test "captureFrame falls back to RFB when agent lacks binary_channel" {
     try std.testing.expectEqual(@as(u32, 1), rfb.connections.load(.acquire));
 }
 
+test "burst rejects mid-burst resolution change without returning frames" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var asset_arena = std.heap.ArenaAllocator.init(allocator);
+    defer asset_arena.deinit();
+    const caps = try testV2Caps(asset_arena.allocator(), .{
+        .commands = "\"capabilities\",\"screen_info\",\"screenshot\"",
+        .native = "\"screenshot\",\"raw_frame\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\"]",
+        .features = "\"command_families\",\"binary_channel\"",
+    });
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = RawBackendAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities = caps,
+        .second_frame_w = 80,
+        .second_frame_h = 60,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const res = try toolCaptureBurst(arena.allocator(), try testArgs(arena.allocator(), "{\"count\":2,\"interval_ms\":50}"));
+    try std.testing.expect(res.object.get("isError").?.bool);
+    const text = resultText(res);
+    try std.testing.expect(std.mem.indexOf(u8, text, "display resolution changed during burst capture (started 64x48, got 80x60)") != null);
+    try std.testing.expectEqual(@as(usize, 1), res.object.get("content").?.array.items.len);
+    try std.testing.expectEqual(@as(u32, 2), agent.binary_requests.load(.acquire));
+}
+
 test "burst capture keeps RFB incremental path when agent lacks binary_channel" {
     tool_globals_mutex.lock();
     defer tool_globals_mutex.unlock();
@@ -17437,6 +17571,8 @@ test "burst capture keeps RFB incremental path when agent lacks binary_channel" 
     try std.testing.expectEqual(@as(u32, 0), agent.screenshot_calls.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), pool.entries.count());
     try std.testing.expectEqual(@as(u32, 1), rfb.connections.load(.acquire));
+    try std.testing.expect(rfb.full_requests.load(.acquire) <= 2);
+    try std.testing.expect(rfb.incremental_requests.load(.acquire) >= 6);
 }
 
 test "captureFrame prefers agent binary channel over configured RFB" {
@@ -17494,6 +17630,12 @@ test "captureFrame prefers agent binary channel over configured RFB" {
     try std.testing.expectEqual(@as(u32, 1), agent.binary_requests.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), pool.entries.count());
     try std.testing.expectEqual(@as(u32, 0), rfb.connections.load(.acquire));
+
+    const dims = try currentDims(arena.allocator(), null, nowNs() + 10 * std.time.ns_per_s);
+    try std.testing.expectEqual(@as(u16, 64), dims.w);
+    try std.testing.expectEqual(@as(u16, 48), dims.h);
+    try std.testing.expectEqual(@as(usize, 0), pool.entries.count());
+    try std.testing.expectEqual(@as(u32, 0), rfb.connections.load(.acquire));
 }
 
 test "agent-only currentDims reads primary monitor from screen_info" {
@@ -17541,4 +17683,205 @@ test "agent-only currentDims reads primary monitor from screen_info" {
     try std.testing.expectEqual(@as(u16, 900), dims.h);
     try std.testing.expectEqual(@as(u32, 1), agent.screen_info_requests.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), agent.binary_handshakes.load(.acquire));
+}
+
+test "dual endpoint calibration follows agent raw frame dimensions" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+    cal.setClientIdentity("rawdual", "1.0");
+    defer cal.resetClientIdentity();
+
+    var rfb = try RfbFrameFixture.init();
+    defer rfb.close();
+    try rfb.start();
+
+    var asset_arena = std.heap.ArenaAllocator.init(allocator);
+    defer asset_arena.deinit();
+    const caps = try testV2Caps(asset_arena.allocator(), .{
+        .commands = "\"capabilities\",\"screen_info\",\"screenshot\"",
+        .native = "\"screenshot\",\"raw_frame\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\"]",
+        .features = "\"command_families\",\"binary_channel\"",
+        .monitors = "[{\"x\":0,\"y\":0,\"w\":64,\"h\":48,\"primary\":true}]",
+    });
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = RawBackendAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities = caps,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"dual\",\"host\":\"127.0.0.1\",\"port\":{d},\"helper_port\":{d},\"default\":true}}]}}",
+        .{ rfb.listener.listen_address.getPort(), agent.listener.listen_address.getPort() },
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        calResetPendingP();
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    // Redirect the calibration store into the test tmp dir.
+    try tmp.dir.makeDir("xdg");
+    const tmp_path = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_path);
+    const xdg = try std.fmt.allocPrintSentinel(allocator, "{s}/xdg", .{tmp_path}, 0);
+    defer allocator.free(xdg);
+    const prev_xdg = std.process.getEnvVarOwned(allocator, "XDG_CONFIG_HOME") catch null;
+    try std.testing.expectEqual(@as(c_int, 0), setenv("XDG_CONFIG_HOME", xdg.ptr, 1));
+    defer {
+        _ = unsetenv("XDG_CONFIG_HOME");
+        if (prev_xdg) |v| {
+            const vz = std.fmt.allocPrintSentinel(allocator, "{s}", .{v}, 0) catch null;
+            if (vz) |z| {
+                _ = setenv("XDG_CONFIG_HOME", z.ptr, 1);
+                allocator.free(z);
+            }
+            allocator.free(v);
+        }
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    // RFB is configured at 8x8, the agent raw backend is 64x48; every
+    // dimension consumer must follow the agent capture backend.
+    const dims = try currentDims(arena.allocator(), null, nowNs() + 10 * std.time.ns_per_s);
+    try std.testing.expectEqual(@as(u16, 64), dims.w);
+    try std.testing.expectEqual(@as(u16, 48), dims.h);
+    try std.testing.expectEqual(@as(usize, 0), pool.entries.count());
+    try std.testing.expectEqual(@as(u32, 0), rfb.connections.load(.acquire));
+
+    const start = try toolCalibrate(arena.allocator(), try testArgs(arena.allocator(), "{\"action\":\"start\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(start), "Calibration round 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(start), "(64x48 framebuffer)") != null);
+    try std.testing.expectEqual(@as(u32, 1), agent.binary_requests.load(.acquire));
+
+    const submit_args = try testArgs(arena.allocator(),
+        \\{"action":"submit","samples":[{"id":"M1","x":8,"y":6},{"id":"M2","x":32,"y":6},{"id":"M3","x":56,"y":6},{"id":"M4","x":8,"y":24},{"id":"M5","x":32,"y":24},{"id":"M6","x":56,"y":24},{"id":"M7","x":8,"y":42},{"id":"M8","x":32,"y":42},{"id":"M9","x":56,"y":42}]}
+    );
+    const submit = try toolCalibrate(arena.allocator(), submit_args);
+    try std.testing.expect(std.mem.startsWith(u8, resultText(submit), "Calibration fit OK"));
+
+    const commit = try toolCalibrate(arena.allocator(), try testArgs(arena.allocator(), "{\"action\":\"commit\"}"));
+    try std.testing.expect(std.mem.startsWith(u8, resultText(commit), "Calibration saved"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(commit), "resolution=64x48") != null);
+
+    const status = try toolCalibrate(arena.allocator(), try testArgs(arena.allocator(), "{\"action\":\"status\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(status), "current resolution: 64x48") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(status), "record: id=") != null);
+
+    const probe = try toolProbe(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":10,\"coordinate_space\":\"calibrated\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(probe), "mapped to framebuffer (10,10)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(probe), "Resolution: 64x48 pixels") != null);
+    try std.testing.expectEqual(@as(u32, 2), agent.binary_requests.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), pool.entries.count());
+
+    const clear = try toolCalibrate(arena.allocator(), try testArgs(arena.allocator(), "{\"action\":\"clear\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(clear), "Calibration cleared") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(clear), "64x48") != null);
+
+    const status_after = try toolCalibrate(arena.allocator(), try testArgs(arena.allocator(), "{\"action\":\"status\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(status_after), "current resolution: 64x48") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(status_after), "record: none") != null);
+    try std.testing.expectEqual(@as(u32, 0), rfb.connections.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), pool.entries.count());
+}
+
+test "calibrate refine round captures raw frames and rejects resolution change" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var asset_arena = std.heap.ArenaAllocator.init(allocator);
+    defer asset_arena.deinit();
+    const caps = try testV2Caps(asset_arena.allocator(), .{
+        .commands = "\"capabilities\",\"screen_info\",\"screenshot\"",
+        .native = "\"screenshot\",\"raw_frame\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\"]",
+        .features = "\"command_families\",\"binary_channel\"",
+    });
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = RawBackendAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities = caps,
+        .frame_w = 256,
+        .frame_h = 256,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        calResetPendingP();
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    const makePending = struct {
+        fn run(width: u16, height: u16) !void {
+            var markers = try global_allocator.alloc(CalMarker, 4);
+            const coords = [4][2]u16{ .{ 100, 100 }, .{ 200, 100 }, .{ 100, 200 }, .{ 200, 200 } };
+            for (coords, 0..) |c, idx| {
+                const id = try std.fmt.allocPrint(global_allocator, "M{d}", .{idx + 1});
+                markers[idx] = .{ .id = id, .fb_x = c[0], .fb_y = c[1] };
+            }
+            pending_cal = .{
+                .endpoint_id = try global_allocator.dupe(u8, "agent"),
+                .width = width,
+                .height = height,
+                .rounds = 1,
+                .markers = markers,
+            };
+        }
+    };
+    try makePending.run(256, 256);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const poor_samples =
+        \\{"action":"submit","samples":[{"id":"M1","x":10,"y":10},{"id":"M2","x":20,"y":10},{"id":"M3","x":10,"y":20},{"id":"M4","x":25,"y":25}]}
+    ;
+    const refine = try toolCalibrate(arena.allocator(), try testArgs(arena.allocator(), poor_samples));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(refine), "Fit so far") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(refine), "Resolution: 256x256 pixels") != null);
+    try std.testing.expectEqual(@as(u32, 2), pending_cal.?.rounds);
+    try std.testing.expectEqual(@as(u32, 1), agent.binary_requests.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), agent.screenshot_requests.load(.acquire));
+
+    calResetPendingP();
+    try makePending.run(128, 128);
+    const mismatch = try toolCalibrate(arena.allocator(), try testArgs(arena.allocator(), poor_samples));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(mismatch), "display resolution changed while calibration is in progress") != null);
+    try std.testing.expectEqual(@as(u32, 2), agent.binary_requests.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), pool.entries.count());
 }

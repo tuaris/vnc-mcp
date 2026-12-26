@@ -310,6 +310,8 @@ pub fn encodeJpegWithLabeledMarkersRgb(
 
 /// Encode raw packed RGB888 as JPEG.
 pub fn encodeJpegRgb(allocator: std.mem.Allocator, rgb: []const u8, w: u16, h: u16, quality: u8) ![]u8 {
+    if (w == 0 or h == 0 or @as(usize, w) * @as(usize, h) * 3 > rgb.len)
+        return error.InvalidImageData;
     var ctx = WriteContext{ .allocator = allocator };
     errdefer ctx.deinit();
 
