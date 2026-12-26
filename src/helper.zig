@@ -531,6 +531,43 @@ pub const RawCaptureReply = union(enum) {
     rejected: []u8,
 };
 
+pub const StreamStartRequest = struct {
+    fps: u16 = 10,
+    monitor: ?u32 = null,
+    x: i32 = 0,
+    y: i32 = 0,
+    w: i32 = 0,
+    h: i32 = 0,
+    cursor: u8 = 0,
+    cursor_highlight: bool = false,
+};
+
+pub const StreamInfo = struct {
+    width: u32,
+    height: u32,
+    fps: u16,
+    interval_ms: u16,
+    sequence: u32,
+};
+
+pub const StreamStartReply = union(enum) {
+    started: StreamInfo,
+    /// Agent rejected the stream start; owned message text.
+    rejected: []u8,
+};
+
+pub const StreamFrame = struct {
+    raw: RawFrame,
+    sequence: u32,
+    timestamp_ms: u64,
+};
+
+pub const StreamGetReply = union(enum) {
+    frame: StreamFrame,
+    /// Agent rejected the stream read; owned message text.
+    rejected: []u8,
+};
+
 pub const binary_frame_max_request: usize = 65536;
 /// Protocol maximum response frame payload (32 MiB).
 pub const binary_frame_max_payload_hard: usize = 32 * 1024 * 1024;
@@ -539,6 +576,14 @@ const binary_frame_max_error_json: u32 = 256 * 1024;
 const binary_default_capture_timeout_ns: u64 = 60 * std.time.ns_per_s;
 const binary_header_size: usize = 16;
 const binary_raw_header_size: usize = 12;
+const binary_stream_header_size: usize = 24;
+
+const StreamWireReply = struct {
+    stream: std.net.Stream,
+    id: u32,
+    typ: u8,
+    len: u32,
+};
 
 fn binaryReadExact(
     stream: std.net.Stream,
@@ -1209,6 +1254,304 @@ pub const HelperConnection = struct {
             }
             return err;
         }
+    }
+
+    fn binaryStreamSendLocked(
+        self: *HelperConnection,
+        payload: []const u8,
+        abort: ?AbortCheck,
+        abort_ctx: ?*anyopaque,
+        deadline_ns: u64,
+    ) !StreamWireReply {
+        const stream = try self.ensureBinaryConnectedLocked(abort, abort_ctx, deadline_ns);
+        if (self.binary_next_id == 0 or self.binary_next_id > 2147483647) {
+            self.closeBinaryLocked();
+            return error.ConnectionFailed;
+        }
+        const id = self.binary_next_id;
+        self.binary_next_id += 1;
+        var hdr: [binary_header_size]u8 = undefined;
+        @memcpy(hdr[0..4], "WBM1");
+        hdr[4] = 1;
+        hdr[5] = 0;
+        hdr[6] = 0;
+        hdr[7] = 0;
+        std.mem.writeInt(u32, hdr[8..12], id, .little);
+        std.mem.writeInt(u32, hdr[12..16], @intCast(payload.len), .little);
+        var wrote_any = false;
+        writeAllDeadline(stream, &hdr, abort, abort_ctx, deadline_ns, &wrote_any) catch |err| {
+            self.closeBinaryLocked();
+            if (err == error.CallCancelled and !wrote_any) return error.CallCancelled;
+            return error.ConnectionFailed;
+        };
+        writeAllDeadline(stream, payload, abort, abort_ctx, deadline_ns, &wrote_any) catch |err| {
+            self.closeBinaryLocked();
+            if (err == error.CallCancelled and !wrote_any) return error.CallCancelled;
+            return error.ConnectionFailed;
+        };
+        var resp_hdr: [binary_header_size]u8 = undefined;
+        binaryReadExact(stream, &resp_hdr, abort, abort_ctx, deadline_ns) catch |err| {
+            self.closeBinaryLocked();
+            return err;
+        };
+        if (!std.mem.eql(u8, resp_hdr[0..4], "WBM1") or
+            resp_hdr[4] < 2 or resp_hdr[4] > 4 or
+            resp_hdr[5] != 0 or resp_hdr[6] != 0 or resp_hdr[7] != 0)
+        {
+            self.closeBinaryLocked();
+            return error.InvalidHelperReply;
+        }
+        const resp_id = std.mem.readInt(u32, resp_hdr[8..12], .little);
+        const resp_len = std.mem.readInt(u32, resp_hdr[12..16], .little);
+        if (resp_id != id or resp_id == 0 or resp_len == 0 or resp_len > self.binary_max_frame) {
+            self.closeBinaryLocked();
+            return error.InvalidHelperReply;
+        }
+        return .{ .stream = stream, .id = id, .typ = resp_hdr[4], .len = resp_len };
+    }
+
+    /// Start a bounded agent capture stream over the protocol 2 binary
+    /// channel. The stream is owned by this helper connection and stops on
+    /// streamStop or channel close/agent shutdown.
+    pub fn streamStart(
+        self: *HelperConnection,
+        allocator: std.mem.Allocator,
+        req: StreamStartRequest,
+        abort: ?AbortCheck,
+        abort_ctx: ?*anyopaque,
+        deadline_ns: u64,
+    ) !StreamStartReply {
+        while (!self.binary_mutex.tryLock()) {
+            if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+            std.Thread.sleep(2 * std.time.ns_per_ms);
+        }
+        defer self.binary_mutex.unlock();
+        if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+        var payload_buf: [256]u8 = undefined;
+        const highlight: u8 = if (req.cursor_highlight) 1 else 0;
+        const payload = if (req.monitor) |mid|
+            std.fmt.bufPrint(
+                &payload_buf,
+                "{{\"command\":\"stream_start\",\"fps\":{d},\"monitor\":{d},\"x\":{d},\"y\":{d},\"w\":{d},\"h\":{d},\"cursor\":{d},\"cursor_highlight\":{d}}}",
+                .{ req.fps, mid, req.x, req.y, req.w, req.h, req.cursor, highlight },
+            ) catch return error.OutOfMemory
+        else
+            std.fmt.bufPrint(
+                &payload_buf,
+                "{{\"command\":\"stream_start\",\"fps\":{d},\"x\":{d},\"y\":{d},\"w\":{d},\"h\":{d},\"cursor\":{d},\"cursor_highlight\":{d}}}",
+                .{ req.fps, req.x, req.y, req.w, req.h, req.cursor, highlight },
+            ) catch return error.OutOfMemory;
+        const reply = try self.binaryStreamSendLocked(payload, abort, abort_ctx, deadline_ns);
+        if (reply.typ != 2) {
+            self.closeBinaryLocked();
+            return error.InvalidHelperReply;
+        }
+        const json = allocator.alloc(u8, reply.len) catch |err| {
+            self.closeBinaryLocked();
+            return err;
+        };
+        defer allocator.free(json);
+        binaryReadExact(reply.stream, json, abort, abort_ctx, deadline_ns) catch |err| {
+            self.closeBinaryLocked();
+            return err;
+        };
+        const StreamStartEnvelope = struct {
+            status: []const u8,
+            message: ?[]const u8 = null,
+            data: ?struct {
+                width: i64,
+                height: i64,
+                fps: i64,
+                interval_ms: i64,
+                sequence: i64,
+            } = null,
+        };
+        const parsed = std.json.parseFromSlice(StreamStartEnvelope, self.allocator, json, .{
+            .ignore_unknown_fields = true,
+            .duplicate_field_behavior = .@"error",
+        }) catch {
+            self.closeBinaryLocked();
+            return error.InvalidHelperReply;
+        };
+        defer parsed.deinit();
+        if (std.mem.eql(u8, parsed.value.status, "error")) {
+            const msg = parsed.value.message orelse "agent rejected capture stream start";
+            return .{ .rejected = allocator.dupe(u8, msg) catch |err| return err };
+        }
+        if (!std.mem.eql(u8, parsed.value.status, "ok")) {
+            self.closeBinaryLocked();
+            return error.InvalidHelperReply;
+        }
+        const d = parsed.value.data orelse {
+            self.closeBinaryLocked();
+            return error.InvalidHelperReply;
+        };
+        if (d.width <= 0 or d.height <= 0 or d.width > 65535 or d.height > 65535 or
+            d.fps <= 0 or d.fps > 30 or d.interval_ms <= 0 or d.interval_ms > 1000 or
+            d.sequence <= 0 or d.sequence > 2147483647 or
+            @as(u64, @intCast(d.width)) * @as(u64, @intCast(d.height)) > binary_frame_max_pixels)
+        {
+            self.closeBinaryLocked();
+            return error.InvalidHelperReply;
+        }
+        return .{ .started = .{
+            .width = @intCast(d.width),
+            .height = @intCast(d.height),
+            .fps = @intCast(d.fps),
+            .interval_ms = @intCast(d.interval_ms),
+            .sequence = @intCast(d.sequence),
+        } };
+    }
+
+    /// Read the latest frame from the capture stream. When after_seq is set,
+    /// waits up to timeout_ms for a newer sequence (drop-oldest cache returns
+    /// the latest frame when the wait ends).
+    pub fn streamGet(
+        self: *HelperConnection,
+        allocator: std.mem.Allocator,
+        after_seq: ?u32,
+        timeout_ms: u32,
+        abort: ?AbortCheck,
+        abort_ctx: ?*anyopaque,
+        deadline_ns: u64,
+    ) !StreamGetReply {
+        while (!self.binary_mutex.tryLock()) {
+            if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+            std.Thread.sleep(2 * std.time.ns_per_ms);
+        }
+        defer self.binary_mutex.unlock();
+        if (shouldAbort(abort, abort_ctx, deadline_ns)) return error.CallCancelled;
+        var payload_buf: [192]u8 = undefined;
+        const payload = if (after_seq) |seq|
+            std.fmt.bufPrint(
+                &payload_buf,
+                "{{\"command\":\"stream_get\",\"after_seq\":{d},\"timeout_ms\":{d}}}",
+                .{ seq, timeout_ms },
+            ) catch return error.OutOfMemory
+        else
+            std.fmt.bufPrint(
+                &payload_buf,
+                "{{\"command\":\"stream_get\",\"timeout_ms\":{d}}}",
+                .{timeout_ms},
+            ) catch return error.OutOfMemory;
+        const reply = try self.binaryStreamSendLocked(payload, abort, abort_ctx, deadline_ns);
+        if (reply.typ == 2) {
+            const json = allocator.alloc(u8, reply.len) catch |err| {
+                self.closeBinaryLocked();
+                return err;
+            };
+            defer allocator.free(json);
+            binaryReadExact(reply.stream, json, abort, abort_ctx, deadline_ns) catch |err| {
+                self.closeBinaryLocked();
+                return err;
+            };
+            const ErrorEnvelope = struct {
+                status: []const u8,
+                message: ?[]const u8 = null,
+            };
+            const parsed = std.json.parseFromSlice(ErrorEnvelope, self.allocator, json, .{
+                .ignore_unknown_fields = true,
+                .duplicate_field_behavior = .@"error",
+            }) catch {
+                self.closeBinaryLocked();
+                return error.InvalidHelperReply;
+            };
+            defer parsed.deinit();
+            if (std.mem.eql(u8, parsed.value.status, "error")) {
+                const msg = parsed.value.message orelse "agent capture stream failed";
+                return .{ .rejected = allocator.dupe(u8, msg) catch |err| return err };
+            }
+            self.closeBinaryLocked();
+            return error.InvalidHelperReply;
+        }
+        if (reply.typ != 4) {
+            self.closeBinaryLocked();
+            return error.InvalidHelperReply;
+        }
+        if (reply.len < binary_stream_header_size) {
+            self.closeBinaryLocked();
+            return error.InvalidHelperReply;
+        }
+        var sh: [binary_stream_header_size]u8 = undefined;
+        binaryReadExact(reply.stream, &sh, abort, abort_ctx, deadline_ns) catch |err| {
+            self.closeBinaryLocked();
+            return err;
+        };
+        const width = std.mem.readInt(u32, sh[0..4], .little);
+        const height = std.mem.readInt(u32, sh[4..8], .little);
+        const format = std.mem.readInt(u32, sh[8..12], .little);
+        const sequence = std.mem.readInt(u32, sh[12..16], .little);
+        const timestamp_ms = std.mem.readInt(u64, sh[16..24], .little);
+        if (format != 0 or width == 0 or height == 0 or sequence == 0 or
+            @as(u64, width) * @as(u64, height) > binary_frame_max_pixels)
+        {
+            self.closeBinaryLocked();
+            return error.InvalidHelperReply;
+        }
+        const pixel_len64 = @as(u64, width) * @as(u64, height) * 3;
+        if (pixel_len64 + binary_stream_header_size != reply.len) {
+            self.closeBinaryLocked();
+            return error.InvalidHelperReply;
+        }
+        const pixel_len: usize = @intCast(pixel_len64);
+        const rgb = allocator.alloc(u8, pixel_len) catch |err| {
+            self.closeBinaryLocked();
+            return err;
+        };
+        binaryReadExact(reply.stream, rgb, abort, abort_ctx, deadline_ns) catch |err| {
+            allocator.free(rgb);
+            self.closeBinaryLocked();
+            return err;
+        };
+        return .{ .frame = .{
+            .raw = .{
+                .allocator = allocator,
+                .width = width,
+                .height = height,
+                .rgb = rgb,
+            },
+            .sequence = sequence,
+            .timestamp_ms = timestamp_ms,
+        } };
+    }
+
+    /// Best-effort stop of the capture stream over the existing binary
+    /// channel with an internal bounded deadline.
+    pub fn streamStop(self: *HelperConnection, allocator: std.mem.Allocator) void {
+        const deadline_ns = monotonic.nowNs() + 5 * std.time.ns_per_s;
+        while (!self.binary_mutex.tryLock()) {
+            if (monotonic.nowNs() >= deadline_ns) return;
+            std.Thread.sleep(2 * std.time.ns_per_ms);
+        }
+        defer self.binary_mutex.unlock();
+        if (self.binary_stream == null) return;
+        const payload = "{\"command\":\"stream_stop\"}";
+        const reply = self.binaryStreamSendLocked(payload, null, null, deadline_ns) catch {
+            self.closeBinaryLocked();
+            return;
+        };
+        if (reply.typ != 2) {
+            self.closeBinaryLocked();
+            return;
+        }
+        const json = allocator.alloc(u8, reply.len) catch {
+            self.closeBinaryLocked();
+            return;
+        };
+        defer allocator.free(json);
+        binaryReadExact(reply.stream, json, null, null, deadline_ns) catch {
+            self.closeBinaryLocked();
+            return;
+        };
+        const Envelope = struct { status: []const u8 };
+        const parsed = std.json.parseFromSlice(Envelope, self.allocator, json, .{
+            .ignore_unknown_fields = true,
+        }) catch {
+            self.closeBinaryLocked();
+            return;
+        };
+        defer parsed.deinit();
+        if (!std.mem.eql(u8, parsed.value.status, "ok")) self.closeBinaryLocked();
     }
 
     pub fn disconnect(self: *HelperConnection) void {
@@ -3479,6 +3822,176 @@ test "binary channel captures raw frame, reuses after rejection, reconnects afte
     try expectGradient.check(second);
     try std.testing.expectEqual(@as(u32, 2), agent.connections.load(.acquire));
     try std.testing.expectEqual(@as(u32, 3), agent.requests.load(.acquire));
+}
+
+test "binary channel capture stream starts gets and stops" {
+    const allocator = std.testing.allocator;
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{ .reuse_address = true });
+    defer listener.deinit();
+
+    var stop = std.atomic.Value(bool).init(false);
+    const StreamAgent = struct {
+        listener: std.net.Server,
+        stop: *std.atomic.Value(bool),
+        request_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        requests: [8][256]u8 = undefined,
+        request_lens: [8]usize = [_]usize{0} ** 8,
+        get_count: u32 = 0,
+
+        fn readLine(stream: std.net.Stream, out: []u8, max: usize) ![]u8 {
+            var n: usize = 0;
+            while (n < max) {
+                var b: [1]u8 = undefined;
+                if (try stream.read(&b) == 0) return error.EndOfStream;
+                if (b[0] == '\n') return out[0..n];
+                out[n] = b[0];
+                n += 1;
+            }
+            return error.LineTooLong;
+        }
+
+        fn readExact(stream: std.net.Stream, out: []u8) !void {
+            var n: usize = 0;
+            while (n < out.len) {
+                const got = try stream.read(out[n..]);
+                if (got == 0) return error.EndOfStream;
+                n += got;
+            }
+        }
+
+        fn sendJson(stream: std.net.Stream, id: u32, msg: []const u8) !void {
+            var hdr: [16]u8 = undefined;
+            @memcpy(hdr[0..4], "WBM1");
+            hdr[4] = 2;
+            hdr[5] = 0;
+            hdr[6] = 0;
+            hdr[7] = 0;
+            std.mem.writeInt(u32, hdr[8..12], id, .little);
+            std.mem.writeInt(u32, hdr[12..16], @intCast(msg.len), .little);
+            try stream.writeAll(&hdr);
+            try stream.writeAll(msg);
+        }
+
+        fn serve(self: *@This(), s: std.net.Stream) void {
+            defer s.close();
+            var line_buf: [512]u8 = undefined;
+            const handshake = readLine(s, &line_buf, line_buf.len) catch return;
+            if (!std.mem.eql(u8, handshake, "{\"command\":\"binary_channel\",\"version\":1}"))
+                return;
+            s.writeAll("{\"status\":\"ok\",\"data\":{\"channel\":\"binary\",\"version\":1,\"header_size\":16,\"max_request_bytes\":65536,\"max_frame_bytes\":33554432,\"raw_format\":\"rgb888\"}}\n") catch return;
+            while (!self.stop.load(.acquire)) {
+                var hdr: [16]u8 = undefined;
+                readExact(s, &hdr) catch return;
+                if (!std.mem.eql(u8, hdr[0..4], "WBM1") or hdr[4] != 1) return;
+                const id = std.mem.readInt(u32, hdr[8..12], .little);
+                const len = std.mem.readInt(u32, hdr[12..16], .little);
+                if (len == 0 or len > 512) return;
+                var payload: [512]u8 = undefined;
+                readExact(s, payload[0..len]) catch return;
+                const idx = self.request_count.fetchAdd(1, .acq_rel);
+                if (idx < self.requests.len) {
+                    const n = @min(@as(usize, len), self.requests[0].len);
+                    @memcpy(self.requests[idx][0..n], payload[0..n]);
+                    self.request_lens[idx] = n;
+                }
+                if (std.mem.indexOf(u8, payload[0..len], "\"command\":\"stream_start\"") != null) {
+                    sendJson(s, id, "{\"status\":\"ok\",\"data\":{\"width\":2,\"height\":2,\"fps\":10,\"interval_ms\":100,\"sequence\":1}}") catch return;
+                } else if (std.mem.indexOf(u8, payload[0..len], "\"command\":\"stream_get\"") != null) {
+                    self.get_count += 1;
+                    const seq = self.get_count + 1;
+                    var out: [16]u8 = undefined;
+                    @memcpy(out[0..4], "WBM1");
+                    out[4] = 4;
+                    out[5] = 0;
+                    out[6] = 0;
+                    out[7] = 0;
+                    std.mem.writeInt(u32, out[8..12], id, .little);
+                    std.mem.writeInt(u32, out[12..16], @intCast(24 + 12), .little);
+                    s.writeAll(&out) catch return;
+                    var sh: [24]u8 = undefined;
+                    std.mem.writeInt(u32, sh[0..4], 2, .little);
+                    std.mem.writeInt(u32, sh[4..8], 2, .little);
+                    std.mem.writeInt(u32, sh[8..12], 0, .little);
+                    std.mem.writeInt(u32, sh[12..16], seq, .little);
+                    std.mem.writeInt(u64, sh[16..24], 4240 + seq, .little);
+                    s.writeAll(&sh) catch return;
+                    var rgb: [12]u8 = undefined;
+                    for (0..12) |i| rgb[i] = @intCast(i + 1);
+                    s.writeAll(&rgb) catch return;
+                } else if (std.mem.indexOf(u8, payload[0..len], "\"command\":\"stream_stop\"") != null) {
+                    sendJson(s, id, "{\"status\":\"ok\"}") catch return;
+                } else {
+                    return;
+                }
+            }
+        }
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = self.listener.stream.handle,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.poll(&pfd, 20) catch return;
+                if (rc == 0) continue;
+                const conn = self.listener.accept() catch return;
+                self.serve(conn.stream);
+            }
+        }
+    };
+    var agent = StreamAgent{ .listener = listener, .stop = &stop };
+    const agent_thread = try std.Thread.spawn(.{}, StreamAgent.run, .{&agent});
+    defer {
+        stop.store(true, .release);
+        agent_thread.join();
+    }
+
+    var conn = try HelperConnection.init(allocator, "127.0.0.1", listener.listen_address.getPort(), null);
+    defer conn.deinit();
+    const deadline = monotonic.nowNs() + 5 * std.time.ns_per_s;
+    const started = try conn.streamStart(allocator, .{ .fps = 10, .cursor = 1 }, null, null, deadline);
+    switch (started) {
+        .started => |info| {
+            try std.testing.expectEqual(@as(u32, 2), info.width);
+            try std.testing.expectEqual(@as(u32, 2), info.height);
+            try std.testing.expectEqual(@as(u16, 10), info.fps);
+            try std.testing.expectEqual(@as(u16, 100), info.interval_ms);
+            try std.testing.expectEqual(@as(u32, 1), info.sequence);
+        },
+        .rejected => return error.TestUnexpectedResult,
+    }
+    const first = try conn.streamGet(allocator, null, 5000, null, null, deadline);
+    switch (first) {
+        .frame => |frame| {
+            var raw = frame.raw;
+            defer raw.deinit();
+            try std.testing.expectEqual(@as(u32, 2), frame.sequence);
+            try std.testing.expectEqual(@as(u64, 4242), frame.timestamp_ms);
+            try std.testing.expectEqual(@as(u32, 2), raw.width);
+            try std.testing.expectEqual(@as(u32, 2), raw.height);
+            try std.testing.expectEqual(@as(usize, 12), raw.rgb.len);
+            for (raw.rgb, 0..) |b, i| try std.testing.expectEqual(@as(u8, @intCast(i + 1)), b);
+        },
+        .rejected => return error.TestUnexpectedResult,
+    }
+    const second = try conn.streamGet(allocator, 2, 250, null, null, deadline);
+    switch (second) {
+        .frame => |frame| {
+            var raw = frame.raw;
+            defer raw.deinit();
+            try std.testing.expectEqual(@as(u32, 3), frame.sequence);
+            try std.testing.expectEqual(@as(u64, 4243), frame.timestamp_ms);
+        },
+        .rejected => return error.TestUnexpectedResult,
+    }
+    conn.streamStop(allocator);
+    try std.testing.expectEqual(@as(u32, 4), agent.request_count.load(.acquire));
+    try std.testing.expect(std.mem.indexOf(u8, agent.requests[0][0..agent.request_lens[0]], "\"command\":\"stream_start\",\"fps\":10") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent.requests[1][0..agent.request_lens[1]], "\"command\":\"stream_get\",\"timeout_ms\":5000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent.requests[2][0..agent.request_lens[2]], "\"after_seq\":2,\"timeout_ms\":250") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent.requests[3][0..agent.request_lens[3]], "\"command\":\"stream_stop\"") != null);
 }
 
 test "effective read timeout always applies the default" {

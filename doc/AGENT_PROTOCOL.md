@@ -160,6 +160,14 @@ legacy serialized transport with no `id` fields.
   agent-confirmed click confirmation capture with RFB or legacy agent
   screenshot fallback; the full wire format is in the WinMCP agent protocol
   specification.
+- **Capture stream:** agents that advertise feature `stream` (with
+  `binary_channel` and native `raw_frame`) accept `stream_start`,
+  `stream_get`, and `stream_stop` binary-channel commands. One bounded
+  latest-frame worker captures raw RGB888 frames at the requested fps
+  (drop-oldest single-frame cache) and returns type 4 stream frames carrying a
+  24-byte width/height/format/sequence/timestamp header; VncMcp
+  `vnc_capture_burst` consumes this stream on agent endpoints and falls back
+  to per-tick capture when the feature is absent or start is rejected.
 - **Indexed multi-monitor capture:** protocol 2 agents that advertise native
   `multi_monitor` accept `screenshot` with a zero-based `monitor` index
   matching the `screen_info` monitors array. VncMcp gates the indexed request

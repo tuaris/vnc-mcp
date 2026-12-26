@@ -27,6 +27,7 @@
       "concurrent_requests",
       "cancel",
       "binary_channel",
+      "stream",
       "window_identity_v1",
       "window_capture",
       "ui_snapshot_v1",
