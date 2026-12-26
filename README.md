@@ -6,7 +6,8 @@ Built in **Zig**. The MCP server runs on FreeBSD or Linux and communicates with 
 
 ## Features
 
-- **53 MCP tools**: screen capture, mouse/keyboard input, clipboard, file transfer, UI automation, window management, process/service management, registry, command execution, persistent PowerShell sessions, browser control (Marionette), and browser debugging (devtools protocol: console, network, DOM)
+- **43 MCP tools**: screen capture, mouse/keyboard input, clipboard, file transfer, UI automation, window management, process/service management, registry, command execution, persistent PowerShell sessions, and four browser tools (Marionette actions/eval and devtools control/eval)
+- **Read-only browser MCP resources**: session state, viewport and element PNG screenshots, element handles/text, devtools state/tabs, captured console and network data, request detail, and live DOM queries under `desktop://{endpoint}/browser/...`
 - **Coordinate calibration** — `vnc_calibrate` measures how your IDE displays screenshots (scaled/cropped) once, saves the transform per (client, endpoint, resolution), and `coordinate_space="calibrated"` then lets you read click coordinates straight off returned images
 - **Visual click confirmation** — clicks return a screenshot with a yellow marker ring at the exact click point
 - **Cursor visibility** — screenshots default to a high-contrast cyan locator ring/ticks beneath the cursor plus position, hotspot, shape class and size metadata when the source provides it (WinMCP `cursor_highlight` or RFB cursor pseudo-encoding/pointer estimate); disable with `cursor_highlight=false`
@@ -61,33 +62,6 @@ Records are keyed `sha256(clientInfo.name | endpoint_id | WxH)` — stable acros
 | `vnc_manage_window` | Minimize, maximize, restore, or close a window by title, class, or PID. |
 | `vnc_run_command` | Execute a command via `cmd.exe /c`, return stdout/stderr/exit code. Configurable timeout. |
 | `vnc_shell` | Execute a script in a **persistent PowerShell session** on the agent (state, cwd, and modules survive across calls; no cmd.exe quoting problems), or pass `shell="cmd"` for the stateless run_command path. Returns merged output, exit code, elapsed ms, and `timed_out`/`session_restarted` flags. |
-| `vnc_browser_eval` | Evaluate JavaScript in the target's Firefox/Bloom browser via Marionette — attaches to the browser the user is actually running. `context="content"` (default) for the current tab, `context="chrome"` for browser-privileged JS. |
-| `vnc_browser_navigate` | Navigate the current tab to a URL. Returns final url/title and a `session_established` flag. |
-| `vnc_browser_find` | Find element(s) by CSS selector (default), XPath, id, or tag name. Returns element handles (session-scoped; die on navigation/session re-establish). |
-| `vnc_browser_click` | Trusted in-DOM click on an element handle from `vnc_browser_find`. |
-| `vnc_browser_type` | Type text into an element handle (focus + plain text; no special keys). |
-| `vnc_browser_text` | Read an element's rendered text content. |
-| `vnc_browser_screenshot` | PNG screenshot of the browser viewport, or of one element when a handle is given. |
-| `vnc_browser_reset` | Tear down the shared Marionette session (all element handles die; next op re-establishes). |
-| `vnc_browser_state` | Shared Marionette session diagnostics: alive, port, context, ages, command count, current URL/title. |
-| `vnc_browser_console` | Console messages, uncaught errors and promise rejections (with stacks), and page lifecycle events captured through the devtools protocol. Read incrementally with `since`; filter by level, source, text. |
-| `vnc_browser_network` | Captured network requests (status, MIME, sizes, timings, security). With `seq` returns one request in detail: headers, cookies, post data, timings, security info, response body. |
-| `vnc_browser_dom` | CSS query of the live DOM: node summaries with unique selector and XPath, optional outerHTML. |
-| `vnc_browser_devtools_eval` | Evaluate an expression with the devtools console evaluator (awaits promises; console helpers available). Works while Marionette is attached. |
-| `vnc_browser_devtools` | Devtools connection control: `state`, `tabs`, `select_tab`, `navigate`, `back`, `forward`, `reload`, `clear`, `disconnect`, `enable_profile`. |
-
-The `vnc_browser_console/network/dom/devtools*` tools need WinMCP 0.9.0 or later and a browser
-running its devtools server: profile prefs `devtools.debugger.remote-enabled`,
-`devtools.chrome.enabled`, `devtools.debugger.prompt-connection=false` (written by
-`vnc_browser_devtools action=enable_profile`) and the launch flag
-`--start-debugger-server 6000`. The server listens on 127.0.0.1 only. Capture starts with the
-first devtools call and follows navigations.
-
-All `vnc_browser_*` tools attach to an already-running Firefox/Bloom on the endpoint; they do not
-launch a browser. Start the browser on the target first (for example through `vnc_shell`) with
-`-marionette` for the Marionette tools and `--start-debugger-server 6000` (plus the profile prefs
-above) for the devtools tools. `vnc_browser_state` reports `alive:false` until such a browser is
-running and attached.
 | `vnc_screen_info` | Get monitor layout, resolution, and DPI. |
 | `vnc_upload_file` | Transfer a local file to the remote filesystem (max 10MB, base64 over TCP). |
 | `vnc_download_file` | Retrieve a file from the remote filesystem to local disk (max 10MB). |
@@ -105,6 +79,48 @@ running and attached.
 | `vnc_list_services` | List all Windows services with status. |
 | `vnc_service_control` | Start, stop, or restart a Windows service. |
 
+### Browser control (requires WinMCP agent)
+
+Action tools remain tools; read-only browser views are MCP resources listed in the next section.
+
+| Tool | Description |
+|------|-------------|
+| `vnc_browser_eval` | Evaluate JavaScript in the target's Firefox/Bloom browser via Marionette. Attaches to the browser the user is actually running. `context="content"` (default) for the current tab, `context="chrome"` for browser-privileged JS. |
+| `vnc_browser` | Marionette actions via `action`: `navigate` (URL in the current tab; returns final url/title and `session_established`; element handles go stale), `click` (trusted in-DOM click on an element handle from `browser/elements`), `type` (focus an element handle and type plain text; no special keys), `reset` (tear down the shared session; all handles die; next op re-establishes). |
+| `vnc_browser_devtools_eval` | Evaluate an expression with the devtools console evaluator (awaits promises; console helpers available). Works while Marionette is attached. |
+| `vnc_browser_devtools` | Devtools connection control: `select_tab`, `navigate`, `back`, `forward`, `reload`, `clear`, `disconnect`, `enable_profile`; `state` and `tabs` remain compatibility actions and are also available as resources. |
+
+The `browser/console`, `browser/network`, `browser/dom`, `browser/devtools` and `browser/tabs`
+resources plus `vnc_browser_devtools*` tools need WinMCP 0.9.0 or later and a browser running its
+devtools server: profile prefs `devtools.debugger.remote-enabled`,
+`devtools.chrome.enabled`, `devtools.debugger.prompt-connection=false` (written by
+`vnc_browser_devtools action=enable_profile`) and the launch flag
+`--start-debugger-server 6000`. The server listens on 127.0.0.1 only. Capture starts with the
+first devtools call or resource read and follows navigations.
+
+All browser tools and resources attach to an already-running Firefox/Bloom on the endpoint; they
+do not launch a browser. Start the browser on the target first (for example through `vnc_shell`) with
+`-marionette` for the Marionette views/tools and `--start-debugger-server 6000` (plus the profile
+prefs above) for the devtools views/tools. The `browser/marionette` resource reports `alive:false`
+until such a browser is running and attached.
+
+The former read-only browser tools (`vnc_browser_find`, `vnc_browser_text`,
+`vnc_browser_screenshot`, `vnc_browser_state`, `vnc_browser_console`, `vnc_browser_network`,
+`vnc_browser_dom`) are no longer advertised in `tools/list`; their read-only views are the browser
+resources below. `tools/call` still accepts those legacy names for existing clients. The
+initialize instructions and every resource/template description name the former tool so clients
+can map directly:
+
+| Former tool | Resource alternative |
+|---|---|
+| `vnc_browser_state` | `desktop://{endpoint}/browser/marionette` |
+| `vnc_browser_screenshot` | `desktop://{endpoint}/browser/marionette/screenshot` or `desktop://{endpoint}/browser/elements/{handle}/screenshot` |
+| `vnc_browser_find` | `desktop://{endpoint}/browser/elements?value=...` |
+| `vnc_browser_text` | `desktop://{endpoint}/browser/elements/{handle}/text` |
+| `vnc_browser_console` | `desktop://{endpoint}/browser/console` |
+| `vnc_browser_network` | `desktop://{endpoint}/browser/network` (list), `desktop://{endpoint}/browser/network/{seq}` (detail), or `desktop://{endpoint}/browser/network/resource/{resource_id}` (detail by resource id) |
+| `vnc_browser_dom` | `desktop://{endpoint}/browser/dom?selector=...` |
+
 ## MCP Resources
 
 Read-only MCP resources expose endpoint state and desktop views without a tool call:
@@ -113,7 +129,7 @@ Read-only MCP resources expose endpoint state and desktop views without a tool c
 |---------------------|---------|
 | `vnc://screenshot` (alias), `vnc://screenshot/{endpoint}` | JPEG screenshot; WinMCP agent DXGI capture when available, RFB fallback |
 | `desktop://{endpoint}` | Composite JSON: endpoint/protocol configuration, VNC connection state, freshly probed WinMCP capabilities (protocol 2 own-session state/interactive/locked, integrity, monitors/completeness, logical DPI/provenance, command families when advertised), screen info, cursor position, and active window when available |
-| `desktop://{endpoint}/features` | Normalized `desktop.features.v1` capability map: endpoint protocols, transport/agent negotiation, session/integrity, monitors/DPI, native/commands/command families, server resource support flags (`ui.v1`, stable ids, UI snapshot, window capture, subscriptions) and resource limits; legacy protocol 1 and VNC-only endpoints return valid envelopes, unsupported capabilities are reported in `errors` |
+| `desktop://{endpoint}/features` | Normalized `desktop.features.v1` capability map: endpoint protocols, transport/agent negotiation, session/integrity, monitors/DPI, native/commands/command families, server resource support flags (`ui.v1`, `desktop.browser.v1`, stable ids, UI snapshot, window capture, browser Marionette/devtools, subscriptions) and resource limits; legacy protocol 1 and VNC-only endpoints return valid envelopes, unsupported capabilities are reported in `errors` |
 | `desktop://{endpoint}/screenshot` | JPEG desktop screenshot; same agent-first/RFB fallback as `vnc_screenshot`, with cursor highlight and metadata |
 | `desktop://{endpoint}/monitor/{n}/screenshot` | JPEG crop of zero-based monitor `n`; requires the WinMCP agent `screen_info`/`screenshot` commands |
 | `desktop://{endpoint}/windows` | JSON window list from the WinMCP agent: normalized `desktop.windows.v1` (`schema`, `revision`, `active_window_id`, per-window `window_id`/`states` when the agent advertises `window_identity_v1`), or a `desktop.windows.v0` wrapper around the legacy list (no stable ids) |
@@ -123,6 +139,18 @@ Read-only MCP resources expose endpoint state and desktop views without a tool c
 | `desktop://{endpoint}/windows/{window_id}/ui-tree/{node_id}` | Bounded `ui.v1` subtree rooted at `node_id`; same query parameters and limits. Unknown node/window ids return Resource not found, stale cached revisions return `stale_revision` |
 | `desktop://{endpoint}/ui-tree` | On `ui_snapshot_v1` agents, returns the active/foreground window's `ui.v1` page with `depth` default 4, `limit` default 256 and cursor/include handling. On legacy agents, falls back to the legacy `ui_tree` snapshot with default depth 3 and accepts `?depth=1..10`; pagination/include/out-of-range depth return unsupported on legacy. Unknown, duplicate or malformed query parameters return Invalid argument |
 | `desktop://{endpoint}/clipboard` | Plain-text desktop clipboard; WinMCP agent with RFB fallback |
+| `desktop://{endpoint}/browser/marionette` | JSON `desktop.browser.v1` envelope around WinMCP `browser_state`: shared Marionette session alive/port/context/ages/count and current tab URL/title. No query parameters |
+| `desktop://{endpoint}/browser/marionette/screenshot` | PNG viewport screenshot from WinMCP `browser_screenshot`, with metadata text. Optional `port`, `timeout_ms` |
+| `desktop://{endpoint}/browser/elements` | JSON element query (`view:"element_query"`) over WinMCP `browser_find`; requires `value`, optional `using=css|xpath|id|tag`, `all=true|false`, `port`, `timeout_ms`. Returns session-scoped element handles for action tools |
+| `desktop://{endpoint}/browser/elements/{handle}/text` | JSON rendered text of one element handle (`view:"element_text"`), from WinMCP `browser_text`. Optional `port`, `timeout_ms` |
+| `desktop://{endpoint}/browser/elements/{handle}/screenshot` | PNG screenshot of one element handle, from WinMCP `browser_screenshot`. Optional `port`, `timeout_ms` |
+| `desktop://{endpoint}/browser/devtools` | JSON `desktop.browser.v1` envelope around WinMCP `rdp_state`: attachment, current tab and capture buffers. Optional `connect=true|false` (default true; false reports without attaching), `port`, `timeout_ms` |
+| `desktop://{endpoint}/browser/tabs` | JSON open tab list from WinMCP `rdp_tabs`. Optional `port`, `timeout_ms` |
+| `desktop://{endpoint}/browser/console` | JSON captured console/error/document/target entries from WinMCP `rdp_console`. Optional `since` (>=0), `limit` (1-2000), `level`, `source`, `text`, `port`, `timeout_ms` |
+| `desktop://{endpoint}/browser/network` | JSON captured network request summaries from WinMCP `rdp_network`. Optional `since` (>=0), `limit` (1-1000), `url`, `method`, `failed=true|false`, `port`, `timeout_ms` |
+| `desktop://{endpoint}/browser/network/{seq}` | JSON request detail from WinMCP `rdp_network_detail` by `seq`. Optional `body=true|false`, `body_max` (0-8388608), `port`, `timeout_ms` |
+| `desktop://{endpoint}/browser/network/resource/{resource_id}` | JSON request detail by devtools `resource_id` (safe integer decimal). Same optional parameters as `/network/{seq}` |
+| `desktop://{endpoint}/browser/dom` | Read-only live DOM query from WinMCP `rdp_dom_query`; requires `selector`, optional `all=true|false`, `limit` (1-200), `selectors=true|false`, `html=true|false`, `html_max` (1024-8388608), `port`, `timeout_ms` |
 
 `resources/list` is built from the configured endpoints and enabled protocols: WinMCP-only views
 are not listed for VNC-only endpoints, and protocol-less endpoints only list composite state.
@@ -141,8 +169,21 @@ or mismatched snapshot reports `stale_revision`.
 Resources that require a WinMCP command absent from the endpoint's negotiated capabilities
 report `Resource unavailable: endpoint capabilities do not advertise the required WinMCP
 command`; the composite resource marks gated fields with `"error":"unsupported"`.
-`resources/templates/list` advertises the parameterized template forms. Each resource read
-shares a 10-second deadline across helper/screenshot steps; subscriptions are not advertised.
+`resources/templates/list` advertises the parameterized template forms. Each desktop resource read
+shares a 10-second deadline across helper/screenshot steps; browser resources use a per-read
+deadline of `timeout_ms + 10 s` (capped at 60 s), with `timeout_ms` accepted in 1000-50000 ms and
+backend defaults of 30 s for Marionette and 15 s for devtools. Subscriptions are not advertised.
+Browser resources are listed only for WinMCP-configured endpoints and require the matching
+advertised WinMCP command (`browser_*` or `rdp_*`); missing commands return Resource unavailable
+with the capability-gating message, and VNC-only endpoints return Resource unavailable. JSON
+browser resources wrap the agent payload as `{"schema":"desktop.browser.v1","backend":"marionette"|"devtools","view":...,"endpoint":...,"captured_at":...,"data":{...}}`.
+Browser query names are fixed ASCII names; unknown or duplicate names, bad booleans (only
+`true`/`false`), out-of-range integers or invalid percent encoding return Invalid argument.
+Element handles require canonical percent encoding, valid UTF-8, and no control bytes; `seq`
+and `resource_id` are strict decimal integers. Malformed path segments return Resource not
+found. Agent command errors "no such element", "Unable to locate element" and "stale element
+reference" map to Resource not found; malformed successful reply shapes map to Resource
+unavailable.
 In composite state, per-field helper errors are normalized to `{"error":"unavailable"}`
 (transport/connect failure), `{"error":"deadline expired"}`, `{"error":"rejected"}` (non-ok
 helper envelope), or `{"error":"invalid reply"}` (malformed JSON or wrong payload shape).

@@ -92,3 +92,43 @@ Phase 8 lands the Marionette backend; the issue #15 path can slot in behind
 the same tools without changing the MCP contract.
 
 Phase 9 (Firefox-native RDP client) is unaffected and stays on the roadmap.
+
+## MCP resource surface
+
+Read-only browser views are exposed as MCP resources under
+`desktop://{endpoint}/browser/...`, while actions stay tools:
+
+| Resource | Backend command |
+|---|---|
+| `/browser/marionette` | `browser_state` |
+| `/browser/marionette/screenshot` | `browser_screenshot` (viewport) |
+| `/browser/elements` | `browser_find` |
+| `/browser/elements/{handle}/text` | `browser_text` |
+| `/browser/elements/{handle}/screenshot` | `browser_screenshot` (element) |
+| `/browser/devtools` | `rdp_state` |
+| `/browser/tabs` | `rdp_tabs` |
+| `/browser/console` | `rdp_console` |
+| `/browser/network` | `rdp_network` |
+| `/browser/network/{seq}` | `rdp_network_detail` |
+| `/browser/network/resource/{resource_id}` | `rdp_network_detail` |
+| `/browser/dom` | `rdp_dom_query` |
+
+JSON resources return a `desktop.browser.v1` envelope and screenshots return
+`image/png` with metadata text. Resources are capability-gated on the
+advertised `browser_*` or `rdp_*` commands, endpoint-addressed, and use
+canonical query validation. The action tools are `vnc_browser` (actions
+`navigate`, `click`, `type`, `reset`), `vnc_browser_eval`,
+`vnc_browser_devtools_eval` and `vnc_browser_devtools`. The read-only tool
+names remain callable as compatibility aliases but are not listed in
+`tools/list`.
+
+Discovery is explicit: initialize instructions map each former read-only tool
+name to its resource path (`vnc_browser_state` to `/browser/marionette`,
+`vnc_browser_find` to `/browser/elements`, `vnc_browser_text` to
+`/browser/elements/{handle}/text`, `vnc_browser_screenshot` to the viewport or
+element screenshot resource, `vnc_browser_console` to `/browser/console`,
+`vnc_browser_network` to `/browser/network`, `/browser/network/{seq}` or
+`/browser/network/resource/{resource_id}`, and
+`vnc_browser_dom` to `/browser/dom`). Static resource and template descriptions
+also name the former tool they replace. Clients without resource support can
+still call the legacy tool names through `tools/call`.

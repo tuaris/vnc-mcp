@@ -814,13 +814,13 @@ fn getBool(obj: std.json.ObjectMap, key: []const u8) bool {
     return false;
 }
 
-/// MCP resource content. Image resources carry a pre-encoded base64 JPEG
-/// plus the calibration/resolution metadata text; text resources carry one
-/// JSON or plain-text body.
+/// MCP resource content. Image resources carry a pre-encoded base64 image
+/// plus metadata text; text resources carry one JSON or plain-text body.
 pub const ResourceContent = union(enum) {
     image: struct {
         base64: []const u8,
         meta_text: []const u8,
+        mime_type: []const u8,
     },
     text: struct {
         body: []const u8,
@@ -965,6 +965,152 @@ fn appendResourceTemplate(
     try out.append(allocator, '}');
 }
 
+fn appendEndpointResourceDescriptor(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    first: *bool,
+    base: []const u8,
+    endpoint_id: []const u8,
+    suffix: []const u8,
+    label: []const u8,
+    description: []const u8,
+    mime_type: []const u8,
+) !void {
+    const uri = try std.fmt.allocPrint(allocator, "{s}{s}", .{ base, suffix });
+    defer allocator.free(uri);
+    const name = try std.fmt.allocPrint(allocator, "{s}: {s}", .{ label, endpoint_id });
+    defer allocator.free(name);
+    try appendResourceDescriptor(allocator, out, first, uri, name, description, mime_type);
+}
+
+const BrowserResourceListEntry = struct {
+    suffix: []const u8,
+    label: []const u8,
+    description: []const u8,
+    mime_type: []const u8,
+};
+
+const browser_resource_list_entries = [_]BrowserResourceListEntry{
+    .{
+        .suffix = "/browser/marionette",
+        .label = "Browser state",
+        .description = "Replaces former vnc_browser_state tool. Marionette shared session status and current tab (WinMCP browser_state).",
+        .mime_type = "application/json",
+    },
+    .{
+        .suffix = "/browser/marionette/screenshot",
+        .label = "Browser screenshot",
+        .description = "Replaces former vnc_browser_screenshot viewport mode. PNG screenshot of the browser viewport (WinMCP browser_screenshot).",
+        .mime_type = "image/png",
+    },
+    .{
+        .suffix = "/browser/devtools",
+        .label = "Browser devtools",
+        .description = "Replaces former vnc_browser_devtools action=state. Firefox devtools attachment state, current tab and capture buffers (WinMCP rdp_state).",
+        .mime_type = "application/json",
+    },
+    .{
+        .suffix = "/browser/tabs",
+        .label = "Browser tabs",
+        .description = "Replaces former vnc_browser_devtools action=tabs. Open browser tabs with selected/attached markers (WinMCP rdp_tabs).",
+        .mime_type = "application/json",
+    },
+    .{
+        .suffix = "/browser/console",
+        .label = "Browser console",
+        .description = "Replaces former vnc_browser_console tool. Captured console messages, errors and lifecycle events (WinMCP rdp_console).",
+        .mime_type = "application/json",
+    },
+    .{
+        .suffix = "/browser/network",
+        .label = "Browser network",
+        .description = "Replaces former vnc_browser_network list mode. Captured network request summaries (WinMCP rdp_network).",
+        .mime_type = "application/json",
+    },
+};
+
+const BrowserResourceTemplate = struct {
+    uri_template: []const u8,
+    name: []const u8,
+    description: []const u8,
+    mime_type: []const u8,
+};
+
+const browser_resource_templates = [_]BrowserResourceTemplate{
+    .{
+        .uri_template = "desktop://{endpoint}/browser/marionette",
+        .name = "Browser Marionette state",
+        .description = "Replaces former vnc_browser_state tool. Shared Marionette session state and current tab (WinMCP browser_state). No query parameters.",
+        .mime_type = "application/json",
+    },
+    .{
+        .uri_template = "desktop://{endpoint}/browser/marionette/screenshot",
+        .name = "Browser viewport screenshot",
+        .description = "Replaces former vnc_browser_screenshot viewport mode. PNG screenshot of the browser viewport (WinMCP browser_screenshot). Optional port, timeout_ms.",
+        .mime_type = "image/png",
+    },
+    .{
+        .uri_template = "desktop://{endpoint}/browser/elements",
+        .name = "Browser element query",
+        .description = "Replaces former vnc_browser_find tool. Read-only Marionette element query; requires value and optional using (css|xpath|id|tag), all, port, timeout_ms. Returns handles for browser action tools.",
+        .mime_type = "application/json",
+    },
+    .{
+        .uri_template = "desktop://{endpoint}/browser/elements/{handle}/text",
+        .name = "Browser element text",
+        .description = "Replaces former vnc_browser_text tool. Rendered text of one Marionette element handle (WinMCP browser_text). Optional port, timeout_ms.",
+        .mime_type = "application/json",
+    },
+    .{
+        .uri_template = "desktop://{endpoint}/browser/elements/{handle}/screenshot",
+        .name = "Browser element screenshot",
+        .description = "Replaces former vnc_browser_screenshot element mode. PNG screenshot of one Marionette element handle (WinMCP browser_screenshot). Optional port, timeout_ms.",
+        .mime_type = "image/png",
+    },
+    .{
+        .uri_template = "desktop://{endpoint}/browser/devtools",
+        .name = "Browser devtools state",
+        .description = "Replaces former vnc_browser_devtools action=state. Devtools attachment state, current tab and capture buffers (WinMCP rdp_state). Optional connect, port, timeout_ms.",
+        .mime_type = "application/json",
+    },
+    .{
+        .uri_template = "desktop://{endpoint}/browser/tabs",
+        .name = "Browser tabs",
+        .description = "Replaces former vnc_browser_devtools action=tabs. Open browser tabs (WinMCP rdp_tabs). Optional port, timeout_ms.",
+        .mime_type = "application/json",
+    },
+    .{
+        .uri_template = "desktop://{endpoint}/browser/console",
+        .name = "Browser console",
+        .description = "Replaces former vnc_browser_console tool. Captured console messages and errors (WinMCP rdp_console). Optional since, limit, level, source, text, port, timeout_ms.",
+        .mime_type = "application/json",
+    },
+    .{
+        .uri_template = "desktop://{endpoint}/browser/network",
+        .name = "Browser network",
+        .description = "Replaces former vnc_browser_network list mode. Captured network request summaries (WinMCP rdp_network). Optional since, limit, url, method, failed, port, timeout_ms.",
+        .mime_type = "application/json",
+    },
+    .{
+        .uri_template = "desktop://{endpoint}/browser/network/{seq}",
+        .name = "Browser network detail",
+        .description = "Replaces former vnc_browser_network seq mode. One captured network request by seq (WinMCP rdp_network_detail). Optional body, body_max, port, timeout_ms.",
+        .mime_type = "application/json",
+    },
+    .{
+        .uri_template = "desktop://{endpoint}/browser/network/resource/{resource_id}",
+        .name = "Browser network detail by resource id",
+        .description = "Replaces former vnc_browser_network resource_id mode. One captured network request by resource_id (WinMCP rdp_network_detail). Optional body, body_max, port, timeout_ms.",
+        .mime_type = "application/json",
+    },
+    .{
+        .uri_template = "desktop://{endpoint}/browser/dom",
+        .name = "Browser DOM query",
+        .description = "Replaces former vnc_browser_dom tool. Read-only DOM query over the devtools inspector; requires selector and optional all, limit, selectors, html, html_max, port, timeout_ms.",
+        .mime_type = "application/json",
+    },
+};
+
 /// Dynamic MCP resources/list payload for configured endpoints and
 /// protocols. The vnc://screenshot alias remains available for compatibility.
 pub fn buildResourceList(allocator: std.mem.Allocator) ![]u8 {
@@ -1021,6 +1167,19 @@ pub fn buildResourceList(allocator: std.mem.Allocator) ![]u8 {
                     defer allocator.free(name);
                     try appendResourceDescriptor(allocator, &out, &first, uri, name, "UI Automation tree snapshot from the WinMCP agent.", "application/json");
                 }
+                for (browser_resource_list_entries) |entry| {
+                    try appendEndpointResourceDescriptor(
+                        allocator,
+                        &out,
+                        &first,
+                        base,
+                        ep.id,
+                        entry.suffix,
+                        entry.label,
+                        entry.description,
+                        entry.mime_type,
+                    );
+                }
             }
             if (ep.winmcpEnabled() or ep.vncEnabled()) {
                 const uri = try std.fmt.allocPrint(allocator, "{s}/clipboard", .{base});
@@ -1053,6 +1212,9 @@ pub fn buildResourceTemplates(allocator: std.mem.Allocator) ![]u8 {
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}/ui-tree/{node_id}", "Window UI subtree", "Bounded ui.v1 accessibility subtree rooted at one node id.", "application/json");
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/ui-tree", "UI tree", "UI Automation tree snapshot from the WinMCP agent (ui.v1 page on ui_snapshot_v1 agents, legacy snapshot otherwise).", "application/json");
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/clipboard", "Clipboard", "Current desktop clipboard text.", "text/plain");
+    for (browser_resource_templates) |entry| {
+        try appendResourceTemplate(allocator, &out, &first, entry.uri_template, entry.name, entry.description, entry.mime_type);
+    }
     try out.append(allocator, ']');
     return out.toOwnedSlice(allocator);
 }
@@ -1229,7 +1391,7 @@ fn rfbScreenshotResource(allocator: std.mem.Allocator, arguments: JsonValue, dea
     defer allocator.free(base);
     try meta_buf.appendSlice(allocator, base);
     try appendRfbCursorSummary(allocator, &meta_buf, client, true);
-    return .{ .image = .{ .base64 = encoded, .meta_text = try meta_buf.toOwnedSlice(allocator) } };
+    return .{ .image = .{ .base64 = encoded, .meta_text = try meta_buf.toOwnedSlice(allocator), .mime_type = "image/jpeg" } };
 }
 
 fn screenshotResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, arguments: JsonValue, deadline: u64) !ResourceContent {
@@ -1237,7 +1399,7 @@ fn screenshotResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endp
         switch (fetchAgentScreenshotRegionOutcome(allocator, arguments, 90, null, true, deadline)) {
             .data => |shot| {
                 const meta = try formatAgentScreenshotMeta(allocator, null, shot, null, false);
-                return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta } };
+                return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta, .mime_type = "image/jpeg" } };
             },
             .unsupported => {
                 if (!ep.vncEnabled()) return error.ResourceUnsupported;
@@ -1289,7 +1451,7 @@ fn monitorScreenshotResource(
         .unavailable => return error.ResourceUnavailable,
     };
     const meta = try formatAgentScreenshotMeta(allocator, null, shot, monitor_index, false);
-    return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta } };
+    return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta, .mime_type = "image/jpeg" } };
 }
 
 /// Classify a composite-state helper reply. Returns null when the reply has
@@ -1466,6 +1628,15 @@ fn jsonArrayContains(value: ?JsonValue, needle: []const u8) bool {
     return false;
 }
 
+fn jsonArrayHasPrefix(value: ?JsonValue, prefix: []const u8) bool {
+    const v = value orelse return false;
+    if (v != .array) return false;
+    for (v.array.items) |item| {
+        if (item == .string and std.mem.startsWith(u8, item.string, prefix)) return true;
+    }
+    return false;
+}
+
 fn isUnknownCapabilitiesResponse(value: JsonValue) bool {
     if (value != .object) return false;
     const status = value.object.get("status") orelse return false;
@@ -1537,11 +1708,14 @@ fn featuresResource(
     const captured_at = try formatRfc3339Utc(allocator, std.time.timestamp());
     defer allocator.free(captured_at);
     const features_val = if (caps_data) |data| data.object.get("features") else null;
+    const commands_val = if (caps_data) |data| data.object.get("commands") else null;
     const legacy = caps_protocol != null and caps_protocol.? == 1;
     const stable_ids = jsonArrayContains(features_val, "window_identity_v1");
     const ui_snapshot = jsonArrayContains(features_val, "ui_snapshot_v1");
     const window_capture = jsonArrayContains(features_val, "window_capture");
     const notifications = jsonArrayContains(features_val, "notifications");
+    const browser_marionette = jsonArrayHasPrefix(commands_val, "browser_");
+    const browser_devtools = jsonArrayHasPrefix(commands_val, "rdp_");
 
     var out = std.ArrayList(u8){};
     errdefer out.deinit(allocator);
@@ -1627,13 +1801,17 @@ fn featuresResource(
     try appendCapsField(allocator, &out, caps_data, "commands", "[]");
     try out.appendSlice(allocator, ",\"command_families\":");
     try appendCapsField(allocator, &out, caps_data, "command_families", "{}");
-    try out.appendSlice(allocator, ",\"resources\":{\"schemas\":[\"ui.v1\"],\"stable_window_ids\":");
+    try out.appendSlice(allocator, ",\"resources\":{\"schemas\":[\"ui.v1\",\"desktop.browser.v1\"],\"stable_window_ids\":");
     try out.appendSlice(allocator, if (stable_ids) "true" else "false");
     try out.appendSlice(allocator, ",\"ui_snapshot\":");
     try out.appendSlice(allocator, if (ui_snapshot) "true" else "false");
     try out.appendSlice(allocator, ",\"window_capture\":");
     try out.appendSlice(allocator, if (window_capture) "true" else "false");
-    try out.appendSlice(allocator, ",\"subscriptions\":");
+    try out.appendSlice(allocator, ",\"browser\":{\"marionette\":");
+    try out.appendSlice(allocator, if (browser_marionette) "true" else "false");
+    try out.appendSlice(allocator, ",\"devtools\":");
+    try out.appendSlice(allocator, if (browser_devtools) "true" else "false");
+    try out.appendSlice(allocator, "},\"subscriptions\":");
     try out.appendSlice(allocator, if (notifications) "true" else "false");
     try out.appendSlice(allocator, ",\"subscription_events\":[]},\"limits\":{\"page_default\":256,\"page_max\":2048,\"depth_default\":4,\"depth_max\":16,\"read_deadline_ms\":10000,\"notification_coalesce_ms\":100,\"coalesce_queue_max\":64}");
     if (caps_unsupported or caps_memo.stale) {
@@ -1852,7 +2030,7 @@ fn windowScreenshotResource(
     };
     const base = try formatAgentScreenshotMeta(allocator, null, shot, null, false);
     const meta = try std.fmt.allocPrint(allocator, "Window: {s}\n{s}", .{ window_id, base });
-    return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta } };
+    return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta, .mime_type = "image/jpeg" } };
 }
 
 fn includeHasToken(include: ?[]const u8, token: []const u8) bool {
@@ -2003,10 +2181,795 @@ fn agentUiSnapshotResource(
     return .{ .text = .{ .body = body, .mime_type = "application/json" } };
 }
 
+/// Browser resources: read-only views into the target browser over the
+/// WinMCP agent's Marionette and devtools commands. Each JSON resource wraps
+/// the agent payload in a desktop.browser.v1 envelope; screenshots return
+/// image/png with metadata text.
+const browser_resource_budget_margin_ns: u64 = 10 * std.time.ns_per_s;
+const browser_resource_budget_cap_ns: u64 = 60 * std.time.ns_per_s;
+const browser_query_max_bytes: usize = 16 * 1024;
+const browser_query_value_max_bytes: usize = 8 * 1024;
+const browser_query_max_pairs: usize = 32;
+const browser_timeout_min_ms: u32 = 1000;
+const browser_timeout_max_ms: u32 = 50000;
+const browser_marionette_timeout_default_ms: u32 = 30000;
+const browser_devtools_timeout_default_ms: u32 = 15000;
+const browser_state_timeout_default_ms: u32 = 10000;
+const browser_port_timeout_keys = [_][]const u8{ "port", "timeout_ms" };
+
+const BrowserQueryPair = struct {
+    key: []const u8,
+    value: []const u8,
+};
+
+const BrowserQuery = struct {
+    items: []const BrowserQueryPair = &.{},
+
+    fn get(self: BrowserQuery, key: []const u8) ?[]const u8 {
+        for (self.items) |pair| {
+            if (std.mem.eql(u8, pair.key, key)) return pair.value;
+        }
+        return null;
+    }
+};
+
+const BrowserBudget = struct {
+    deadline_ns: u64,
+    timeout_secs: u32,
+    timeout_ms: ?u32,
+};
+
+const BrowserShape = enum {
+    marionette_state,
+    devtools_state,
+    screenshot,
+    elements,
+    text,
+    tabs,
+    console,
+    network,
+    network_detail,
+    dom,
+};
+
+fn browserQueryKeyValid(key: []const u8) bool {
+    if (key.len == 0 or key.len > 32) return false;
+    for (key) |ch| {
+        if (!((ch >= 'a' and ch <= 'z') or
+            (ch >= '0' and ch <= '9') or
+            ch == '_')) return false;
+    }
+    return true;
+}
+
+fn decodeBrowserQueryValue(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    if (raw.len == 0) return error.ResourceInvalidArgument;
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < raw.len) {
+        const ch = raw[i];
+        if (ch == '%') {
+            if (i + 2 >= raw.len) return error.ResourceInvalidArgument;
+            const hi = queryHexDigit(raw[i + 1]) orelse return error.ResourceInvalidArgument;
+            const lo = queryHexDigit(raw[i + 2]) orelse return error.ResourceInvalidArgument;
+            const decoded: u8 = (hi << 4) | lo;
+            if (decoded == 0 or decoded < 0x20 or decoded == 0x7f) return error.ResourceInvalidArgument;
+            try out.append(allocator, decoded);
+            i += 3;
+        } else {
+            if (ch < 0x21 or ch > 0x7e) return error.ResourceInvalidArgument;
+            try out.append(allocator, ch);
+            i += 1;
+        }
+        if (out.items.len > browser_query_value_max_bytes) return error.ResourceInvalidArgument;
+    }
+    if (!std.unicode.utf8ValidateSlice(out.items)) return error.ResourceInvalidArgument;
+    return out.toOwnedSlice(allocator);
+}
+
+fn parseBrowserQuery(allocator: std.mem.Allocator, raw: ?[]const u8) !BrowserQuery {
+    const text = raw orelse return .{};
+    if (text.len == 0 or text.len > browser_query_max_bytes) return error.ResourceInvalidArgument;
+    var items = std.ArrayList(BrowserQueryPair).empty;
+    errdefer items.deinit(allocator);
+    var it = std.mem.splitScalar(u8, text, '&');
+    while (it.next()) |part| {
+        if (items.items.len >= browser_query_max_pairs) return error.ResourceInvalidArgument;
+        if (part.len == 0) return error.ResourceInvalidArgument;
+        const eq = std.mem.indexOfScalar(u8, part, '=') orelse return error.ResourceInvalidArgument;
+        const key = part[0..eq];
+        if (!browserQueryKeyValid(key)) return error.ResourceInvalidArgument;
+        for (items.items) |previous| {
+            if (std.mem.eql(u8, previous.key, key)) return error.ResourceInvalidArgument;
+        }
+        const value = try decodeBrowserQueryValue(allocator, part[eq + 1 ..]);
+        try items.append(allocator, .{ .key = key, .value = value });
+    }
+    return .{ .items = try items.toOwnedSlice(allocator) };
+}
+
+fn browserQueryAllowOnly(query: BrowserQuery, allowed: []const []const u8) !void {
+    for (query.items) |pair| {
+        var known = false;
+        for (allowed) |name| {
+            if (std.mem.eql(u8, pair.key, name)) {
+                known = true;
+                break;
+            }
+        }
+        if (!known) return error.ResourceInvalidArgument;
+    }
+}
+
+fn browserQueryU32(query: BrowserQuery, key: []const u8, min: u32, max: u32) !?u32 {
+    const raw = query.get(key) orelse return null;
+    for (raw) |ch| {
+        if (ch < '0' or ch > '9') return error.ResourceInvalidArgument;
+    }
+    const value = std.fmt.parseInt(u32, raw, 10) catch return error.ResourceInvalidArgument;
+    if (value < min or value > max) return error.ResourceInvalidArgument;
+    return value;
+}
+
+fn browserQueryU64(query: BrowserQuery, key: []const u8, max: u64) !?u64 {
+    const raw = query.get(key) orelse return null;
+    for (raw) |ch| {
+        if (ch < '0' or ch > '9') return error.ResourceInvalidArgument;
+    }
+    const value = std.fmt.parseInt(u64, raw, 10) catch return error.ResourceInvalidArgument;
+    if (value > max) return error.ResourceInvalidArgument;
+    return value;
+}
+
+fn browserQueryBool(query: BrowserQuery, key: []const u8) !?bool {
+    const raw = query.get(key) orelse return null;
+    if (std.mem.eql(u8, raw, "true")) return true;
+    if (std.mem.eql(u8, raw, "false")) return false;
+    return error.ResourceInvalidArgument;
+}
+
+/// Shared resource-read deadline: derived from timeout_ms (default per
+/// backend) plus a 10 s margin, capped at 60 s. Tests may override it.
+fn browserBudget(query: BrowserQuery, default_timeout_ms: u32, start_ns: u64) !BrowserBudget {
+    const timeout_ms = try browserQueryU32(query, "timeout_ms", browser_timeout_min_ms, browser_timeout_max_ms);
+    const budget_ns = if (test_resource_budget_ns) |override| override else blk: {
+        const ms = timeout_ms orelse default_timeout_ms;
+        const with_margin = @as(u64, ms) * std.time.ns_per_ms + browser_resource_budget_margin_ns;
+        break :blk @min(with_margin, browser_resource_budget_cap_ns);
+    };
+    const deadline_ns = start_ns + budget_ns;
+    const remaining_secs = deadlineRemainingNs(deadline_ns) / std.time.ns_per_s;
+    if (remaining_secs == 0) return error.ResourceUnavailable;
+    return .{
+        .deadline_ns = deadline_ns,
+        .timeout_secs = @intCast(@min(remaining_secs, 600)),
+        .timeout_ms = timeout_ms,
+    };
+}
+
+fn appendBrowserStringParam(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    first: *bool,
+    key: []const u8,
+    value: []const u8,
+) !void {
+    try appendJsonField(allocator, out, first, key);
+    try appendJsonString(allocator, out, value);
+}
+
+fn appendBrowserIntParam(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    first: *bool,
+    key: []const u8,
+    value: anytype,
+) !void {
+    try appendJsonField(allocator, out, first, key);
+    const text = try std.fmt.allocPrint(allocator, "{d}", .{value});
+    defer allocator.free(text);
+    try out.appendSlice(allocator, text);
+}
+
+fn appendBrowserBoolParam(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    first: *bool,
+    key: []const u8,
+    value: bool,
+) !void {
+    try appendJsonField(allocator, out, first, key);
+    try out.appendSlice(allocator, if (value) "true" else "false");
+}
+
+fn appendBrowserCommonParams(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    first: *bool,
+    query: BrowserQuery,
+    budget: BrowserBudget,
+) !void {
+    if (budget.timeout_ms) |ms| try appendBrowserIntParam(allocator, out, first, "timeout_ms", ms);
+    if (try browserQueryU32(query, "port", 1, 65535)) |port| {
+        try appendBrowserIntParam(allocator, out, first, "port", port);
+    }
+}
+
+fn browserErrorNotFound(message: []const u8) bool {
+    return std.mem.indexOf(u8, message, "no such element") != null or
+        std.mem.indexOf(u8, message, "Unable to locate element") != null or
+        std.mem.indexOf(u8, message, "stale element reference") != null;
+}
+
+fn callBrowserCommand(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    arguments: JsonValue,
+    command: []const u8,
+    params: ?[]const u8,
+    budget: BrowserBudget,
+) !std.json.Parsed(JsonValue) {
+    if (!ep.winmcpEnabled()) return error.ResourceUnavailable;
+    const response = callHelperWithDeadline(allocator, arguments, command, params, budget.timeout_secs, budget.deadline_ns) catch |err| {
+        if (err == error.AgentCommandUnsupported or err == error.AgentNativeUnsupported or err == error.AgentFeatureUnsupported) {
+            return error.ResourceUnsupported;
+        }
+        return error.ResourceUnavailable;
+    };
+    defer allocator.free(response);
+    var parsed = std.json.parseFromSlice(JsonValue, allocator, response, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch return error.ResourceUnavailable;
+    errdefer parsed.deinit();
+    if (parsed.value != .object) return error.ResourceUnavailable;
+    const root = parsed.value.object;
+    switch (helperClassifyParsedReply(root, command)) {
+        .ok => {},
+        .unknown_command => return error.ResourceUnsupported,
+        .rejected => {
+            const message = getString(root, "message") orelse "";
+            if (browserErrorNotFound(message)) return error.ResourceNotFound;
+            return error.ResourceUnavailable;
+        },
+        .invalid => return error.ResourceUnavailable,
+    }
+    const data_val = root.get("data") orelse return error.ResourceUnavailable;
+    if (data_val != .object) return error.ResourceUnavailable;
+    return parsed;
+}
+
+fn isJsonBoolField(map: std.json.ObjectMap, key: []const u8) bool {
+    const value = map.get(key) orelse return false;
+    return value == .bool;
+}
+
+fn isJsonStringField(map: std.json.ObjectMap, key: []const u8) bool {
+    const value = map.get(key) orelse return false;
+    return value == .string;
+}
+
+fn isJsonArrayField(map: std.json.ObjectMap, key: []const u8) bool {
+    const value = map.get(key) orelse return false;
+    return value == .array;
+}
+
+fn isJsonObjectField(map: std.json.ObjectMap, key: []const u8) bool {
+    const value = map.get(key) orelse return false;
+    return value == .object;
+}
+
+fn validateBrowserData(shape: BrowserShape, data_val: JsonValue) bool {
+    if (data_val != .object) return false;
+    const data = data_val.object;
+    return switch (shape) {
+        .marionette_state => isJsonBoolField(data, "alive"),
+        .devtools_state => isJsonBoolField(data, "connected"),
+        .screenshot => isJsonStringField(data, "png_b64"),
+        .elements => isJsonArrayField(data, "elements"),
+        .text => isJsonStringField(data, "text"),
+        .tabs => isJsonArrayField(data, "tabs"),
+        .console => isJsonArrayField(data, "messages"),
+        .network => isJsonArrayField(data, "requests"),
+        .network_detail => isJsonObjectField(data, "request"),
+        .dom => isJsonArrayField(data, "nodes"),
+    };
+}
+
+fn serializeBrowserEnvelope(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    backend: []const u8,
+    view: []const u8,
+    data_val: JsonValue,
+) ![]u8 {
+    const captured_at = try formatRfc3339Utc(allocator, std.time.timestamp());
+    defer allocator.free(captured_at);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"schema\":\"desktop.browser.v1\",\"backend\":");
+    try appendJsonString(allocator, &out, backend);
+    try out.appendSlice(allocator, ",\"view\":");
+    try appendJsonString(allocator, &out, view);
+    try out.appendSlice(allocator, ",\"endpoint\":");
+    try appendJsonString(allocator, &out, ep.id);
+    try out.appendSlice(allocator, ",\"captured_at\":");
+    try appendJsonString(allocator, &out, captured_at);
+    try out.appendSlice(allocator, ",\"data\":");
+    try appendJsonValueFormatted(allocator, &out, data_val);
+    try out.append(allocator, '}');
+    return out.toOwnedSlice(allocator);
+}
+
+fn browserJsonResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    command: []const u8,
+    params: ?[]const u8,
+    budget: BrowserBudget,
+    backend: []const u8,
+    view: []const u8,
+    shape: BrowserShape,
+) !ResourceContent {
+    const arguments = try endpointArguments(allocator, ep.id);
+    var parsed = try callBrowserCommand(allocator, ep, arguments, command, params, budget);
+    defer parsed.deinit();
+    const data_val = parsed.value.object.get("data") orelse return error.ResourceUnavailable;
+    if (!validateBrowserData(shape, data_val)) return error.ResourceUnavailable;
+    const body = try serializeBrowserEnvelope(allocator, ep, backend, view, data_val);
+    return .{ .text = .{ .body = body, .mime_type = "application/json" } };
+}
+
+fn browserMarionetteStateResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    raw_query: ?[]const u8,
+    start_ns: u64,
+) !ResourceContent {
+    const query = try parseBrowserQuery(allocator, raw_query);
+    try browserQueryAllowOnly(query, &[_][]const u8{});
+    const budget = try browserBudget(query, browser_state_timeout_default_ms, start_ns);
+    return browserJsonResource(
+        allocator,
+        ep,
+        "browser_state",
+        null,
+        budget,
+        "marionette",
+        "marionette_state",
+        .marionette_state,
+    );
+}
+
+fn browserScreenshotMeta(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    element: ?[]const u8,
+    data_val: JsonValue,
+) ![]u8 {
+    const is_element = element != null or getBoolFlag(data_val.object, "element", false);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    const header = try std.fmt.allocPrint(allocator, "Browser {s} screenshot (PNG)\nEndpoint: {s}\nBackend: marionette", .{
+        if (is_element) "element" else "viewport",
+        ep.id,
+    });
+    defer allocator.free(header);
+    try out.appendSlice(allocator, header);
+    if (element) |handle| {
+        const line = try std.fmt.allocPrint(allocator, "\nElement: {s}", .{handle});
+        defer allocator.free(line);
+        try out.appendSlice(allocator, line);
+    }
+    if (data_val.object.get("elapsed_ms")) |elapsed_val| {
+        if (elapsed_val == .integer and elapsed_val.integer >= 0) {
+            const line = try std.fmt.allocPrint(allocator, "\nElapsed: {d} ms", .{elapsed_val.integer});
+            defer allocator.free(line);
+            try out.appendSlice(allocator, line);
+        }
+    }
+    const established = getBoolFlag(data_val.object, "session_established", false);
+    const line = try std.fmt.allocPrint(allocator, "\nShared session re-established by this call: {s}", .{
+        if (established) "yes (previously found element handles are now stale)" else "no",
+    });
+    defer allocator.free(line);
+    try out.appendSlice(allocator, line);
+    return out.toOwnedSlice(allocator);
+}
+
+fn browserScreenshotResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    raw_query: ?[]const u8,
+    start_ns: u64,
+    element: ?[]const u8,
+) !ResourceContent {
+    const query = try parseBrowserQuery(allocator, raw_query);
+    try browserQueryAllowOnly(query, &browser_port_timeout_keys);
+    const budget = try browserBudget(query, browser_marionette_timeout_default_ms, start_ns);
+    var params = std.ArrayList(u8).empty;
+    defer params.deinit(allocator);
+    var first = true;
+    try appendBrowserCommonParams(allocator, &params, &first, query, budget);
+    if (element) |handle| {
+        try appendBrowserStringParam(allocator, &params, &first, "element", handle);
+    }
+    const extra: ?[]const u8 = if (first) null else params.items;
+    const arguments = try endpointArguments(allocator, ep.id);
+    var parsed = try callBrowserCommand(allocator, ep, arguments, "browser_screenshot", extra, budget);
+    defer parsed.deinit();
+    const data_val = parsed.value.object.get("data") orelse return error.ResourceUnavailable;
+    if (!validateBrowserData(.screenshot, data_val)) return error.ResourceUnavailable;
+    const b64 = getString(data_val.object, "png_b64") orelse return error.ResourceUnavailable;
+    if (b64.len == 0) return error.ResourceUnavailable;
+    const b64_owned = try allocator.dupe(u8, b64);
+    const meta = try browserScreenshotMeta(allocator, ep, element, data_val);
+    return .{ .image = .{ .base64 = b64_owned, .meta_text = meta, .mime_type = "image/png" } };
+}
+
+fn validBrowserUsing(using: []const u8) bool {
+    return std.mem.eql(u8, using, "css") or
+        std.mem.eql(u8, using, "xpath") or
+        std.mem.eql(u8, using, "id") or
+        std.mem.eql(u8, using, "tag");
+}
+
+fn validBrowserHandle(handle: []const u8) bool {
+    if (handle.len == 0 or !std.unicode.utf8ValidateSlice(handle)) return false;
+    for (handle) |ch| {
+        if (ch < 0x20 or ch == 0x7f) return false;
+    }
+    return true;
+}
+
+fn browserElementsResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    raw_query: ?[]const u8,
+    start_ns: u64,
+) !ResourceContent {
+    const query = try parseBrowserQuery(allocator, raw_query);
+    try browserQueryAllowOnly(query, &[_][]const u8{ "using", "value", "all", "port", "timeout_ms" });
+    const using = query.get("using") orelse "css";
+    if (!validBrowserUsing(using)) return error.ResourceInvalidArgument;
+    const value = query.get("value") orelse return error.ResourceInvalidArgument;
+    const all = (try browserQueryBool(query, "all")) orelse false;
+    const budget = try browserBudget(query, browser_marionette_timeout_default_ms, start_ns);
+    var params = std.ArrayList(u8).empty;
+    defer params.deinit(allocator);
+    var first = true;
+    try appendBrowserStringParam(allocator, &params, &first, "using", using);
+    try appendBrowserStringParam(allocator, &params, &first, "value", value);
+    try appendBrowserBoolParam(allocator, &params, &first, "all", all);
+    try appendBrowserCommonParams(allocator, &params, &first, query, budget);
+    return browserJsonResource(
+        allocator,
+        ep,
+        "browser_find",
+        params.items,
+        budget,
+        "marionette",
+        "element_query",
+        .elements,
+    );
+}
+
+fn browserElementTextResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    raw_query: ?[]const u8,
+    start_ns: u64,
+    handle: []const u8,
+) !ResourceContent {
+    const query = try parseBrowserQuery(allocator, raw_query);
+    try browserQueryAllowOnly(query, &browser_port_timeout_keys);
+    const budget = try browserBudget(query, browser_marionette_timeout_default_ms, start_ns);
+    var params = std.ArrayList(u8).empty;
+    defer params.deinit(allocator);
+    var first = true;
+    try appendBrowserStringParam(allocator, &params, &first, "element", handle);
+    try appendBrowserCommonParams(allocator, &params, &first, query, budget);
+    return browserJsonResource(
+        allocator,
+        ep,
+        "browser_text",
+        params.items,
+        budget,
+        "marionette",
+        "element_text",
+        .text,
+    );
+}
+
+fn browserDevtoolsStateResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    raw_query: ?[]const u8,
+    start_ns: u64,
+) !ResourceContent {
+    const query = try parseBrowserQuery(allocator, raw_query);
+    try browserQueryAllowOnly(query, &[_][]const u8{ "connect", "port", "timeout_ms" });
+    const connect = try browserQueryBool(query, "connect");
+    const budget = try browserBudget(query, browser_devtools_timeout_default_ms, start_ns);
+    var params = std.ArrayList(u8).empty;
+    defer params.deinit(allocator);
+    var first = true;
+    if (connect) |value| {
+        try appendBrowserBoolParam(allocator, &params, &first, "connect", value);
+    }
+    try appendBrowserCommonParams(allocator, &params, &first, query, budget);
+    const extra: ?[]const u8 = if (first) null else params.items;
+    return browserJsonResource(
+        allocator,
+        ep,
+        "rdp_state",
+        extra,
+        budget,
+        "devtools",
+        "devtools_state",
+        .devtools_state,
+    );
+}
+
+fn browserTabsResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    raw_query: ?[]const u8,
+    start_ns: u64,
+) !ResourceContent {
+    const query = try parseBrowserQuery(allocator, raw_query);
+    try browserQueryAllowOnly(query, &browser_port_timeout_keys);
+    const budget = try browserBudget(query, browser_devtools_timeout_default_ms, start_ns);
+    var params = std.ArrayList(u8).empty;
+    defer params.deinit(allocator);
+    var first = true;
+    try appendBrowserCommonParams(allocator, &params, &first, query, budget);
+    const extra: ?[]const u8 = if (first) null else params.items;
+    return browserJsonResource(
+        allocator,
+        ep,
+        "rdp_tabs",
+        extra,
+        budget,
+        "devtools",
+        "tabs",
+        .tabs,
+    );
+}
+
+fn browserConsoleResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    raw_query: ?[]const u8,
+    start_ns: u64,
+) !ResourceContent {
+    const query = try parseBrowserQuery(allocator, raw_query);
+    try browserQueryAllowOnly(query, &[_][]const u8{ "since", "limit", "level", "source", "text", "port", "timeout_ms" });
+    const since = try browserQueryU64(query, "since", std.math.maxInt(i64));
+    const limit = try browserQueryU32(query, "limit", 1, 2000);
+    const level = query.get("level");
+    const source = query.get("source");
+    const text = query.get("text");
+    const budget = try browserBudget(query, browser_devtools_timeout_default_ms, start_ns);
+    var params = std.ArrayList(u8).empty;
+    defer params.deinit(allocator);
+    var first = true;
+    if (since) |value| try appendBrowserIntParam(allocator, &params, &first, "since", value);
+    if (limit) |value| try appendBrowserIntParam(allocator, &params, &first, "limit", value);
+    if (level) |value| try appendBrowserStringParam(allocator, &params, &first, "level", value);
+    if (source) |value| try appendBrowserStringParam(allocator, &params, &first, "source", value);
+    if (text) |value| try appendBrowserStringParam(allocator, &params, &first, "text", value);
+    try appendBrowserCommonParams(allocator, &params, &first, query, budget);
+    const extra: ?[]const u8 = if (first) null else params.items;
+    return browserJsonResource(
+        allocator,
+        ep,
+        "rdp_console",
+        extra,
+        budget,
+        "devtools",
+        "console",
+        .console,
+    );
+}
+
+fn browserNetworkListResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    raw_query: ?[]const u8,
+    start_ns: u64,
+) !ResourceContent {
+    const query = try parseBrowserQuery(allocator, raw_query);
+    try browserQueryAllowOnly(query, &[_][]const u8{ "since", "limit", "url", "method", "failed", "port", "timeout_ms" });
+    const since = try browserQueryU64(query, "since", std.math.maxInt(i64));
+    const limit = try browserQueryU32(query, "limit", 1, 1000);
+    const url = query.get("url");
+    const method = query.get("method");
+    const failed = try browserQueryBool(query, "failed");
+    const budget = try browserBudget(query, browser_devtools_timeout_default_ms, start_ns);
+    var params = std.ArrayList(u8).empty;
+    defer params.deinit(allocator);
+    var first = true;
+    if (since) |value| try appendBrowserIntParam(allocator, &params, &first, "since", value);
+    if (limit) |value| try appendBrowserIntParam(allocator, &params, &first, "limit", value);
+    if (url) |value| try appendBrowserStringParam(allocator, &params, &first, "url", value);
+    if (method) |value| try appendBrowserStringParam(allocator, &params, &first, "method", value);
+    if (failed) |value| try appendBrowserBoolParam(allocator, &params, &first, "failed", value);
+    try appendBrowserCommonParams(allocator, &params, &first, query, budget);
+    const extra: ?[]const u8 = if (first) null else params.items;
+    return browserJsonResource(
+        allocator,
+        ep,
+        "rdp_network",
+        extra,
+        budget,
+        "devtools",
+        "network",
+        .network,
+    );
+}
+
+fn browserNetworkDetailResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    raw_query: ?[]const u8,
+    start_ns: u64,
+    id_key: []const u8,
+    id_value: u64,
+) !ResourceContent {
+    const query = try parseBrowserQuery(allocator, raw_query);
+    try browserQueryAllowOnly(query, &[_][]const u8{ "body", "body_max", "port", "timeout_ms" });
+    const body = try browserQueryBool(query, "body");
+    const body_max = try browserQueryU32(query, "body_max", 0, 8388608);
+    const budget = try browserBudget(query, browser_devtools_timeout_default_ms, start_ns);
+    var params = std.ArrayList(u8).empty;
+    defer params.deinit(allocator);
+    var first = true;
+    try appendBrowserIntParam(allocator, &params, &first, id_key, id_value);
+    if (body) |value| try appendBrowserBoolParam(allocator, &params, &first, "body", value);
+    if (body_max) |value| try appendBrowserIntParam(allocator, &params, &first, "body_max", value);
+    try appendBrowserCommonParams(allocator, &params, &first, query, budget);
+    return browserJsonResource(
+        allocator,
+        ep,
+        "rdp_network_detail",
+        params.items,
+        budget,
+        "devtools",
+        "network_detail",
+        .network_detail,
+    );
+}
+
+fn browserDomResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    raw_query: ?[]const u8,
+    start_ns: u64,
+) !ResourceContent {
+    const query = try parseBrowserQuery(allocator, raw_query);
+    try browserQueryAllowOnly(query, &[_][]const u8{
+        "selector", "all", "limit", "selectors", "html", "html_max", "port", "timeout_ms",
+    });
+    const selector = query.get("selector") orelse return error.ResourceInvalidArgument;
+    const all = try browserQueryBool(query, "all");
+    const limit = try browserQueryU32(query, "limit", 1, 200);
+    const selectors = try browserQueryBool(query, "selectors");
+    const html = try browserQueryBool(query, "html");
+    const html_max = try browserQueryU32(query, "html_max", 1024, 8388608);
+    const budget = try browserBudget(query, browser_devtools_timeout_default_ms, start_ns);
+    var params = std.ArrayList(u8).empty;
+    defer params.deinit(allocator);
+    var first = true;
+    try appendBrowserStringParam(allocator, &params, &first, "selector", selector);
+    if (all) |value| try appendBrowserBoolParam(allocator, &params, &first, "all", value);
+    if (limit) |value| try appendBrowserIntParam(allocator, &params, &first, "limit", value);
+    if (selectors) |value| try appendBrowserBoolParam(allocator, &params, &first, "selectors", value);
+    if (html) |value| try appendBrowserBoolParam(allocator, &params, &first, "html", value);
+    if (html_max) |value| try appendBrowserIntParam(allocator, &params, &first, "html_max", value);
+    try appendBrowserCommonParams(allocator, &params, &first, query, budget);
+    return browserJsonResource(
+        allocator,
+        ep,
+        "rdp_dom_query",
+        params.items,
+        budget,
+        "devtools",
+        "dom",
+        .dom,
+    );
+}
+
+fn parseBrowserPathId(raw: []const u8, max: u64) !u64 {
+    if (raw.len == 0 or raw.len > 20) return error.ResourceNotFound;
+    for (raw) |ch| {
+        if (ch < '0' or ch > '9') return error.ResourceNotFound;
+    }
+    const value = std.fmt.parseInt(u64, raw, 10) catch return error.ResourceNotFound;
+    if (value > max) return error.ResourceNotFound;
+    return value;
+}
+
+fn browserResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    path: []const u8,
+    raw_query: ?[]const u8,
+    start_ns: u64,
+) !ResourceContent {
+    if (!ep.winmcpEnabled()) return error.ResourceUnavailable;
+    if (!std.mem.startsWith(u8, path, "/browser/")) return error.ResourceNotFound;
+    const tail = path["/browser/".len..];
+    if (std.mem.eql(u8, tail, "marionette")) {
+        return browserMarionetteStateResource(allocator, ep, raw_query, start_ns);
+    }
+    if (std.mem.eql(u8, tail, "marionette/screenshot")) {
+        return browserScreenshotResource(allocator, ep, raw_query, start_ns, null);
+    }
+    if (std.mem.eql(u8, tail, "elements")) {
+        return browserElementsResource(allocator, ep, raw_query, start_ns);
+    }
+    if (std.mem.startsWith(u8, tail, "elements/")) {
+        const rest = tail["elements/".len..];
+        const text_suffix = "/text";
+        const shot_suffix = "/screenshot";
+        const raw_handle: []const u8 = if (std.mem.endsWith(u8, rest, text_suffix))
+            rest[0 .. rest.len - text_suffix.len]
+        else if (std.mem.endsWith(u8, rest, shot_suffix))
+            rest[0 .. rest.len - shot_suffix.len]
+        else
+            return error.ResourceNotFound;
+        if (raw_handle.len == 0 or std.mem.indexOfScalar(u8, raw_handle, '/') != null) {
+            return error.ResourceNotFound;
+        }
+        const handle = percentDecodeEndpointId(allocator, raw_handle) catch return error.ResourceNotFound;
+        defer allocator.free(handle);
+        if (!validBrowserHandle(handle)) return error.ResourceNotFound;
+        if (std.mem.endsWith(u8, rest, text_suffix)) {
+            return browserElementTextResource(allocator, ep, raw_query, start_ns, handle);
+        }
+        return browserScreenshotResource(allocator, ep, raw_query, start_ns, handle);
+    }
+    if (std.mem.eql(u8, tail, "devtools")) {
+        return browserDevtoolsStateResource(allocator, ep, raw_query, start_ns);
+    }
+    if (std.mem.eql(u8, tail, "tabs")) {
+        return browserTabsResource(allocator, ep, raw_query, start_ns);
+    }
+    if (std.mem.eql(u8, tail, "console")) {
+        return browserConsoleResource(allocator, ep, raw_query, start_ns);
+    }
+    if (std.mem.eql(u8, tail, "network")) {
+        return browserNetworkListResource(allocator, ep, raw_query, start_ns);
+    }
+    if (std.mem.startsWith(u8, tail, "network/resource/")) {
+        const raw_id = tail["network/resource/".len..];
+        if (std.mem.indexOfScalar(u8, raw_id, '/') != null) return error.ResourceNotFound;
+        const id = try parseBrowserPathId(raw_id, 9007199254740991);
+        return browserNetworkDetailResource(allocator, ep, raw_query, start_ns, "resource_id", id);
+    }
+    if (std.mem.startsWith(u8, tail, "network/")) {
+        const raw_seq = tail["network/".len..];
+        if (std.mem.indexOfScalar(u8, raw_seq, '/') != null) return error.ResourceNotFound;
+        const seq = try parseBrowserPathId(raw_seq, std.math.maxInt(i64));
+        return browserNetworkDetailResource(allocator, ep, raw_query, start_ns, "seq", seq);
+    }
+    if (std.mem.eql(u8, tail, "dom")) {
+        return browserDomResource(allocator, ep, raw_query, start_ns);
+    }
+    return error.ResourceNotFound;
+}
+
 fn readDesktopResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, tail: []const u8) !ResourceContent {
-    const deadline = nowNs() + resourceBudgetNs();
+    const start_ns = nowNs();
     const qmark = std.mem.indexOfScalar(u8, tail, '?');
     const path = if (qmark) |q| tail[0..q] else tail;
+    if (std.mem.eql(u8, path, "/browser") or std.mem.startsWith(u8, path, "/browser/")) {
+        const raw_query: ?[]const u8 = if (qmark) |q| tail[q + 1 ..] else null;
+        return browserResource(allocator, ep, path, raw_query, start_ns);
+    }
+    const deadline = start_ns + resourceBudgetNs();
     const query = if (qmark) |q| try parseQueryString(allocator, tail[q + 1 ..]) else QueryParams{};
     const has_query = queryHasAny(query);
     const arguments = try endpointArguments(allocator, ep.id);
@@ -2246,22 +3209,16 @@ pub fn handleTool(allocator: std.mem.Allocator, name: []const u8, arguments: ?Js
         return toolShell(allocator, arguments);
     } else if (std.mem.eql(u8, name, "vnc_shell_state")) {
         return toolShellState(allocator, arguments);
+    } else if (std.mem.eql(u8, name, "vnc_browser")) {
+        return toolBrowserAction(allocator, arguments);
     } else if (std.mem.eql(u8, name, "vnc_browser_eval")) {
         return toolBrowserEval(allocator, arguments);
-    } else if (std.mem.eql(u8, name, "vnc_browser_navigate")) {
-        return toolBrowserNavigate(allocator, arguments);
     } else if (std.mem.eql(u8, name, "vnc_browser_find")) {
         return toolBrowserFind(allocator, arguments);
-    } else if (std.mem.eql(u8, name, "vnc_browser_click")) {
-        return toolBrowserElemOp(allocator, arguments, "browser_click");
-    } else if (std.mem.eql(u8, name, "vnc_browser_type")) {
-        return toolBrowserType(allocator, arguments);
     } else if (std.mem.eql(u8, name, "vnc_browser_text")) {
         return toolBrowserElemOp(allocator, arguments, "browser_text");
     } else if (std.mem.eql(u8, name, "vnc_browser_screenshot")) {
         return toolBrowserScreenshot(allocator, arguments);
-    } else if (std.mem.eql(u8, name, "vnc_browser_reset")) {
-        return toolBrowserSimple(allocator, arguments, "browser_reset");
     } else if (std.mem.eql(u8, name, "vnc_browser_state")) {
         return toolBrowserSimple(allocator, arguments, "browser_state");
     } else if (std.mem.eql(u8, name, "vnc_browser_console") or
@@ -5206,12 +6163,25 @@ fn toolBrowserEval(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
     return textContent(allocator, response);
 }
 
-/// Clamped browser op timeout (ms), shared by all vnc_browser_* tools.
+/// Clamped browser op timeout (ms), shared by all Marionette browser actions.
 fn browserTimeoutMs(args: std.json.ObjectMap) u32 {
     return if (getInt(args, "timeout_ms")) |t|
         @intCast(@max(1000, @min(t, 120000)))
     else
         30000;
+}
+
+/// vnc_browser — Marionette action dispatcher. Read-only browser views are
+/// resources; this tool carries navigate, click, type and reset actions.
+fn toolBrowserAction(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
+    const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
+    const action = getString(args, "action") orelse
+        return textContent(allocator, "ERROR: 'action' is required: navigate | click | type | reset");
+    if (std.mem.eql(u8, action, "navigate")) return toolBrowserNavigate(allocator, arguments);
+    if (std.mem.eql(u8, action, "click")) return toolBrowserElemOp(allocator, arguments, "browser_click");
+    if (std.mem.eql(u8, action, "type")) return toolBrowserType(allocator, arguments);
+    if (std.mem.eql(u8, action, "reset")) return toolBrowserSimple(allocator, arguments, "browser_reset");
+    return textContent(allocator, "ERROR: unknown action (use navigate | click | type | reset)");
 }
 
 /// Navigate the browser's current tab to a URL. Shared long-lived
@@ -5237,8 +6207,9 @@ fn toolBrowserNavigate(allocator: std.mem.Allocator, arguments: ?JsonValue) !Jso
 }
 
 /// Find element(s) in the current page. Returns element handles that
-/// round-trip into vnc_browser_click/type/text/screenshot. Handles die
-/// when the page navigates or the shared session is re-established.
+/// round-trip into vnc_browser click/type actions and the element text or
+/// screenshot resources. Handles die when the page navigates or the shared
+/// session is re-established.
 fn toolBrowserFind(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
     const using = getString(args, "using") orelse "css";
@@ -7568,6 +8539,16 @@ const TestAgent = struct {
     window_list_resp: ?[]const u8 = null,
     ui_tree_resp: ?[]const u8 = null,
     ui_snapshot_resp: ?[]const u8 = null,
+    browser_state_resp: ?[]const u8 = null,
+    browser_find_resp: ?[]const u8 = null,
+    browser_text_resp: ?[]const u8 = null,
+    browser_screenshot_resp: ?[]const u8 = null,
+    rdp_state_resp: ?[]const u8 = null,
+    rdp_tabs_resp: ?[]const u8 = null,
+    rdp_console_resp: ?[]const u8 = null,
+    rdp_network_resp: ?[]const u8 = null,
+    rdp_network_detail_resp: ?[]const u8 = null,
+    rdp_dom_query_resp: ?[]const u8 = null,
     scroll_resp: ?[]const u8 = null,
     scroll_responses: [12]?[]const u8 = .{ null, null, null, null, null, null, null, null, null, null, null, null },
     clipboard_responses: [10]?[]const u8 = .{ null, null, null, null, null, null, null, null, null, null },
@@ -7780,6 +8761,26 @@ const TestAgent = struct {
                     resp = self.ui_tree_resp orelse "{\"status\":\"ok\",\"data\":{\"name\":\"Root\",\"controlType\":\"Window\",\"automationId\":\"\",\"className\":\"Notepad\",\"isEnabled\":true,\"x\":0,\"y\":0,\"w\":100,\"h\":100,\"children\":[]}}\n";
                 } else if (hasCommand(req, "ui_snapshot")) {
                     resp = self.ui_snapshot_resp orelse "{\"status\":\"error\",\"message\":\"Unknown command: ui_snapshot\"}\n";
+                } else if (hasCommand(req, "browser_state")) {
+                    resp = self.browser_state_resp orelse "{\"status\":\"ok\",\"data\":{\"alive\":false,\"port\":0,\"context\":\"\",\"session_age_ms\":0,\"idle_ms\":0,\"idle_reap_after_ms\":3600000,\"cmd_count\":0,\"url\":\"\",\"title\":\"\"}}\n";
+                } else if (hasCommand(req, "browser_find")) {
+                    resp = self.browser_find_resp orelse "{\"status\":\"ok\",\"data\":{\"count\":0,\"elements\":[],\"session_established\":false,\"elapsed_ms\":1}}\n";
+                } else if (hasCommand(req, "browser_text")) {
+                    resp = self.browser_text_resp orelse "{\"status\":\"ok\",\"data\":{\"text\":\"\",\"session_established\":false,\"elapsed_ms\":1}}\n";
+                } else if (hasCommand(req, "browser_screenshot")) {
+                    resp = self.browser_screenshot_resp orelse "{\"status\":\"ok\",\"data\":{\"png_b64\":\"iVBORw0KGgo=\",\"element\":false,\"session_established\":false,\"elapsed_ms\":4}}\n";
+                } else if (hasCommand(req, "rdp_state")) {
+                    resp = self.rdp_state_resp orelse "{\"status\":\"ok\",\"data\":{\"connected\":false}}\n";
+                } else if (hasCommand(req, "rdp_tabs")) {
+                    resp = self.rdp_tabs_resp orelse "{\"status\":\"ok\",\"data\":{\"tabs\":[]}}\n";
+                } else if (hasCommand(req, "rdp_console")) {
+                    resp = self.rdp_console_resp orelse "{\"status\":\"ok\",\"data\":{\"messages\":[],\"last_seq\":0,\"evicted\":0}}\n";
+                } else if (hasCommand(req, "rdp_network_detail")) {
+                    resp = self.rdp_network_detail_resp orelse "{\"status\":\"ok\",\"data\":{\"request\":{\"seq\":0}}}\n";
+                } else if (hasCommand(req, "rdp_network")) {
+                    resp = self.rdp_network_resp orelse "{\"status\":\"ok\",\"data\":{\"requests\":[],\"last_seq\":0,\"evicted\":0}}\n";
+                } else if (hasCommand(req, "rdp_dom_query")) {
+                    resp = self.rdp_dom_query_resp orelse "{\"status\":\"ok\",\"data\":{\"count\":0,\"nodes\":[]}}\n";
                 }
                 if (drop_reply) {
                     s.close();
@@ -9949,6 +10950,68 @@ fn testV2Caps(allocator: std.mem.Allocator, config: TestV2CapsConfig) ![]u8 {
             config.families,
         },
     );
+}
+
+test "vnc_browser dispatches Marionette actions to agent commands" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{ .listener = try h_addr.listen(.{}) };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const nav = try handleTool(arena.allocator(), "vnc_browser", try testArgs(arena.allocator(), "{\"action\":\"navigate\",\"url\":\"https://example.test/\",\"timeout_ms\":5000}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(nav), "\"status\":\"ok\"") != null);
+    const nav_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, nav_req, "\"command\":\"browser_navigate\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nav_req, "\"url\":\"https://example.test/\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nav_req, "\"timeout_ms\":5000") != null);
+
+    const click = try handleTool(arena.allocator(), "vnc_browser", try testArgs(arena.allocator(), "{\"action\":\"click\",\"element\":\"el-1\",\"timeout_ms\":20000}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click), "\"status\":\"ok\"") != null);
+    const click_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, click_req, "\"command\":\"browser_click\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, click_req, "\"element\":\"el-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, click_req, "\"timeout_ms\":20000") != null);
+
+    const typed = try handleTool(arena.allocator(), "vnc_browser", try testArgs(arena.allocator(), "{\"action\":\"type\",\"element\":\"el-2\",\"text\":\"hello\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(typed), "\"status\":\"ok\"") != null);
+    const type_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, type_req, "\"command\":\"browser_type\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, type_req, "\"element\":\"el-2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, type_req, "\"text\":\"hello\"") != null);
+
+    const reset = try handleTool(arena.allocator(), "vnc_browser", try testArgs(arena.allocator(), "{\"action\":\"reset\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(reset), "\"status\":\"ok\"") != null);
+    try std.testing.expect(agent.findRequest("\"command\":\"browser_reset\"") != null);
+
+    const bad = try handleTool(arena.allocator(), "vnc_browser", try testArgs(arena.allocator(), "{\"action\":\"bogus\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(bad), "unknown action") != null);
+    const missing = try handleTool(arena.allocator(), "vnc_browser", try testArgs(arena.allocator(), "{}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(missing), "'action' is required") != null);
 }
 
 test "devtools tools map to agent rdp_* commands" {
@@ -12600,7 +13663,7 @@ test "resource list and templates follow endpoint protocols" {
     defer parsed_list.deinit();
     try std.testing.expect(parsed_list.value == .array);
     const resources = parsed_list.value.array.items;
-    try std.testing.expectEqual(@as(usize, 11), resources.len);
+    try std.testing.expectEqual(@as(usize, 17), resources.len);
     try std.testing.expect(resourceHasUri(resources, "vnc://screenshot"));
     try std.testing.expect(resourceHasUri(resources, "desktop://agent"));
     try std.testing.expect(resourceHasUri(resources, "desktop://agent/features"));
@@ -12608,19 +13671,29 @@ test "resource list and templates follow endpoint protocols" {
     try std.testing.expect(resourceHasUri(resources, "desktop://agent/windows"));
     try std.testing.expect(resourceHasUri(resources, "desktop://agent/ui-tree"));
     try std.testing.expect(resourceHasUri(resources, "desktop://agent/clipboard"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://agent/browser/marionette"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://agent/browser/marionette/screenshot"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://agent/browser/devtools"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://agent/browser/tabs"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://agent/browser/console"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://agent/browser/network"));
     try std.testing.expect(resourceHasUri(resources, "desktop://vnc"));
     try std.testing.expect(resourceHasUri(resources, "desktop://vnc/features"));
     try std.testing.expect(resourceHasUri(resources, "desktop://vnc/screenshot"));
     try std.testing.expect(resourceHasUri(resources, "desktop://vnc/clipboard"));
     try std.testing.expect(!resourceHasUri(resources, "desktop://vnc/windows"));
     try std.testing.expect(!resourceHasUri(resources, "desktop://vnc/ui-tree"));
+    try std.testing.expect(!resourceHasUri(resources, "desktop://vnc/browser/marionette"));
+    try std.testing.expect(std.mem.indexOf(u8, list_json, "vnc_browser_state") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_json, "vnc_browser_console") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_json, "vnc_browser_network") != null);
 
     const templates_json = try buildResourceTemplates(arena.allocator());
     const parsed_templates = try std.json.parseFromSlice(JsonValue, arena.allocator(), templates_json, .{});
     defer parsed_templates.deinit();
     try std.testing.expect(parsed_templates.value == .array);
     const templates = parsed_templates.value.array.items;
-    try std.testing.expectEqual(@as(usize, 11), templates.len);
+    try std.testing.expectEqual(@as(usize, 23), templates.len);
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/features"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/screenshot"));
@@ -12632,6 +13705,25 @@ test "resource list and templates follow endpoint protocols" {
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/windows/{window_id}/ui-tree/{node_id}"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/ui-tree"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/clipboard"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/marionette"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/marionette/screenshot"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/elements"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/elements/{handle}/text"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/elements/{handle}/screenshot"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/devtools"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/tabs"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/console"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/network"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/network/{seq}"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/network/resource/{resource_id}"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/dom"));
+    for ([_][]const u8{
+        "vnc_browser_find",  "vnc_browser_text",    "vnc_browser_screenshot",
+        "vnc_browser_state", "vnc_browser_console", "vnc_browser_network",
+        "vnc_browser_dom",
+    }) |former| {
+        try std.testing.expect(std.mem.indexOf(u8, templates_json, former) != null);
+    }
 }
 
 test "desktop resources serve composite state and agent views" {
@@ -13866,9 +14958,13 @@ test "desktop features resource reports agent capabilities and vnc-only endpoint
     try std.testing.expect(root.get("command_families").?.object.get("capability") != null);
     const resources = root.get("resources").?.object;
     try std.testing.expectEqualStrings("ui.v1", resources.get("schemas").?.array.items[0].string);
+    try std.testing.expectEqualStrings("desktop.browser.v1", resources.get("schemas").?.array.items[1].string);
     try std.testing.expect(resources.get("stable_window_ids").?.bool);
     try std.testing.expect(resources.get("ui_snapshot").?.bool);
     try std.testing.expect(resources.get("window_capture").?.bool);
+    const browser_flags = resources.get("browser").?.object;
+    try std.testing.expect(!browser_flags.get("marionette").?.bool);
+    try std.testing.expect(!browser_flags.get("devtools").?.bool);
     try std.testing.expect(resources.get("subscriptions").?.bool);
     const limits = root.get("limits").?.object;
     try std.testing.expectEqual(@as(i64, 256), limits.get("page_default").?.integer);
@@ -14400,4 +15496,449 @@ test "desktop ui-tree resources use ui_snapshot v1 and filter include fields" {
 
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/windows/w-0123456789abcdef/ui-tree/"));
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/windows/w-0123456789abcdef/ui-tree?include=bogus"));
+}
+
+test "browser resources serve read-only Marionette and devtools views" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps =
+        "{\"status\":\"ok\",\"data\":{\"version\":\"0.10.0\",\"protocol\":1," ++
+        "\"commands\":[\"capabilities\",\"browser_state\",\"browser_find\",\"browser_text\"," ++
+        "\"browser_screenshot\",\"rdp_state\",\"rdp_tabs\",\"rdp_console\",\"rdp_network\"," ++
+        "\"rdp_network_detail\",\"rdp_dom_query\"]}}\n";
+    const browser_state_reply =
+        "{\"status\":\"ok\",\"data\":{\"alive\":true,\"port\":2828,\"context\":\"content\"," ++
+        "\"session_age_ms\":123,\"idle_ms\":4,\"idle_reap_after_ms\":3600000,\"cmd_count\":7," ++
+        "\"url\":\"https://example.test/\",\"title\":\"Example\"}}\n";
+    const browser_find_reply =
+        "{\"status\":\"ok\",\"data\":{\"count\":2,\"elements\":[{\"element\":\"el-1\"},{\"element\":\"el-2\"}]," ++
+        "\"session_established\":false,\"elapsed_ms\":3}}\n";
+    const browser_text_reply =
+        "{\"status\":\"ok\",\"data\":{\"text\":\"Hello world\",\"session_established\":false,\"elapsed_ms\":2}}\n";
+    const browser_screenshot_reply =
+        "{\"status\":\"ok\",\"data\":{\"png_b64\":\"iVBORw0KGgo=\",\"element\":false," ++
+        "\"session_established\":false,\"elapsed_ms\":4}}\n";
+    const rdp_state_reply =
+        "{\"status\":\"ok\",\"data\":{\"connected\":true,\"attached\":true,\"port\":6000," ++
+        "\"application_type\":\"browser\",\"browser_id\":9,\"url\":\"https://example.test/\"," ++
+        "\"title\":\"Example\",\"session_established\":false}}\n";
+    const rdp_tabs_reply =
+        "{\"status\":\"ok\",\"data\":{\"tabs\":[{\"browser_id\":9,\"title\":\"Example\"," ++
+        "\"url\":\"https://example.test/\",\"selected\":true,\"attached\":true}]}}\n";
+    const rdp_console_reply =
+        "{\"status\":\"ok\",\"data\":{\"messages\":[{\"seq\":3,\"source\":\"console\"," ++
+        "\"level\":\"error\",\"text\":\"boom\"}],\"last_seq\":3,\"evicted\":0}}\n";
+    const rdp_network_reply =
+        "{\"status\":\"ok\",\"data\":{\"requests\":[{\"seq\":4,\"method\":\"POST\"," ++
+        "\"url\":\"https://example.test/api\"}],\"last_seq\":4,\"evicted\":0}}\n";
+    const rdp_network_detail_reply =
+        "{\"status\":\"ok\",\"data\":{\"request\":{\"seq\":4,\"method\":\"POST\"," ++
+        "\"url\":\"https://example.test/api\"},\"response_body\":{\"mime\":\"application/json\"," ++
+        "\"text\":\"{}\",\"length\":2}}}\n";
+    const rdp_dom_reply =
+        "{\"status\":\"ok\",\"data\":{\"count\":1,\"nodes\":[{\"tag\":\"h1\"," ++
+        "\"attrs\":{\"id\":\"hdr\"},\"children\":0,\"text\":\"RDP test\",\"displayed\":true," ++
+        "\"selector\":\"#hdr\",\"xpath\":\"//*[@id=\\\"hdr\\\"]\"}]," ++
+        "\"outer_html\":\"<h1 id=\\\"hdr\\\">RDP test</h1>\"}}\n";
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = caps,
+        .browser_state_resp = browser_state_reply,
+        .browser_find_resp = browser_find_reply,
+        .browser_text_resp = browser_text_reply,
+        .browser_screenshot_resp = browser_screenshot_reply,
+        .rdp_state_resp = rdp_state_reply,
+        .rdp_tabs_resp = rdp_tabs_reply,
+        .rdp_console_resp = rdp_console_reply,
+        .rdp_network_resp = rdp_network_reply,
+        .rdp_network_detail_resp = rdp_network_detail_reply,
+        .rdp_dom_query_resp = rdp_dom_reply,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const state = try readResource(arena.allocator(), "desktop://agent/browser/marionette");
+    const state_text = switch (state) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("application/json", state_text.mime_type);
+    const state_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), state_text.body, .{});
+    defer state_parsed.deinit();
+    try std.testing.expectEqualStrings("desktop.browser.v1", state_parsed.value.object.get("schema").?.string);
+    try std.testing.expectEqualStrings("marionette", state_parsed.value.object.get("backend").?.string);
+    try std.testing.expectEqualStrings("marionette_state", state_parsed.value.object.get("view").?.string);
+    try std.testing.expectEqualStrings("agent", state_parsed.value.object.get("endpoint").?.string);
+    try std.testing.expect(state_parsed.value.object.get("captured_at").?.string.len > 0);
+    try std.testing.expect(state_parsed.value.object.get("data").?.object.get("alive").?.bool);
+
+    const shot = try readResource(arena.allocator(), "desktop://agent/browser/marionette/screenshot");
+    const shot_img = switch (shot) {
+        .image => |img| img,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("image/png", shot_img.mime_type);
+    try std.testing.expectEqualStrings("iVBORw0KGgo=", shot_img.base64);
+    try std.testing.expect(std.mem.indexOf(u8, shot_img.meta_text, "Endpoint: agent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shot_img.meta_text, "viewport") != null);
+
+    const elements = try readResource(
+        arena.allocator(),
+        "desktop://agent/browser/elements?using=css&value=%23login%20%22x%22&all=true&port=2830&timeout_ms=5000",
+    );
+    const elements_text = switch (elements) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const elements_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), elements_text.body, .{});
+    defer elements_parsed.deinit();
+    try std.testing.expectEqualStrings("element_query", elements_parsed.value.object.get("view").?.string);
+    try std.testing.expectEqual(@as(usize, 2), elements_parsed.value.object.get("data").?.object.get("elements").?.array.items.len);
+    const elements_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, elements_req, "\"command\":\"browser_find\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, elements_req, "\"using\":\"css\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, elements_req, "\"value\":\"#login \\\"x\\\"\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, elements_req, "\"all\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, elements_req, "\"port\":2830") != null);
+    try std.testing.expect(std.mem.indexOf(u8, elements_req, "\"timeout_ms\":5000") != null);
+
+    const text_res = try readResource(arena.allocator(), "desktop://agent/browser/elements/el-1/text?timeout_ms=4000");
+    const text_body = switch (text_res) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const text_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), text_body.body, .{});
+    defer text_parsed.deinit();
+    try std.testing.expectEqualStrings("element_text", text_parsed.value.object.get("view").?.string);
+    try std.testing.expectEqualStrings("Hello world", text_parsed.value.object.get("data").?.object.get("text").?.string);
+    const text_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, text_req, "\"command\":\"browser_text\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_req, "\"element\":\"el-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_req, "\"timeout_ms\":4000") != null);
+
+    const elem_shot = try readResource(arena.allocator(), "desktop://agent/browser/elements/el-1/screenshot?timeout_ms=4000");
+    const elem_img = switch (elem_shot) {
+        .image => |img| img,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("image/png", elem_img.mime_type);
+    try std.testing.expect(std.mem.indexOf(u8, elem_img.meta_text, "Element: el-1") != null);
+    const elem_shot_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, elem_shot_req, "\"element\":\"el-1\"") != null);
+
+    const devtools = try readResource(arena.allocator(), "desktop://agent/browser/devtools?connect=false&port=6001");
+    const devtools_text = switch (devtools) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const devtools_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), devtools_text.body, .{});
+    defer devtools_parsed.deinit();
+    try std.testing.expectEqualStrings("devtools", devtools_parsed.value.object.get("backend").?.string);
+    try std.testing.expectEqualStrings("devtools_state", devtools_parsed.value.object.get("view").?.string);
+    try std.testing.expect(devtools_parsed.value.object.get("data").?.object.get("connected").?.bool);
+    const devtools_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, devtools_req, "\"command\":\"rdp_state\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, devtools_req, "\"connect\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, devtools_req, "\"port\":6001") != null);
+
+    const tabs = try readResource(arena.allocator(), "desktop://agent/browser/tabs");
+    const tabs_text = switch (tabs) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const tabs_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), tabs_text.body, .{});
+    defer tabs_parsed.deinit();
+    try std.testing.expectEqualStrings("tabs", tabs_parsed.value.object.get("view").?.string);
+    try std.testing.expectEqual(@as(usize, 1), tabs_parsed.value.object.get("data").?.object.get("tabs").?.array.items.len);
+
+    const console_res = try readResource(
+        arena.allocator(),
+        "desktop://agent/browser/console?since=2&limit=5&level=error%2Cwarn&source=console%2Cerror&text=bo%20om",
+    );
+    const console_text = switch (console_res) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const console_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), console_text.body, .{});
+    defer console_parsed.deinit();
+    try std.testing.expectEqualStrings("console", console_parsed.value.object.get("view").?.string);
+    try std.testing.expectEqualStrings("boom", console_parsed.value.object.get("data").?.object.get("messages").?.array.items[0].object.get("text").?.string);
+    const console_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, console_req, "\"command\":\"rdp_console\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, console_req, "\"since\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, console_req, "\"limit\":5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, console_req, "\"level\":\"error,warn\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, console_req, "\"source\":\"console,error\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, console_req, "\"text\":\"bo om\"") != null);
+
+    const network_res = try readResource(
+        arena.allocator(),
+        "desktop://agent/browser/network?since=1&limit=10&url=example.test&method=POST%2CPUT&failed=true",
+    );
+    const network_text = switch (network_res) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const network_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), network_text.body, .{});
+    defer network_parsed.deinit();
+    try std.testing.expectEqualStrings("network", network_parsed.value.object.get("view").?.string);
+    try std.testing.expectEqual(@as(usize, 1), network_parsed.value.object.get("data").?.object.get("requests").?.array.items.len);
+    const network_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, network_req, "\"command\":\"rdp_network\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, network_req, "\"url\":\"example.test\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, network_req, "\"method\":\"POST,PUT\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, network_req, "\"failed\":true") != null);
+
+    const detail = try readResource(arena.allocator(), "desktop://agent/browser/network/4?body=false&body_max=1024");
+    const detail_text = switch (detail) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const detail_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), detail_text.body, .{});
+    defer detail_parsed.deinit();
+    try std.testing.expectEqualStrings("network_detail", detail_parsed.value.object.get("view").?.string);
+    try std.testing.expectEqual(@as(i64, 4), detail_parsed.value.object.get("data").?.object.get("request").?.object.get("seq").?.integer);
+    const detail_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, detail_req, "\"command\":\"rdp_network_detail\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail_req, "\"seq\":4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail_req, "\"body\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, detail_req, "\"body_max\":1024") != null);
+
+    const detail_rid = try readResource(arena.allocator(), "desktop://agent/browser/network/resource/10737418457?timeout_ms=20000");
+    const rid_body = switch (detail_rid) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(std.mem.indexOf(u8, rid_body.body, "\"view\":\"network_detail\"") != null);
+    const rid_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, rid_req, "\"resource_id\":10737418457") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rid_req, "\"timeout_ms\":20000") != null);
+
+    const dom = try readResource(
+        arena.allocator(),
+        "desktop://agent/browser/dom?selector=h1%23hdr&all=true&limit=5&selectors=false&html=true&html_max=4096&port=6002&timeout_ms=15000",
+    );
+    const dom_text = switch (dom) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const dom_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), dom_text.body, .{});
+    defer dom_parsed.deinit();
+    try std.testing.expectEqualStrings("devtools", dom_parsed.value.object.get("backend").?.string);
+    try std.testing.expectEqualStrings("dom", dom_parsed.value.object.get("view").?.string);
+    try std.testing.expectEqualStrings("RDP test", dom_parsed.value.object.get("data").?.object.get("nodes").?.array.items[0].object.get("text").?.string);
+    const dom_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, dom_req, "\"command\":\"rdp_dom_query\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dom_req, "\"selector\":\"h1#hdr\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dom_req, "\"all\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dom_req, "\"limit\":5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dom_req, "\"selectors\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dom_req, "\"html\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dom_req, "\"html_max\":4096") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dom_req, "\"port\":6002") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dom_req, "\"timeout_ms\":15000") != null);
+
+    const encoded_handle = try readResource(arena.allocator(), "desktop://agent/browser/elements/el%2F1/text");
+    const encoded_text = switch (encoded_handle) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(std.mem.indexOf(u8, encoded_text.body, "\"view\":\"element_text\"") != null);
+    const encoded_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, encoded_req, "\"element\":\"el/1\"") != null);
+
+    const long_query = try arena.allocator().alloc(u8, 17000);
+    @memset(long_query, 'a');
+    const long_uri = try std.fmt.allocPrint(arena.allocator(), "desktop://agent/browser/dom?selector={s}", .{long_query});
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), long_uri));
+
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/marionette?x=1"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=h1&selector=x"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=h1&bogus=1"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=h1&all=yes"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=h1&limit=0"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=h1&limit=201"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/console?limit=2001"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/console?since=9223372036854775808"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/network?limit=1001"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=h1&html_max=1023"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=h1&html_max=8388609"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/elements?using=bogus&value=x"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/elements"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/devtools?timeout_ms=50001"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=%FF"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=%ZZ"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=a b"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser/elements/%65l-1/text"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser/elements/el%FF/text"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser/elements/el%0A/text"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser/network/abc"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser/network/4/extra"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser/unknown"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser"));
+}
+
+test "browser resources gate on WinMCP commands and map agent errors" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps =
+        "{\"status\":\"ok\",\"data\":{\"version\":\"0.10.0\",\"protocol\":1," ++
+        "\"commands\":[\"capabilities\",\"browser_find\",\"browser_state\"]}}\n";
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = caps,
+        .browser_find_resp = "{\"status\":\"error\",\"message\":\"Unable to locate element: #nope\"}\n",
+        .browser_state_resp = "{\"status\":\"ok\",\"data\":{}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[" ++
+            "{{\"id\":\"agent\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"winmcp\":{{\"port\":{d}}}}}}}," ++
+            "{{\"id\":\"vnc\",\"host\":\"127.0.0.1\",\"protocols\":{{\"vnc\":{{\"port\":5900}}}}}}" ++
+            "]}}",
+        .{agent.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://agent/browser/console"));
+    try std.testing.expect(agent.findRequest("\"command\":\"rdp_console\"") == null);
+    try std.testing.expectError(error.ResourceUnavailable, readResource(arena.allocator(), "desktop://agent/browser/marionette"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser/elements?value=%23nope"));
+    try std.testing.expectError(error.ResourceUnavailable, readResource(arena.allocator(), "desktop://vnc/browser/dom?selector=h1"));
+}
+
+test "browser resources report feature support flags" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps =
+        "{\"status\":\"ok\",\"data\":{\"version\":\"0.10.0\",\"protocol\":1," ++
+        "\"commands\":[\"capabilities\",\"browser_state\",\"rdp_state\"]}}\n";
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = caps,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const res = try readResource(arena.allocator(), "desktop://agent/features");
+    const text = switch (res) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), text.body, .{});
+    defer parsed.deinit();
+    const browser_flags = parsed.value.object.get("resources").?.object.get("browser").?.object;
+    try std.testing.expect(browser_flags.get("marionette").?.bool);
+    try std.testing.expect(browser_flags.get("devtools").?.bool);
+}
+
+test "browser resources map legacy unknown commands to unsupported" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .browser_state_resp = "{\"status\":\"error\",\"message\":\"Unknown command: browser_state\"}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://agent/browser/marionette"));
 }
