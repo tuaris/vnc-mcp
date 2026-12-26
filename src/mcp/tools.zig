@@ -1195,25 +1195,42 @@ pub fn buildResourceList(allocator: std.mem.Allocator) ![]u8 {
 }
 
 /// MCP resources/templates/list payload for endpoint-parameterized desktop
-/// resources.
+/// resources. Agent-only templates are advertised only when at least one
+/// configured endpoint enables WinMCP.
 pub fn buildResourceTemplates(allocator: std.mem.Allocator) ![]u8 {
     var out = std.ArrayList(u8){};
     errdefer out.deinit(allocator);
+    var any_winmcp = global_registry == null;
+    var any_capture = global_registry == null;
+    if (global_registry) |reg| {
+        for (reg.endpoints) |ep| {
+            if (ep.winmcpEnabled()) any_winmcp = true;
+            if (ep.winmcpEnabled() or ep.vncEnabled()) any_capture = true;
+        }
+    }
     try out.append(allocator, '[');
     var first = true;
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}", "Desktop state", "Composite endpoint, protocol, and live desktop state.", "application/json");
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/features", "Features", "Normalized desktop.features.v1 capability and feature map.", "application/json");
-    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/screenshot", "Desktop screenshot", "Current desktop screenshot (WinMCP agent DXGI when available, RFB fallback).", "image/jpeg");
-    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/monitor/{n}/screenshot", "Monitor screenshot", "Zero-based monitor crop from the WinMCP agent.", "image/jpeg");
-    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows", "Window list", "Top-level window list from the WinMCP agent (desktop.windows.v1 or legacy v0).", "application/json");
-    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}", "Window detail", "Single window detail from a desktop.windows.v1 agent.", "application/json");
-    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}/screenshot", "Window screenshot", "Current bounds capture of one window (requires WinMCP window_capture).", "image/jpeg");
-    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}/ui-tree", "Window UI tree", "Bounded ui.v1 accessibility tree page for one window.", "application/json");
-    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}/ui-tree/{node_id}", "Window UI subtree", "Bounded ui.v1 accessibility subtree rooted at one node id.", "application/json");
-    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/ui-tree", "UI tree", "UI Automation tree snapshot from the WinMCP agent (ui.v1 page on ui_snapshot_v1 agents, legacy snapshot otherwise).", "application/json");
-    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/clipboard", "Clipboard", "Current desktop clipboard text.", "text/plain");
-    for (browser_resource_templates) |entry| {
-        try appendResourceTemplate(allocator, &out, &first, entry.uri_template, entry.name, entry.description, entry.mime_type);
+    if (any_capture) {
+        try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/screenshot", "Desktop screenshot", "Current desktop screenshot (WinMCP agent DXGI when available, RFB fallback).", "image/jpeg");
+    }
+    if (any_winmcp) {
+        try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/monitor/{n}/screenshot", "Monitor screenshot", "Zero-based monitor crop from the WinMCP agent.", "image/jpeg");
+        try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows", "Window list", "Top-level window list from the WinMCP agent (desktop.windows.v1 or legacy v0).", "application/json");
+        try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}", "Window detail", "Single window detail from a desktop.windows.v1 agent.", "application/json");
+        try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}/screenshot", "Window screenshot", "Current bounds capture of one window (requires WinMCP window_capture).", "image/jpeg");
+        try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}/ui-tree", "Window UI tree", "Bounded ui.v1 accessibility tree page for one window.", "application/json");
+        try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}/ui-tree/{node_id}", "Window UI subtree", "Bounded ui.v1 accessibility subtree rooted at one node id.", "application/json");
+        try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/ui-tree", "UI tree", "UI Automation tree snapshot from the WinMCP agent (ui.v1 page on ui_snapshot_v1 agents, legacy snapshot otherwise).", "application/json");
+    }
+    if (any_capture) {
+        try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/clipboard", "Clipboard", "Current desktop clipboard text.", "text/plain");
+    }
+    if (any_winmcp) {
+        for (browser_resource_templates) |entry| {
+            try appendResourceTemplate(allocator, &out, &first, entry.uri_template, entry.name, entry.description, entry.mime_type);
+        }
     }
     try out.append(allocator, ']');
     return out.toOwnedSlice(allocator);
@@ -1261,7 +1278,7 @@ fn helperJsonResource(
     shape: HelperJsonShape,
     deadline: u64,
 ) !ResourceContent {
-    if (!ep.winmcpEnabled()) return error.ResourceUnavailable;
+    if (!ep.winmcpEnabled()) return error.ResourceUnsupported;
     const timeout = helperTimeoutForDeadline(deadline) orelse return error.ResourceUnavailable;
     const response = callHelperWithDeadline(allocator, arguments, command, params, timeout, deadline) catch |err| {
         if (err == error.AgentCommandUnsupported or err == error.AgentNativeUnsupported) {
@@ -1419,7 +1436,7 @@ fn monitorScreenshotResource(
     monitor_index: u32,
     deadline: u64,
 ) !ResourceContent {
-    if (!ep.winmcpEnabled()) return error.ResourceUnavailable;
+    if (!ep.winmcpEnabled()) return error.ResourceUnsupported;
     const timeout = helperTimeoutForDeadline(deadline) orelse return error.ResourceUnavailable;
     const response = callHelperWithDeadline(allocator, arguments, "screen_info", null, timeout, deadline) catch |err| {
         if (err == error.AgentCommandUnsupported) return error.ResourceUnsupported;
@@ -1813,7 +1830,42 @@ fn featuresResource(
     try out.appendSlice(allocator, if (browser_devtools) "true" else "false");
     try out.appendSlice(allocator, "},\"subscriptions\":");
     try out.appendSlice(allocator, if (notifications) "true" else "false");
-    try out.appendSlice(allocator, ",\"subscription_events\":[]},\"limits\":{\"page_default\":256,\"page_max\":2048,\"depth_default\":4,\"depth_max\":16,\"read_deadline_ms\":10000,\"notification_coalesce_ms\":100,\"coalesce_queue_max\":64}");
+    try out.appendSlice(allocator, ",\"subscription_events\":");
+    const notification_events: ?JsonValue = if (caps_data) |data|
+        (if (data.object.get("notifications")) |n|
+            (if (n == .object) n.object.get("events") else null)
+        else
+            null)
+    else
+        null;
+    if (notification_events != null and notification_events.? == .array and
+        notification_events.?.array.items.len <= 16)
+    {
+        var valid = true;
+        for (notification_events.?.array.items) |item| {
+            if (item != .string or item.string.len == 0 or item.string.len > 64) {
+                valid = false;
+                break;
+            }
+            for (item.string) |ch| {
+                if (ch < 'a' or ch > 'z') {
+                    if (ch != '_') {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if (!valid) break;
+        }
+        if (valid) {
+            try appendJsonValueFormatted(allocator, &out, notification_events.?);
+        } else {
+            try out.appendSlice(allocator, "[]");
+        }
+    } else {
+        try out.appendSlice(allocator, "[]");
+    }
+    try out.appendSlice(allocator, "},\"limits\":{\"page_default\":256,\"page_max\":2048,\"depth_default\":4,\"depth_max\":16,\"read_deadline_ms\":10000,\"notification_coalesce_ms\":100,\"coalesce_queue_max\":64}");
     if (caps_unsupported or caps_memo.stale) {
         try out.appendSlice(allocator, ",\"errors\":{");
         if (caps_unsupported) {
@@ -1945,7 +1997,7 @@ fn windowsResource(
     deadline: u64,
     window_id: ?[]const u8,
 ) !ResourceContent {
-    if (!ep.winmcpEnabled()) return error.ResourceUnavailable;
+    if (!ep.winmcpEnabled()) return error.ResourceUnsupported;
     const timeout = helperTimeoutForDeadline(deadline) orelse return error.ResourceUnavailable;
     const response = callHelperWithDeadline(allocator, arguments, "window_list", null, timeout, deadline) catch |err| {
         if (err == error.AgentCommandUnsupported or err == error.AgentNativeUnsupported) {
@@ -2021,7 +2073,7 @@ fn windowScreenshotResource(
     window_id: []const u8,
     deadline: u64,
 ) !ResourceContent {
-    if (!ep.winmcpEnabled()) return error.ResourceUnavailable;
+    if (!ep.winmcpEnabled()) return error.ResourceUnsupported;
     const outcome = fetchAgentWindowScreenshotOutcome(allocator, arguments, 90, window_id, true, deadline);
     const shot = switch (outcome) {
         .data => |s| s,
@@ -2112,7 +2164,7 @@ fn agentUiSnapshotResource(
     query: QueryParams,
     deadline: u64,
 ) !ResourceContent {
-    if (!ep.winmcpEnabled()) return error.ResourceUnavailable;
+    if (!ep.winmcpEnabled()) return error.ResourceUnsupported;
     var params = std.ArrayList(u8){};
     defer params.deinit(allocator);
     var first = true;
@@ -2410,7 +2462,7 @@ fn callBrowserCommand(
     params: ?[]const u8,
     budget: BrowserBudget,
 ) !std.json.Parsed(JsonValue) {
-    if (!ep.winmcpEnabled()) return error.ResourceUnavailable;
+    if (!ep.winmcpEnabled()) return error.ResourceUnsupported;
     const response = callHelperWithDeadline(allocator, arguments, command, params, budget.timeout_secs, budget.deadline_ns) catch |err| {
         if (err == error.AgentCommandUnsupported or err == error.AgentNativeUnsupported or err == error.AgentFeatureUnsupported) {
             return error.ResourceUnsupported;
@@ -2898,7 +2950,7 @@ fn browserResource(
     raw_query: ?[]const u8,
     start_ns: u64,
 ) !ResourceContent {
-    if (!ep.winmcpEnabled()) return error.ResourceUnavailable;
+    if (!ep.winmcpEnabled()) return error.ResourceUnsupported;
     if (!std.mem.startsWith(u8, path, "/browser/")) return error.ResourceNotFound;
     const tail = path["/browser/".len..];
     if (std.mem.eql(u8, tail, "marionette")) {
@@ -10938,6 +10990,7 @@ const TestV2CapsConfig = struct {
     features: []const u8 = "\"command_families\"",
     monitors: []const u8 = "[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true}]",
     locked: bool = false,
+    notifications: []const u8 = "",
 };
 
 fn testV2Caps(allocator: std.mem.Allocator, config: TestV2CapsConfig) ![]u8 {
@@ -10952,7 +11005,7 @@ fn testV2Caps(allocator: std.mem.Allocator, config: TestV2CapsConfig) ![]u8 {
             "\"session\":{{\"id\":1,\"state\":\"active\",\"interactive\":true,\"locked\":\"{s}\"}}," ++
             "\"integrity\":\"medium\",\"monitors\":{s},\"monitors_complete\":true," ++
             "\"dpi\":96,\"dpi_known\":true," ++
-            "\"command_families\":{{{s}}}}}}}\n",
+            "\"command_families\":{{{s}}}{s}}}}}\n",
         .{
             config.version,
             config.native,
@@ -10961,6 +11014,7 @@ fn testV2Caps(allocator: std.mem.Allocator, config: TestV2CapsConfig) ![]u8 {
             if (config.locked) "locked" else "unlocked",
             config.monitors,
             config.families,
+            config.notifications,
         },
     );
 }
@@ -13801,6 +13855,50 @@ test "resource list and templates follow endpoint protocols" {
     }
 }
 
+test "resource templates gate agent-only views by configured protocols" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg =
+        \\{"endpoints":[
+        \\ {"id":"vnc","host":"127.0.0.1","default":true,"protocols":{"vnc":{"port":5900}}}
+        \\]}
+    ;
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const templates_json = try buildResourceTemplates(arena.allocator());
+    const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), templates_json, .{});
+    defer parsed.deinit();
+    const templates = parsed.value.array.items;
+    try std.testing.expectEqual(@as(usize, 4), templates.len);
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/features"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/screenshot"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/clipboard"));
+    try std.testing.expect(!templateHasUri(templates, "desktop://{endpoint}/windows"));
+    try std.testing.expect(!templateHasUri(templates, "desktop://{endpoint}/ui-tree"));
+    try std.testing.expect(!templateHasUri(templates, "desktop://{endpoint}/monitor/{n}/screenshot"));
+    try std.testing.expect(!templateHasUri(templates, "desktop://{endpoint}/browser/marionette"));
+}
+
 test "desktop resources serve composite state and agent views" {
     tool_globals_mutex.lock();
     defer tool_globals_mutex.unlock();
@@ -13983,8 +14081,15 @@ test "desktop resources serve composite state and agent views" {
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/monitor/2/screenshot"));
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/monitor/x/screenshot"));
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "vnc://screenshots"));
-    try std.testing.expectError(error.ResourceUnavailable, readResource(arena.allocator(), "desktop://vnc/windows"));
+    try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://vnc/windows"));
+    try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://vnc/windows/w-0000000000000000"));
+    try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://vnc/windows/w-0000000000000000/screenshot"));
+    try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://vnc/ui-tree"));
+    try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://vnc/monitor/0/screenshot"));
+    try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://vnc/browser/marionette"));
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "http://example"));
+    // Agent resource reads never acquire an RFB connection.
+    try std.testing.expectEqual(@as(usize, 0), pool.entries.count());
 }
 
 test "composite resource reuses capabilities and reports gated fields" {
@@ -14967,6 +15072,7 @@ test "desktop features resource reports agent capabilities and vnc-only endpoint
         .native = "\"screenshot\",\"cursor_compose\"",
         .features = "\"command_families\",\"window_identity_v1\",\"ui_snapshot_v1\",\"window_capture\",\"notifications\"",
         .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\"]",
+        .notifications = ",\"notifications\":{\"events\":[\"windows_changed\",\"clipboard_changed\",\"display_changed\",\"session_changed\",\"ui_changed\"],\"coalesce_ms\":100,\"queue_max\":64}",
     });
     defer allocator.free(capabilities_v2);
 
@@ -15041,6 +15147,10 @@ test "desktop features resource reports agent capabilities and vnc-only endpoint
     try std.testing.expect(!browser_flags.get("marionette").?.bool);
     try std.testing.expect(!browser_flags.get("devtools").?.bool);
     try std.testing.expect(resources.get("subscriptions").?.bool);
+    const sub_events = resources.get("subscription_events").?.array.items;
+    try std.testing.expectEqual(@as(usize, 5), sub_events.len);
+    try std.testing.expectEqualStrings("windows_changed", sub_events[0].string);
+    try std.testing.expectEqualStrings("ui_changed", sub_events[4].string);
     const limits = root.get("limits").?.object;
     try std.testing.expectEqual(@as(i64, 256), limits.get("page_default").?.integer);
     try std.testing.expectEqual(@as(i64, 2048), limits.get("page_max").?.integer);
@@ -15065,6 +15175,7 @@ test "desktop features resource reports agent capabilities and vnc-only endpoint
     try std.testing.expect(!vnc_root.get("transport").?.object.get("winmcp").?.bool);
     try std.testing.expect(vnc_root.get("agent") == null);
     try std.testing.expect(!vnc_root.get("resources").?.object.get("stable_window_ids").?.bool);
+    try std.testing.expectEqual(@as(usize, 0), vnc_root.get("resources").?.object.get("subscription_events").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 0), vnc_root.get("commands").?.array.items.len);
 }
 
@@ -15929,7 +16040,7 @@ test "browser resources gate on WinMCP commands and map agent errors" {
     try std.testing.expect(agent.findRequest("\"command\":\"rdp_console\"") == null);
     try std.testing.expectError(error.ResourceUnavailable, readResource(arena.allocator(), "desktop://agent/browser/marionette"));
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser/elements?value=%23nope"));
-    try std.testing.expectError(error.ResourceUnavailable, readResource(arena.allocator(), "desktop://vnc/browser/dom?selector=h1"));
+    try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://vnc/browser/dom?selector=h1"));
 }
 
 test "browser resources report feature support flags" {
