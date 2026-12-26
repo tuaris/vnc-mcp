@@ -1,0 +1,52 @@
+{
+  "schema": "desktop.features.v1",
+  "captured_at": "2026-12-26T12:00:00Z",
+  "stale_generation": false,
+  "endpoint": {
+    "id": "legacy-win",
+    "description": "Legacy protocol 1 Windows endpoint",
+    "protocols": {
+      "vnc": false,
+      "winmcp": true
+    }
+  },
+  "transport": {
+    "vnc": false,
+    "winmcp": true,
+    "protocol": 1,
+    "bind": "127.0.0.1",
+    "port": 9800,
+    "auth_enabled": false,
+    "features": []
+  },
+  "agent": {
+    "version": "0.9.0",
+    "legacy": true,
+    "pid": 4242,
+    "image_path": "C:\\Program Files\\WinMCP\\winmcp.exe"
+  },
+  "native": [],
+  "commands": ["capabilities"],
+  "command_families": {},
+  "resources": {
+    "schemas": ["ui.v1", "desktop.browser.v1"],
+    "stable_window_ids": false,
+    "ui_snapshot": false,
+    "window_capture": false,
+    "browser": {
+      "marionette": false,
+      "devtools": false
+    },
+    "subscriptions": false,
+    "subscription_events": []
+  },
+  "limits": {
+    "page_default": 256,
+    "page_max": 2048,
+    "depth_default": 4,
+    "depth_max": 16,
+    "read_deadline_ms": 10000,
+    "notification_coalesce_ms": 100,
+    "coalesce_queue_max": 64
+  }
+}
