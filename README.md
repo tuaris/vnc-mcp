@@ -118,6 +118,7 @@ Read-only MCP resources expose endpoint state and desktop views without a tool c
 | `desktop://{endpoint}/monitor/{n}/screenshot` | JPEG crop of zero-based monitor `n`; requires the WinMCP agent `screen_info`/`screenshot` commands |
 | `desktop://{endpoint}/windows` | JSON window list from the WinMCP agent: normalized `desktop.windows.v1` (`schema`, `revision`, `active_window_id`, per-window `window_id`/`states` when the agent advertises `window_identity_v1`), or a `desktop.windows.v0` wrapper around the legacy list (no stable ids) |
 | `desktop://{endpoint}/windows/{window_id}` | Single window detail from a `desktop.windows.v1` agent (title, class, bounds, pid, foreground, window_id, revision, states); legacy agents return Resource unavailable/unsupported, unknown ids return Resource not found |
+| `desktop://{endpoint}/windows/{window_id}/screenshot` | JPEG capture of the window's current bounds with cursor highlight/metadata where supported; requires WinMCP protocol 2 `window_capture`. Agent-only; unknown/unsupported windows return explicit resource errors |
 | `desktop://{endpoint}/ui-tree` | JSON UI Automation tree from the WinMCP agent. Accepts canonical `?depth=N` (1-10 for legacy agents; default 3); `limit`, `cursor` and `include` are validated and currently return unsupported until `ui_snapshot_v1` agents exist. Unknown, duplicate or malformed query parameters return Invalid argument |
 | `desktop://{endpoint}/clipboard` | Plain-text desktop clipboard; WinMCP agent with RFB fallback |
 

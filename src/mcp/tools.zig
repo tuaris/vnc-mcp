@@ -1048,6 +1048,7 @@ pub fn buildResourceTemplates(allocator: std.mem.Allocator) ![]u8 {
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/monitor/{n}/screenshot", "Monitor screenshot", "Zero-based monitor crop from the WinMCP agent.", "image/jpeg");
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows", "Window list", "Top-level window list from the WinMCP agent (desktop.windows.v1 or legacy v0).", "application/json");
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}", "Window detail", "Single window detail from a desktop.windows.v1 agent.", "application/json");
+    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}/screenshot", "Window screenshot", "Current bounds capture of one window (requires WinMCP window_capture).", "image/jpeg");
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/ui-tree", "UI tree", "UI Automation tree snapshot from the WinMCP agent.", "application/json");
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/clipboard", "Clipboard", "Current desktop clipboard text.", "text/plain");
     try out.append(allocator, ']');
@@ -1833,6 +1834,25 @@ fn windowsResource(
     return .{ .text = .{ .body = try out.toOwnedSlice(allocator), .mime_type = "application/json" } };
 }
 
+fn windowScreenshotResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    arguments: JsonValue,
+    window_id: []const u8,
+    deadline: u64,
+) !ResourceContent {
+    if (!ep.winmcpEnabled()) return error.ResourceUnavailable;
+    const outcome = fetchAgentWindowScreenshotOutcome(allocator, arguments, 90, window_id, true, deadline);
+    const shot = switch (outcome) {
+        .data => |s| s,
+        .unsupported => return error.ResourceUnsupported,
+        .unavailable => return error.ResourceUnavailable,
+    };
+    const base = try formatAgentScreenshotMeta(allocator, null, shot, null, false);
+    const meta = try std.fmt.allocPrint(allocator, "Window: {s}\n{s}", .{ window_id, base });
+    return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta } };
+}
+
 fn readDesktopResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, tail: []const u8) !ResourceContent {
     const deadline = nowNs() + resourceBudgetNs();
     const qmark = std.mem.indexOfScalar(u8, tail, '?');
@@ -1862,9 +1882,17 @@ fn readDesktopResource(allocator: std.mem.Allocator, ep: *const registry_mod.End
     }
     if (std.mem.startsWith(u8, path, "/windows/")) {
         if (has_query) return error.ResourceInvalidArgument;
-        const raw_id = path["/windows/".len..];
-        if (raw_id.len == 0 or std.mem.indexOfScalar(u8, raw_id, '/') != null) return error.ResourceNotFound;
-        const window_id = percentDecodeEndpointId(allocator, raw_id) catch return error.ResourceNotFound;
+        const rest = path["/windows/".len..];
+        const screenshot_suffix = "/screenshot";
+        if (std.mem.endsWith(u8, rest, screenshot_suffix)) {
+            const raw_id = rest[0 .. rest.len - screenshot_suffix.len];
+            if (raw_id.len == 0 or std.mem.indexOfScalar(u8, raw_id, '/') != null) return error.ResourceNotFound;
+            const window_id = percentDecodeEndpointId(allocator, raw_id) catch return error.ResourceNotFound;
+            defer allocator.free(window_id);
+            return windowScreenshotResource(allocator, ep, arguments, window_id, deadline);
+        }
+        if (rest.len == 0 or std.mem.indexOfScalar(u8, rest, '/') != null) return error.ResourceNotFound;
+        const window_id = percentDecodeEndpointId(allocator, rest) catch return error.ResourceNotFound;
         defer allocator.free(window_id);
         return windowsResource(allocator, ep, arguments, deadline, window_id);
     }
@@ -2570,9 +2598,13 @@ const AgentScreenshotOutcome = union(enum) {
     unavailable,
 };
 
-fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, cursor_mode: u8, highlight: bool, region: ?[4]i64, timeout_secs: u32, deadline_ns: u64) ScreenshotAttempt {
+fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, cursor_mode: u8, highlight: bool, region: ?[4]i64, window_id: ?[]const u8, timeout_secs: u32, deadline_ns: u64) ScreenshotAttempt {
     const highlight_param: []const u8 = if (cursor_mode == 1 and highlight) ",\"cursor_highlight\":1" else "";
-    const params = if (region) |r|
+    const params = if (window_id) |wid| blk: {
+        const escaped = helper.jsonEscape(allocator, wid) catch return .unavailable;
+        defer allocator.free(escaped);
+        break :blk std.fmt.allocPrint(allocator, "\"window_id\":\"{s}\",\"quality\":{d},\"cursor\":{d}{s}", .{ escaped, quality, cursor_mode, highlight_param }) catch return .unavailable;
+    } else if (region) |r|
         std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"w\":{d},\"h\":{d},\"quality\":{d},\"cursor\":{d}{s}", .{ r[0], r[1], r[2], r[3], quality, cursor_mode, highlight_param }) catch return .unavailable
     else
         std.fmt.allocPrint(allocator, "\"quality\":{d},\"cursor\":{d}{s}", .{ quality, cursor_mode, highlight_param }) catch return .unavailable;
@@ -2580,7 +2612,7 @@ fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonVal
 
     const response = callHelperWithDeadline(allocator, arguments, "screenshot", params, timeout_secs, deadline_ns) catch |err| {
         if (err == error.CursorComposeUnsupported) return .cursor_rejected;
-        if (err == error.AgentCommandUnsupported or err == error.AgentNativeUnsupported) {
+        if (err == error.AgentCommandUnsupported or err == error.AgentNativeUnsupported or err == error.AgentFeatureUnsupported) {
             return .{ .unsupported = err };
         }
         return .unavailable;
@@ -2594,12 +2626,30 @@ fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonVal
 fn fetchAgentScreenshotRegionOutcome(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, region: ?[4]i64, highlight: bool, deadline: ?u64) AgentScreenshotOutcome {
     const deadline_ns = deadline orelse 0;
     const compose_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
-    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, region, compose_timeout, deadline_ns)) {
+    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, region, null, compose_timeout, deadline_ns)) {
         .data => |shot| return .{ .data = shot },
         .unsupported => |err| return .{ .unsupported = err },
         .cursor_rejected => {
             const raw_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
-            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, region, raw_timeout, deadline_ns)) {
+            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, region, null, raw_timeout, deadline_ns)) {
+                .data => |shot| return .{ .data = shot },
+                .unsupported => |err| return .{ .unsupported = err },
+                .cursor_rejected, .unavailable => return .unavailable,
+            }
+        },
+        .unavailable => return .unavailable,
+    }
+}
+
+fn fetchAgentWindowScreenshotOutcome(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, window_id: []const u8, highlight: bool, deadline: ?u64) AgentScreenshotOutcome {
+    const deadline_ns = deadline orelse 0;
+    const compose_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
+    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, null, window_id, compose_timeout, deadline_ns)) {
+        .data => |shot| return .{ .data = shot },
+        .unsupported => |err| return .{ .unsupported = err },
+        .cursor_rejected => {
+            const raw_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
+            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, null, window_id, raw_timeout, deadline_ns)) {
                 .data => |shot| return .{ .data = shot },
                 .unsupported => |err| return .{ .unsupported = err },
                 .cursor_rejected, .unavailable => return .unavailable,
@@ -4125,6 +4175,12 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
                                     if (!supported) effective_params = stripCursorHighlightParam(effective_params);
                                 }
                             }
+                            if (std.mem.indexOf(u8, params, "\"window_id\":") != null) {
+                                if (caps.protocol < 2) return error.AgentFeatureUnsupported;
+                                if (caps.supportsFeature("window_capture")) |supported| {
+                                    if (!supported) return error.AgentFeatureUnsupported;
+                                }
+                            }
                         }
                     } else if (std.mem.eql(u8, command, "ocr_region")) {
                         if (caps.supportsNative("ocr")) |supported| {
@@ -4496,6 +4552,7 @@ fn helperPreSendFailure(err: anyerror) bool {
         error.FramebufferNotReady,
         error.AgentCommandUnsupported,
         error.AgentNativeUnsupported,
+        error.AgentFeatureUnsupported,
         error.CursorComposeUnsupported,
         error.CapabilityProbeConnectionFailed,
         error.CapabilityProbeAuthFailed,
@@ -4607,6 +4664,10 @@ fn helperErr(allocator: std.mem.Allocator, err: anyerror) !JsonValue {
         error.AgentNativeUnsupported, error.CursorComposeUnsupported => errorTextContent(
             allocator,
             "ERROR: the WinMCP agent does not advertise the required native capability (screenshot, cursor composition, or OCR) in its capabilities response. Upgrade the agent/native DLL or use an RFB-capable endpoint. No request was sent.",
+        ),
+        error.AgentFeatureUnsupported => errorTextContent(
+            allocator,
+            "ERROR: the WinMCP agent does not advertise the required protocol 2 feature in its capabilities response. Upgrade the agent or use an endpoint/protocol that supports it. No request was sent.",
         ),
         error.CapabilityProbeConnectionFailed => errorTextContent(
             allocator,
@@ -12368,13 +12429,14 @@ test "resource list and templates follow endpoint protocols" {
     defer parsed_templates.deinit();
     try std.testing.expect(parsed_templates.value == .array);
     const templates = parsed_templates.value.array.items;
-    try std.testing.expectEqual(@as(usize, 8), templates.len);
+    try std.testing.expectEqual(@as(usize, 9), templates.len);
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/features"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/screenshot"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/monitor/{n}/screenshot"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/windows"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/windows/{window_id}"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/windows/{window_id}/screenshot"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/ui-tree"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/clipboard"));
 }
@@ -12503,6 +12565,7 @@ test "desktop resources serve composite state and agent views" {
     try std.testing.expect(std.mem.indexOf(u8, windows_text.body, "\"title\":\"Editor\"") != null);
     try std.testing.expect(agent.findRequest("\"command\":\"window_list\"") != null);
     try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://agent/windows/w-0000000000000000"));
+    try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://agent/windows/w-0000000000000000/screenshot"));
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/windows?x=1"));
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/screenshot?x=1"));
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/ui-tree?depth=5&depth=6"));
@@ -13920,4 +13983,69 @@ test "desktop window detail resource requires v1 identity" {
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/windows/"));
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/windows/w-0123456789abcdef/extra"));
     try std.testing.expect(agent.findRequest("\"command\":\"window_list\"") != null);
+}
+
+test "desktop window screenshot resource requires window_capture" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const capabilities = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"window_list\",\"screenshot\"",
+        .native = "\"screenshot\",\"cursor_compose\",\"cursor_highlight\"",
+        .features = "\"command_families\",\"window_identity_v1\",\"window_capture\"",
+        .families = "\"capability\":[\"capabilities\"],\"window\":[\"window_list\"],\"screen\":[\"screenshot\"]",
+    });
+    defer allocator.free(capabilities);
+    const screenshot_resp = try std.fmt.allocPrint(
+        allocator,
+        "{{\"status\":\"ok\",\"data\":{{\"width\":64,\"height\":64," ++
+            "\"window_id\":\"w-0123456789abcdef\",\"jpeg_bytes\":411,\"content\":\"{s}\"}}}}\n",
+        .{test_jpeg_b64},
+    );
+    defer allocator.free(screenshot_resp);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = capabilities,
+        .screenshot_resp = screenshot_resp,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const res = try readResource(arena.allocator(), "desktop://agent/windows/w-0123456789abcdef/screenshot");
+    const img = switch (res) {
+        .image => |v| v,
+        else => return error.TestUnexpectedResult,
+    };
+    try expectJpegBase64(img.base64, test_jpeg_b64.len);
+    try std.testing.expect(std.mem.indexOf(u8, img.meta_text, "Window: w-0123456789abcdef") != null);
+    try std.testing.expect(std.mem.indexOf(u8, img.meta_text, "Resolution: 64x64") != null);
+    const req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, req, "\"command\":\"screenshot\",\"window_id\":\"w-0123456789abcdef\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req, "\"cursor\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req, "\"cursor_highlight\":1") != null);
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/windows/w-0123456789abcdef/screenshot?x=1"));
 }
