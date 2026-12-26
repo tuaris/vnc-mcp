@@ -45,8 +45,10 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    // Mirror production: stb_image_write uses intentional signed overflow.
     test_mod.addCSourceFiles(.{
         .files = &.{"src/c/stb_impl.c"},
+        .flags = &.{"-fno-sanitize=undefined"},
     });
     test_mod.addIncludePath(b.path("src/c"));
     test_mod.linkSystemLibrary("crypto", .{});
