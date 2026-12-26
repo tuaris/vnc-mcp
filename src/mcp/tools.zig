@@ -3316,8 +3316,8 @@ fn toolScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
 }
 
 /// Resolution and cursor metadata so AI agents can compute coordinates, plus
-/// calibration state for this endpoint/resolution. The caller owns the text;
-/// imageContentWithMeta refers to it without copying.
+/// calibration state for this endpoint/resolution. Returns owned text;
+/// imageContentWithMeta copies it into the result.
 fn formatRfbScreenshotMeta(
     allocator: std.mem.Allocator,
     endpoint_id: []const u8,

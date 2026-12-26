@@ -61,7 +61,7 @@
   },
   {
     "name": "vnc_click",
-    "description": "Click at (x, y). Returns a confirmation result and, when capture succeeds, a confirmation screenshot. With a configured WinMCP agent it requests a yellow marker at the click point; RFB-only endpoints return a capture with the cursor highlight ring instead. First verify the target window is in the foreground (vnc_active_window) and confirm coordinates (vnc_probe, vnc_grid, or vnc_ocr_region). Prefer keyboard shortcuts when possible.",
+    "description": "Click at (x, y). Returns a confirmation result and, when capture succeeds, a confirmation screenshot. With a configured WinMCP agent it requests a yellow marker at the click point; RFB-only endpoints return a capture with the cursor highlight ring when available. First verify the target window is in the foreground (vnc_active_window) and confirm coordinates (vnc_probe, vnc_grid, or vnc_ocr_region). Prefer keyboard shortcuts when possible.",
     "inputSchema": {
       "type": "object",
       "properties": {
