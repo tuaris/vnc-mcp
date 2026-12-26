@@ -118,7 +118,7 @@ can map directly:
 | `vnc_browser_find` | `desktop://{endpoint}/browser/elements?value=...` |
 | `vnc_browser_text` | `desktop://{endpoint}/browser/elements/{handle}/text` |
 | `vnc_browser_console` | `desktop://{endpoint}/browser/console` |
-| `vnc_browser_network` | `desktop://{endpoint}/browser/network` (list) or `desktop://{endpoint}/browser/network/{seq}` (detail) |
+| `vnc_browser_network` | `desktop://{endpoint}/browser/network` (list), `desktop://{endpoint}/browser/network/{seq}` (detail), or `desktop://{endpoint}/browser/network/resource/{resource_id}` (detail by resource id) |
 | `vnc_browser_dom` | `desktop://{endpoint}/browser/dom?selector=...` |
 
 ## MCP Resources
@@ -179,10 +179,11 @@ with the capability-gating message, and VNC-only endpoints return Resource unava
 browser resources wrap the agent payload as `{"schema":"desktop.browser.v1","backend":"marionette"|"devtools","view":...,"endpoint":...,"captured_at":...,"data":{...}}`.
 Browser query names are fixed ASCII names; unknown or duplicate names, bad booleans (only
 `true`/`false`), out-of-range integers or invalid percent encoding return Invalid argument.
-Handles, `seq` and `resource_id` path segments require canonical percent encoding and return
-Resource not found when malformed. Agent command errors "no such element", "Unable to locate
-element" and "stale element reference" map to Resource not found; malformed successful reply
-shapes map to Resource unavailable.
+Element handles require canonical percent encoding, valid UTF-8, and no control bytes; `seq`
+and `resource_id` are strict decimal integers. Malformed path segments return Resource not
+found. Agent command errors "no such element", "Unable to locate element" and "stale element
+reference" map to Resource not found; malformed successful reply shapes map to Resource
+unavailable.
 In composite state, per-field helper errors are normalized to `{"error":"unavailable"}`
 (transport/connect failure), `{"error":"deadline expired"}`, `{"error":"rejected"}` (non-ok
 helper envelope), or `{"error":"invalid reply"}` (malformed JSON or wrong payload shape).

@@ -2562,9 +2562,9 @@ fn browserScreenshotMeta(
         defer allocator.free(line);
         try out.appendSlice(allocator, line);
     }
-    if (getInt(data_val.object, "elapsed_ms")) |elapsed| {
-        if (elapsed >= 0) {
-            const line = try std.fmt.allocPrint(allocator, "\nElapsed: {d} ms", .{elapsed});
+    if (data_val.object.get("elapsed_ms")) |elapsed_val| {
+        if (elapsed_val == .integer and elapsed_val.integer >= 0) {
+            const line = try std.fmt.allocPrint(allocator, "\nElapsed: {d} ms", .{elapsed_val.integer});
             defer allocator.free(line);
             try out.appendSlice(allocator, line);
         }
@@ -2613,6 +2613,14 @@ fn validBrowserUsing(using: []const u8) bool {
         std.mem.eql(u8, using, "xpath") or
         std.mem.eql(u8, using, "id") or
         std.mem.eql(u8, using, "tag");
+}
+
+fn validBrowserHandle(handle: []const u8) bool {
+    if (handle.len == 0 or !std.unicode.utf8ValidateSlice(handle)) return false;
+    for (handle) |ch| {
+        if (ch < 0x20 or ch == 0x7f) return false;
+    }
+    return true;
 }
 
 fn browserElementsResource(
@@ -2917,7 +2925,7 @@ fn browserResource(
         }
         const handle = percentDecodeEndpointId(allocator, raw_handle) catch return error.ResourceNotFound;
         defer allocator.free(handle);
-        if (std.mem.indexOfScalar(u8, handle, 0) != null) return error.ResourceNotFound;
+        if (!validBrowserHandle(handle)) return error.ResourceNotFound;
         if (std.mem.endsWith(u8, rest, text_suffix)) {
             return browserElementTextResource(allocator, ep, raw_query, start_ns, handle);
         }
@@ -15695,6 +15703,20 @@ test "browser resources serve read-only Marionette and devtools views" {
     try std.testing.expect(std.mem.indexOf(u8, dom_req, "\"port\":6002") != null);
     try std.testing.expect(std.mem.indexOf(u8, dom_req, "\"timeout_ms\":15000") != null);
 
+    const encoded_handle = try readResource(arena.allocator(), "desktop://agent/browser/elements/el%2F1/text");
+    const encoded_text = switch (encoded_handle) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(std.mem.indexOf(u8, encoded_text.body, "\"view\":\"element_text\"") != null);
+    const encoded_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, encoded_req, "\"element\":\"el/1\"") != null);
+
+    const long_query = try arena.allocator().alloc(u8, 17000);
+    @memset(long_query, 'a');
+    const long_uri = try std.fmt.allocPrint(arena.allocator(), "desktop://agent/browser/dom?selector={s}", .{long_query});
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), long_uri));
+
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/marionette?x=1"));
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom"));
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=h1&selector=x"));
@@ -15703,6 +15725,10 @@ test "browser resources serve read-only Marionette and devtools views" {
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=h1&limit=0"));
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=h1&limit=201"));
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/console?limit=2001"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/console?since=9223372036854775808"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/network?limit=1001"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=h1&html_max=1023"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=h1&html_max=8388609"));
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/elements?using=bogus&value=x"));
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/elements"));
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/devtools?timeout_ms=50001"));
@@ -15710,6 +15736,8 @@ test "browser resources serve read-only Marionette and devtools views" {
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=%ZZ"));
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/browser/dom?selector=a b"));
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser/elements/%65l-1/text"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser/elements/el%FF/text"));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser/elements/el%0A/text"));
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser/network/abc"));
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser/network/4/extra"));
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/browser/unknown"));
