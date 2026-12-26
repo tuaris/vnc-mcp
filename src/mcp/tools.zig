@@ -2353,18 +2353,31 @@ fn toolScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
     const jpeg = try image.encodeJpeg(allocator, fb, quality);
     defer allocator.free(jpeg);
 
-    // Include resolution and cursor metadata so AI agents can compute
-    // coordinates, plus calibration state for this endpoint/resolution.
-    var meta_buf = std.ArrayList(u8){};
-    defer meta_buf.deinit(allocator);
     const ep = try getEndpoint(arguments);
-    const status = cal.statusLine(allocator, ep.id, fb.width, fb.height);
+    const meta = try formatRfbScreenshotMeta(allocator, ep.id, fb.width, fb.height, client, cursor_highlight);
+    return imageContentWithMeta(allocator, jpeg, meta);
+}
+
+/// Resolution and cursor metadata so AI agents can compute coordinates, plus
+/// calibration state for this endpoint/resolution. The caller owns the text;
+/// imageContentWithMeta refers to it without copying.
+fn formatRfbScreenshotMeta(
+    allocator: std.mem.Allocator,
+    endpoint_id: []const u8,
+    width: u16,
+    height: u16,
+    client: *rfb_client.Client,
+    highlighted: bool,
+) ![]u8 {
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    const status = cal.statusLine(allocator, endpoint_id, width, height);
     defer allocator.free(status);
-    const base = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels\n{s}", .{ fb.width, fb.height, status });
+    const base = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels\n{s}", .{ width, height, status });
     defer allocator.free(base);
-    try meta_buf.appendSlice(allocator, base);
-    try appendRfbCursorSummary(allocator, &meta_buf, client, cursor_highlight);
-    return imageContentWithMeta(allocator, jpeg, meta_buf.items);
+    try out.appendSlice(allocator, base);
+    try appendRfbCursorSummary(allocator, &out, client, highlighted);
+    return out.toOwnedSlice(allocator);
 }
 
 /// vnc_capture_burst (#21) — rapid frame sequence for transient UI states
@@ -13966,6 +13979,53 @@ fn jsonArrayHasString(value: ?JsonValue, needle: []const u8) bool {
         if (item == .string and std.mem.eql(u8, item.string, needle)) return true;
     }
     return false;
+}
+
+test "RFB screenshot metadata outlives its construction" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+
+    const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var listener = try addr.listen(.{});
+    defer listener.deinit();
+    const peer = try std.Thread.spawn(.{}, fakeRfbThread, .{listener});
+    // Runs after the pool has closed the connection.
+    defer peer.join();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"t\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"vnc\":{{\"port\":{d}}}}}}}]}}",
+        .{listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    try tmp.dir.writeFile(.{ .sub_path = "endpoints.json", .data = cfg });
+    const cfg_abs = try tmp.dir.realpathAlloc(allocator, "endpoints.json");
+    defer allocator.free(cfg_abs);
+
+    var reg = try registry_mod.Registry.load(allocator, cfg_abs);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    defer pool.deinit();
+    var h_pool = HelperPool.init(allocator);
+    defer h_pool.deinit();
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    // Tool results live in a per-call arena, as in the server.
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const client = try getClient(null);
+    const meta = try formatRfbScreenshotMeta(a, "t", client.width, client.height, client, true);
+    const result = try imageContentWithMeta(a, "jpeg", meta);
+    try std.testing.expect(std.mem.startsWith(u8, resultText(result), "Resolution: 8x8 pixels\n"));
 }
 
 test "agent cursor metadata parses and formats" {
