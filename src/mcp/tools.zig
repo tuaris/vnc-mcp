@@ -3201,22 +3201,16 @@ pub fn handleTool(allocator: std.mem.Allocator, name: []const u8, arguments: ?Js
         return toolShell(allocator, arguments);
     } else if (std.mem.eql(u8, name, "vnc_shell_state")) {
         return toolShellState(allocator, arguments);
+    } else if (std.mem.eql(u8, name, "vnc_browser")) {
+        return toolBrowserAction(allocator, arguments);
     } else if (std.mem.eql(u8, name, "vnc_browser_eval")) {
         return toolBrowserEval(allocator, arguments);
-    } else if (std.mem.eql(u8, name, "vnc_browser_navigate")) {
-        return toolBrowserNavigate(allocator, arguments);
     } else if (std.mem.eql(u8, name, "vnc_browser_find")) {
         return toolBrowserFind(allocator, arguments);
-    } else if (std.mem.eql(u8, name, "vnc_browser_click")) {
-        return toolBrowserElemOp(allocator, arguments, "browser_click");
-    } else if (std.mem.eql(u8, name, "vnc_browser_type")) {
-        return toolBrowserType(allocator, arguments);
     } else if (std.mem.eql(u8, name, "vnc_browser_text")) {
         return toolBrowserElemOp(allocator, arguments, "browser_text");
     } else if (std.mem.eql(u8, name, "vnc_browser_screenshot")) {
         return toolBrowserScreenshot(allocator, arguments);
-    } else if (std.mem.eql(u8, name, "vnc_browser_reset")) {
-        return toolBrowserSimple(allocator, arguments, "browser_reset");
     } else if (std.mem.eql(u8, name, "vnc_browser_state")) {
         return toolBrowserSimple(allocator, arguments, "browser_state");
     } else if (std.mem.eql(u8, name, "vnc_browser_console") or
@@ -6148,12 +6142,25 @@ fn toolBrowserEval(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
     return textContent(allocator, response);
 }
 
-/// Clamped browser op timeout (ms), shared by all vnc_browser_* tools.
+/// Clamped browser op timeout (ms), shared by all Marionette browser actions.
 fn browserTimeoutMs(args: std.json.ObjectMap) u32 {
     return if (getInt(args, "timeout_ms")) |t|
         @intCast(@max(1000, @min(t, 120000)))
     else
         30000;
+}
+
+/// vnc_browser — Marionette action dispatcher. Read-only browser views are
+/// resources; this tool carries navigate, click, type and reset actions.
+fn toolBrowserAction(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
+    const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
+    const action = getString(args, "action") orelse
+        return textContent(allocator, "ERROR: 'action' is required: navigate | click | type | reset");
+    if (std.mem.eql(u8, action, "navigate")) return toolBrowserNavigate(allocator, arguments);
+    if (std.mem.eql(u8, action, "click")) return toolBrowserElemOp(allocator, arguments, "browser_click");
+    if (std.mem.eql(u8, action, "type")) return toolBrowserType(allocator, arguments);
+    if (std.mem.eql(u8, action, "reset")) return toolBrowserSimple(allocator, arguments, "browser_reset");
+    return textContent(allocator, "ERROR: unknown action (use navigate | click | type | reset)");
 }
 
 /// Navigate the browser's current tab to a URL. Shared long-lived
@@ -6179,8 +6186,9 @@ fn toolBrowserNavigate(allocator: std.mem.Allocator, arguments: ?JsonValue) !Jso
 }
 
 /// Find element(s) in the current page. Returns element handles that
-/// round-trip into vnc_browser_click/type/text/screenshot. Handles die
-/// when the page navigates or the shared session is re-established.
+/// round-trip into vnc_browser click/type actions and the element text or
+/// screenshot resources. Handles die when the page navigates or the shared
+/// session is re-established.
 fn toolBrowserFind(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
     const using = getString(args, "using") orelse "css";
@@ -10921,6 +10929,68 @@ fn testV2Caps(allocator: std.mem.Allocator, config: TestV2CapsConfig) ![]u8 {
             config.families,
         },
     );
+}
+
+test "vnc_browser dispatches Marionette actions to agent commands" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{ .listener = try h_addr.listen(.{}) };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const nav = try handleTool(arena.allocator(), "vnc_browser", try testArgs(arena.allocator(), "{\"action\":\"navigate\",\"url\":\"https://example.test/\",\"timeout_ms\":5000}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(nav), "\"status\":\"ok\"") != null);
+    const nav_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, nav_req, "\"command\":\"browser_navigate\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nav_req, "\"url\":\"https://example.test/\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, nav_req, "\"timeout_ms\":5000") != null);
+
+    const click = try handleTool(arena.allocator(), "vnc_browser", try testArgs(arena.allocator(), "{\"action\":\"click\",\"element\":\"el-1\",\"timeout_ms\":20000}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click), "\"status\":\"ok\"") != null);
+    const click_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, click_req, "\"command\":\"browser_click\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, click_req, "\"element\":\"el-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, click_req, "\"timeout_ms\":20000") != null);
+
+    const typed = try handleTool(arena.allocator(), "vnc_browser", try testArgs(arena.allocator(), "{\"action\":\"type\",\"element\":\"el-2\",\"text\":\"hello\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(typed), "\"status\":\"ok\"") != null);
+    const type_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, type_req, "\"command\":\"browser_type\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, type_req, "\"element\":\"el-2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, type_req, "\"text\":\"hello\"") != null);
+
+    const reset = try handleTool(arena.allocator(), "vnc_browser", try testArgs(arena.allocator(), "{\"action\":\"reset\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(reset), "\"status\":\"ok\"") != null);
+    try std.testing.expect(agent.findRequest("\"command\":\"browser_reset\"") != null);
+
+    const bad = try handleTool(arena.allocator(), "vnc_browser", try testArgs(arena.allocator(), "{\"action\":\"bogus\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(bad), "unknown action") != null);
+    const missing = try handleTool(arena.allocator(), "vnc_browser", try testArgs(arena.allocator(), "{}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(missing), "'action' is required") != null);
 }
 
 test "devtools tools map to agent rdp_* commands" {

@@ -290,53 +290,19 @@
     }
   },
   {
-    "name": "vnc_browser_navigate",
-    "description": "Load a URL in the current tab of the target's running Firefox/Bloom browser; element handles from the browser/elements resource go stale. Returns final url/title, session_established (true: shared session was (re)created, so any prior handles are stale), and elapsed_ms. Requires the browser's remote agent (-marionette, port 2828) and WinMCP >= 0.7.0 on the target.",
+    "name": "vnc_browser",
+    "description": "Perform a Marionette action on the target Firefox/Bloom browser. action=navigate: load url in the current tab and return final url/title, session_established and elapsed_ms (element handles go stale). action=click: trusted in-DOM click on an element handle from the desktop://{endpoint}/browser/elements resource; prefer over vnc_click for web content, use vnc_click only for browser chrome UI. action=type: focus an element handle from browser/elements and type plain text (no special keys; use vnc_browser_eval or vnc_key_press for Enter, Tab or shortcuts). action=reset: tear down the shared session (all element handles die; next op starts fresh; does not affect vnc_browser_eval). Read-only views (state, screenshot, find, text, console, network, DOM) are desktop://{endpoint}/browser/... resources. Requires the browser's remote agent (-marionette, port 2828) and WinMCP >= 0.7.0 on the target.",
     "inputSchema": {
       "type": "object",
       "properties": {
-        "url": {"type": "string"},
-        "timeout_ms": {"type": "integer", "description": "page-load timeout; default 30000", "minimum": 1000, "maximum": 120000},
+        "action": {"type": "string", "enum": ["navigate", "click", "type", "reset"]},
+        "url": {"type": "string", "description": "navigate: URL to load"},
+        "element": {"type": "string", "description": "click/type: element handle from the browser/elements resource"},
+        "text": {"type": "string", "description": "type: plain text to enter"},
+        "timeout_ms": {"type": "integer", "description": "navigate/click/type timeout; default 30000", "minimum": 1000, "maximum": 120000},
         "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
       },
-      "required": ["url"]
-    }
-  },
-  {
-    "name": "vnc_browser_click",
-    "description": "Trusted in-DOM click on an element handle from the desktop://{endpoint}/browser/elements resource. Prefer over vnc_click for web content; use vnc_click only for browser chrome UI Marionette cannot see. On 'stale element reference', read browser/elements again.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "element": {"type": "string"},
-        "timeout_ms": {"type": "integer", "description": "default 30000", "minimum": 1000, "maximum": 120000},
-        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
-      },
-      "required": ["element"]
-    }
-  },
-  {
-    "name": "vnc_browser_type",
-    "description": "Focus an element (input, textarea, contenteditable) by a handle from the desktop://{endpoint}/browser/elements resource and type plain text. No special keys; use vnc_browser_eval or vnc_key_press for Enter, Tab, or shortcuts. On 'stale element reference', read browser/elements again.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "element": {"type": "string"},
-        "text": {"type": "string"},
-        "timeout_ms": {"type": "integer", "description": "default 30000", "minimum": 1000, "maximum": 120000},
-        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
-      },
-      "required": ["element", "text"]
-    }
-  },
-  {
-    "name": "vnc_browser_reset",
-    "description": "Tear down the shared Marionette session (all element handles die); the next browser op starts a fresh one. Use when the session is wedged. Does not affect vnc_browser_eval.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
-      }
+      "required": ["action"]
     }
   },
   {

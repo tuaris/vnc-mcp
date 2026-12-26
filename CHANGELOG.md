@@ -7,11 +7,12 @@
 - **Browser resource templates** in `resources/templates/list` and static browser resources in `resources/list` for WinMCP-configured endpoints.
 
 ### Changed
-- **Read-only browser tools moved to resources**: `vnc_browser_find`, `vnc_browser_text`, `vnc_browser_screenshot`, `vnc_browser_state`, `vnc_browser_console`, `vnc_browser_network` and `vnc_browser_dom` are no longer advertised in `tools/list` (46 tools remain advertised; browser actions stay tools). Their `tools/call` names remain accepted as compatibility aliases. Tool descriptions and initialize instructions point to `desktop://{endpoint}/browser/...` resources. Initialize instructions map every former read-only tool name to its replacement resource path, and every static resource and template description names the former tool it replaces so agents can discover the alternatives directly.
+- **Read-only browser tools moved to resources**: `vnc_browser_find`, `vnc_browser_text`, `vnc_browser_screenshot`, `vnc_browser_state`, `vnc_browser_console`, `vnc_browser_network` and `vnc_browser_dom` are no longer advertised in `tools/list` (43 tools remain advertised; four browser tools stay tools). Their `tools/call` names remain accepted as compatibility aliases. Tool descriptions and initialize instructions point to `desktop://{endpoint}/browser/...` resources. Initialize instructions map every former read-only tool name to its replacement resource path, and every static resource and template description names the former tool it replaces so agents can discover the alternatives directly.
+- **Consolidated Marionette browser actions**: `vnc_browser_navigate`, `vnc_browser_click`, `vnc_browser_type` and `vnc_browser_reset` are folded into `vnc_browser` with `action=navigate|click|type|reset`. The advertised browser tool surface is now four tools: `vnc_browser`, `vnc_browser_eval`, `vnc_browser_devtools_eval` and `vnc_browser_devtools`.
 - **MCP image resources carry their own MIME type**: resource reads preserve `image/png` for browser screenshots and `image/jpeg` for desktop captures instead of hardcoding `image/jpeg`.
 
 ### Tests
-- Added scripted coverage for browser resource listing/templates, all Marionette and devtools views and queries, canonical query validation, handle/id path validation, capability gating, agent error mapping, `desktop.browser.v1` envelopes, PNG resource MIME, and browser feature flags. Existing desktop resource tests were updated for the added browser resources and templates.
+- Added scripted coverage for browser resource listing/templates, all Marionette and devtools views and queries, canonical query validation, handle/id path validation, capability gating, agent error mapping, `desktop.browser.v1` envelopes, PNG resource MIME, browser feature flags, the 43-tool schema surface and `vnc_browser` action dispatch. Existing desktop resource tests were updated for the added browser resources and templates.
 
 ## [0.16.0] - 2026-12-26
 

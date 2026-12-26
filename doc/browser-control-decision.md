@@ -116,11 +116,11 @@ Read-only browser views are exposed as MCP resources under
 JSON resources return a `desktop.browser.v1` envelope and screenshots return
 `image/png` with metadata text. Resources are capability-gated on the
 advertised `browser_*` or `rdp_*` commands, endpoint-addressed, and use
-canonical query validation. The action tools are `vnc_browser_eval`,
-`vnc_browser_navigate`, `vnc_browser_click`, `vnc_browser_type`,
-`vnc_browser_reset`, `vnc_browser_devtools_eval` and
-`vnc_browser_devtools`. The read-only tool names remain callable as
-compatibility aliases but are not listed in `tools/list`.
+canonical query validation. The action tools are `vnc_browser` (actions
+`navigate`, `click`, `type`, `reset`), `vnc_browser_eval`,
+`vnc_browser_devtools_eval` and `vnc_browser_devtools`. The read-only tool
+names remain callable as compatibility aliases but are not listed in
+`tools/list`.
 
 Discovery is explicit: initialize instructions map each former read-only tool
 name to its resource path (`vnc_browser_state` to `/browser/marionette`,

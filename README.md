@@ -6,7 +6,7 @@ Built in **Zig**. The MCP server runs on FreeBSD or Linux and communicates with 
 
 ## Features
 
-- **46 MCP tools**: screen capture, mouse/keyboard input, clipboard, file transfer, UI automation, window management, process/service management, registry, command execution, persistent PowerShell sessions, and browser actions (Marionette and devtools protocol)
+- **43 MCP tools**: screen capture, mouse/keyboard input, clipboard, file transfer, UI automation, window management, process/service management, registry, command execution, persistent PowerShell sessions, and four browser tools (Marionette actions/eval and devtools control/eval)
 - **Read-only browser MCP resources**: session state, viewport and element PNG screenshots, element handles/text, devtools state/tabs, captured console and network data, request detail, and live DOM queries under `desktop://{endpoint}/browser/...`
 - **Coordinate calibration** — `vnc_calibrate` measures how your IDE displays screenshots (scaled/cropped) once, saves the transform per (client, endpoint, resolution), and `coordinate_space="calibrated"` then lets you read click coordinates straight off returned images
 - **Visual click confirmation** — clicks return a screenshot with a yellow marker ring at the exact click point
@@ -86,10 +86,7 @@ Action tools remain tools; read-only browser views are MCP resources listed in t
 | Tool | Description |
 |------|-------------|
 | `vnc_browser_eval` | Evaluate JavaScript in the target's Firefox/Bloom browser via Marionette. Attaches to the browser the user is actually running. `context="content"` (default) for the current tab, `context="chrome"` for browser-privileged JS. |
-| `vnc_browser_navigate` | Navigate the current tab to a URL. Returns final url/title and a `session_established` flag; previously found element handles go stale. |
-| `vnc_browser_click` | Trusted in-DOM click on an element handle from the `browser/elements` resource. |
-| `vnc_browser_type` | Type text into an element handle from the `browser/elements` resource (focus + plain text; no special keys). |
-| `vnc_browser_reset` | Tear down the shared Marionette session (all element handles die; next op re-establishes). |
+| `vnc_browser` | Marionette actions via `action`: `navigate` (URL in the current tab; returns final url/title and `session_established`; element handles go stale), `click` (trusted in-DOM click on an element handle from `browser/elements`), `type` (focus an element handle and type plain text; no special keys), `reset` (tear down the shared session; all handles die; next op re-establishes). |
 | `vnc_browser_devtools_eval` | Evaluate an expression with the devtools console evaluator (awaits promises; console helpers available). Works while Marionette is attached. |
 | `vnc_browser_devtools` | Devtools connection control: `select_tab`, `navigate`, `back`, `forward`, `reload`, `clear`, `disconnect`, `enable_profile`; `state` and `tabs` remain compatibility actions and are also available as resources. |
 
