@@ -4707,10 +4707,41 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const capture_window = deadlineRemainingNs(deadline) > settle_ns + std.time.ns_per_s;
     if (capture_window) std.Thread.sleep(settle_ns);
 
-    // Prefer the WinMCP agent's DXGI capture (with cursor composed, raw
-    // fallback on cursor-specific rejection) so click confirmation works on
-    // agent-only endpoints; fall back to RFB.
-    const agent_capture = if (capture_window) fetchAgentScreenshotWithDeadline(allocator, arguments, 65, true, deadline) else null;
+    // Prefer the WinMCP protocol 2 binary raw frame when advertised (cursor
+    // composed with highlight), then the legacy agent screenshot command
+    // (with raw fallback on cursor-specific rejection) for older agents.
+    // Agent-confirmed clicks never open RFB for optional confirmation.
+    if (capture_window) {
+        const raw_outcome = fetchAgentRawFrame(allocator, arguments, .{
+            .cursor = 1,
+            .cursor_highlight = true,
+        }, deadline);
+        switch (raw_outcome) {
+            .frame => |captured| {
+                var frame = captured.raw;
+                defer frame.deinit();
+                if (frameDims(&frame)) |dims| {
+                    if (image.encodeJpegRgb(allocator, frame.rgb, dims.w, dims.h, 65)) |jpeg| {
+                        defer allocator.free(jpeg);
+                        if (getEndpoint(arguments)) |ep| {
+                            const status = cal.statusLine(allocator, ep.id, dims.w, dims.h);
+                            defer allocator.free(status);
+                            const click_msg = try std.fmt.allocPrint(allocator, "Clicked at ({d}, {d}) \u{2014} {s}{s}{s}\n{s}", .{
+                                x,             y,
+                                marker_note,   if (resolved.note.len > 0) @as([]const u8, "\n") else @as([]const u8, ""),
+                                resolved.note, status,
+                            });
+                            defer allocator.free(click_msg);
+                            return imageContentWithMeta(allocator, jpeg, click_msg);
+                        } else |_| {}
+                    } else |_| {}
+                } else |_| {}
+            },
+            .rejected => |msg| allocator.free(msg),
+            .unsupported, .unavailable => {},
+        }
+    }
+    const agent_capture = if (capture_window and !callCancelled() and !deadlineExpired(deadline)) fetchAgentScreenshotWithDeadline(allocator, arguments, 65, true, deadline) else null;
     if (agent_capture) |shot| {
         const ep = try getEndpoint(arguments);
         const status = cal.statusLine(allocator, ep.id, @intCast(@max(0, @min(shot.width, 65535))), @intCast(@max(0, @min(shot.height, 65535))));
@@ -17884,4 +17915,64 @@ test "calibrate refine round captures raw frames and rejects resolution change" 
     try std.testing.expect(std.mem.indexOf(u8, resultText(mismatch), "display resolution changed while calibration is in progress") != null);
     try std.testing.expectEqual(@as(u32, 2), agent.binary_requests.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), pool.entries.count());
+}
+
+test "click confirmation prefers agent raw frames" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var asset_arena = std.heap.ArenaAllocator.init(allocator);
+    defer asset_arena.deinit();
+    const caps = try testV2Caps(asset_arena.allocator(), .{
+        .commands = "\"capabilities\",\"screen_info\",\"screenshot\",\"mouse_click\",\"click_marker\"",
+        .native = "\"screenshot\",\"raw_frame\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\",\"click_marker\"],\"input\":[\"mouse_click\"]",
+        .features = "\"command_families\",\"binary_channel\"",
+    });
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = RawBackendAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities = caps,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const res = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
+    const text = resultText(res);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Clicked at (10, 20)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Click marker requested at click location (agent acknowledged; painting not confirmed)") != null);
+    const content = res.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 2), content.items.len);
+    try std.testing.expectEqualStrings("image", content.items[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("image/jpeg", content.items[1].object.get("mimeType").?.string);
+    try std.testing.expect(std.mem.startsWith(u8, content.items[1].object.get("data").?.string, "/9j/"));
+    try std.testing.expectEqual(@as(u32, 1), agent.binary_requests.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), agent.binary_handshakes.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), agent.screenshot_requests.load(.acquire));
+    const raw_req = agent.recordedRequest(0);
+    try std.testing.expect(std.mem.indexOf(u8, raw_req, "\"command\":\"capture_raw\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw_req, "\"x\":0,\"y\":0,\"w\":0,\"h\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw_req, "\"cursor\":1,\"cursor_highlight\":1") != null);
 }
