@@ -994,37 +994,37 @@ const browser_resource_list_entries = [_]BrowserResourceListEntry{
     .{
         .suffix = "/browser/marionette",
         .label = "Browser state",
-        .description = "Marionette shared session status and current tab (WinMCP browser_state).",
+        .description = "Replaces former vnc_browser_state tool. Marionette shared session status and current tab (WinMCP browser_state).",
         .mime_type = "application/json",
     },
     .{
         .suffix = "/browser/marionette/screenshot",
         .label = "Browser screenshot",
-        .description = "PNG screenshot of the browser viewport (WinMCP browser_screenshot).",
+        .description = "Replaces former vnc_browser_screenshot viewport mode. PNG screenshot of the browser viewport (WinMCP browser_screenshot).",
         .mime_type = "image/png",
     },
     .{
         .suffix = "/browser/devtools",
         .label = "Browser devtools",
-        .description = "Firefox devtools attachment state, current tab and capture buffers (WinMCP rdp_state).",
+        .description = "Replaces former vnc_browser_devtools action=state. Firefox devtools attachment state, current tab and capture buffers (WinMCP rdp_state).",
         .mime_type = "application/json",
     },
     .{
         .suffix = "/browser/tabs",
         .label = "Browser tabs",
-        .description = "Open browser tabs with selected/attached markers (WinMCP rdp_tabs).",
+        .description = "Replaces former vnc_browser_devtools action=tabs. Open browser tabs with selected/attached markers (WinMCP rdp_tabs).",
         .mime_type = "application/json",
     },
     .{
         .suffix = "/browser/console",
         .label = "Browser console",
-        .description = "Captured console messages, errors and lifecycle events (WinMCP rdp_console).",
+        .description = "Replaces former vnc_browser_console tool. Captured console messages, errors and lifecycle events (WinMCP rdp_console).",
         .mime_type = "application/json",
     },
     .{
         .suffix = "/browser/network",
         .label = "Browser network",
-        .description = "Captured network request summaries (WinMCP rdp_network).",
+        .description = "Replaces former vnc_browser_network list mode. Captured network request summaries (WinMCP rdp_network).",
         .mime_type = "application/json",
     },
 };
@@ -1040,73 +1040,73 @@ const browser_resource_templates = [_]BrowserResourceTemplate{
     .{
         .uri_template = "desktop://{endpoint}/browser/marionette",
         .name = "Browser Marionette state",
-        .description = "Shared Marionette session state and current tab (WinMCP browser_state). No query parameters.",
+        .description = "Replaces former vnc_browser_state tool. Shared Marionette session state and current tab (WinMCP browser_state). No query parameters.",
         .mime_type = "application/json",
     },
     .{
         .uri_template = "desktop://{endpoint}/browser/marionette/screenshot",
         .name = "Browser viewport screenshot",
-        .description = "PNG screenshot of the browser viewport (WinMCP browser_screenshot). Optional port, timeout_ms.",
+        .description = "Replaces former vnc_browser_screenshot viewport mode. PNG screenshot of the browser viewport (WinMCP browser_screenshot). Optional port, timeout_ms.",
         .mime_type = "image/png",
     },
     .{
         .uri_template = "desktop://{endpoint}/browser/elements",
         .name = "Browser element query",
-        .description = "Read-only Marionette element query; requires value and optional using (css|xpath|id|tag), all, port, timeout_ms. Returns handles for browser action tools.",
+        .description = "Replaces former vnc_browser_find tool. Read-only Marionette element query; requires value and optional using (css|xpath|id|tag), all, port, timeout_ms. Returns handles for browser action tools.",
         .mime_type = "application/json",
     },
     .{
         .uri_template = "desktop://{endpoint}/browser/elements/{handle}/text",
         .name = "Browser element text",
-        .description = "Rendered text of one Marionette element handle (WinMCP browser_text). Optional port, timeout_ms.",
+        .description = "Replaces former vnc_browser_text tool. Rendered text of one Marionette element handle (WinMCP browser_text). Optional port, timeout_ms.",
         .mime_type = "application/json",
     },
     .{
         .uri_template = "desktop://{endpoint}/browser/elements/{handle}/screenshot",
         .name = "Browser element screenshot",
-        .description = "PNG screenshot of one Marionette element handle (WinMCP browser_screenshot). Optional port, timeout_ms.",
+        .description = "Replaces former vnc_browser_screenshot element mode. PNG screenshot of one Marionette element handle (WinMCP browser_screenshot). Optional port, timeout_ms.",
         .mime_type = "image/png",
     },
     .{
         .uri_template = "desktop://{endpoint}/browser/devtools",
         .name = "Browser devtools state",
-        .description = "Devtools attachment state, current tab and capture buffers (WinMCP rdp_state). Optional connect, port, timeout_ms.",
+        .description = "Replaces former vnc_browser_devtools action=state. Devtools attachment state, current tab and capture buffers (WinMCP rdp_state). Optional connect, port, timeout_ms.",
         .mime_type = "application/json",
     },
     .{
         .uri_template = "desktop://{endpoint}/browser/tabs",
         .name = "Browser tabs",
-        .description = "Open browser tabs (WinMCP rdp_tabs). Optional port, timeout_ms.",
+        .description = "Replaces former vnc_browser_devtools action=tabs. Open browser tabs (WinMCP rdp_tabs). Optional port, timeout_ms.",
         .mime_type = "application/json",
     },
     .{
         .uri_template = "desktop://{endpoint}/browser/console",
         .name = "Browser console",
-        .description = "Captured console messages and errors (WinMCP rdp_console). Optional since, limit, level, source, text, port, timeout_ms.",
+        .description = "Replaces former vnc_browser_console tool. Captured console messages and errors (WinMCP rdp_console). Optional since, limit, level, source, text, port, timeout_ms.",
         .mime_type = "application/json",
     },
     .{
         .uri_template = "desktop://{endpoint}/browser/network",
         .name = "Browser network",
-        .description = "Captured network request summaries (WinMCP rdp_network). Optional since, limit, url, method, failed, port, timeout_ms.",
+        .description = "Replaces former vnc_browser_network list mode. Captured network request summaries (WinMCP rdp_network). Optional since, limit, url, method, failed, port, timeout_ms.",
         .mime_type = "application/json",
     },
     .{
         .uri_template = "desktop://{endpoint}/browser/network/{seq}",
         .name = "Browser network detail",
-        .description = "One captured network request by seq (WinMCP rdp_network_detail). Optional body, body_max, port, timeout_ms.",
+        .description = "Replaces former vnc_browser_network seq mode. One captured network request by seq (WinMCP rdp_network_detail). Optional body, body_max, port, timeout_ms.",
         .mime_type = "application/json",
     },
     .{
         .uri_template = "desktop://{endpoint}/browser/network/resource/{resource_id}",
         .name = "Browser network detail by resource id",
-        .description = "One captured network request by resource_id (WinMCP rdp_network_detail). Optional body, body_max, port, timeout_ms.",
+        .description = "Replaces former vnc_browser_network resource_id mode. One captured network request by resource_id (WinMCP rdp_network_detail). Optional body, body_max, port, timeout_ms.",
         .mime_type = "application/json",
     },
     .{
         .uri_template = "desktop://{endpoint}/browser/dom",
         .name = "Browser DOM query",
-        .description = "Read-only DOM query over the devtools inspector; requires selector and optional all, limit, selectors, html, html_max, port, timeout_ms.",
+        .description = "Replaces former vnc_browser_dom tool. Read-only DOM query over the devtools inspector; requires selector and optional all, limit, selectors, html, html_max, port, timeout_ms.",
         .mime_type = "application/json",
     },
 };
@@ -13593,6 +13593,9 @@ test "resource list and templates follow endpoint protocols" {
     try std.testing.expect(!resourceHasUri(resources, "desktop://vnc/windows"));
     try std.testing.expect(!resourceHasUri(resources, "desktop://vnc/ui-tree"));
     try std.testing.expect(!resourceHasUri(resources, "desktop://vnc/browser/marionette"));
+    try std.testing.expect(std.mem.indexOf(u8, list_json, "vnc_browser_state") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_json, "vnc_browser_console") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_json, "vnc_browser_network") != null);
 
     const templates_json = try buildResourceTemplates(arena.allocator());
     const parsed_templates = try std.json.parseFromSlice(JsonValue, arena.allocator(), templates_json, .{});
@@ -13623,6 +13626,13 @@ test "resource list and templates follow endpoint protocols" {
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/network/{seq}"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/network/resource/{resource_id}"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/browser/dom"));
+    for ([_][]const u8{
+        "vnc_browser_find",  "vnc_browser_text",    "vnc_browser_screenshot",
+        "vnc_browser_state", "vnc_browser_console", "vnc_browser_network",
+        "vnc_browser_dom",
+    }) |former| {
+        try std.testing.expect(std.mem.indexOf(u8, templates_json, former) != null);
+    }
 }
 
 test "desktop resources serve composite state and agent views" {

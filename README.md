@@ -110,7 +110,19 @@ until such a browser is running and attached.
 The former read-only browser tools (`vnc_browser_find`, `vnc_browser_text`,
 `vnc_browser_screenshot`, `vnc_browser_state`, `vnc_browser_console`, `vnc_browser_network`,
 `vnc_browser_dom`) are no longer advertised in `tools/list`; their read-only views are the browser
-resources below. `tools/call` still accepts those legacy names for existing clients.
+resources below. `tools/call` still accepts those legacy names for existing clients. The
+initialize instructions and every resource/template description name the former tool so clients
+can map directly:
+
+| Former tool | Resource alternative |
+|---|---|
+| `vnc_browser_state` | `desktop://{endpoint}/browser/marionette` |
+| `vnc_browser_screenshot` | `desktop://{endpoint}/browser/marionette/screenshot` or `desktop://{endpoint}/browser/elements/{handle}/screenshot` |
+| `vnc_browser_find` | `desktop://{endpoint}/browser/elements?value=...` |
+| `vnc_browser_text` | `desktop://{endpoint}/browser/elements/{handle}/text` |
+| `vnc_browser_console` | `desktop://{endpoint}/browser/console` |
+| `vnc_browser_network` | `desktop://{endpoint}/browser/network` (list) or `desktop://{endpoint}/browser/network/{seq}` (detail) |
+| `vnc_browser_dom` | `desktop://{endpoint}/browser/dom?selector=...` |
 
 ## MCP Resources
 

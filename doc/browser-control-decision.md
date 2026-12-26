@@ -121,3 +121,13 @@ canonical query validation. The action tools are `vnc_browser_eval`,
 `vnc_browser_reset`, `vnc_browser_devtools_eval` and
 `vnc_browser_devtools`. The read-only tool names remain callable as
 compatibility aliases but are not listed in `tools/list`.
+
+Discovery is explicit: initialize instructions map each former read-only tool
+name to its resource path (`vnc_browser_state` to `/browser/marionette`,
+`vnc_browser_find` to `/browser/elements`, `vnc_browser_text` to
+`/browser/elements/{handle}/text`, `vnc_browser_screenshot` to the viewport or
+element screenshot resource, `vnc_browser_console` to `/browser/console`,
+`vnc_browser_network` to `/browser/network` or `/browser/network/{seq}`, and
+`vnc_browser_dom` to `/browser/dom`). Static resource and template descriptions
+also name the former tool they replace. Clients without resource support can
+still call the legacy tool names through `tools/call`.

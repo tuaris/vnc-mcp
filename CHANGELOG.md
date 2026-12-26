@@ -7,7 +7,7 @@
 - **Browser resource templates** in `resources/templates/list` and static browser resources in `resources/list` for WinMCP-configured endpoints.
 
 ### Changed
-- **Read-only browser tools moved to resources**: `vnc_browser_find`, `vnc_browser_text`, `vnc_browser_screenshot`, `vnc_browser_state`, `vnc_browser_console`, `vnc_browser_network` and `vnc_browser_dom` are no longer advertised in `tools/list` (46 tools remain advertised; browser actions stay tools). Their `tools/call` names remain accepted as compatibility aliases. Tool descriptions and initialize instructions point to `desktop://{endpoint}/browser/...` resources.
+- **Read-only browser tools moved to resources**: `vnc_browser_find`, `vnc_browser_text`, `vnc_browser_screenshot`, `vnc_browser_state`, `vnc_browser_console`, `vnc_browser_network` and `vnc_browser_dom` are no longer advertised in `tools/list` (46 tools remain advertised; browser actions stay tools). Their `tools/call` names remain accepted as compatibility aliases. Tool descriptions and initialize instructions point to `desktop://{endpoint}/browser/...` resources. Initialize instructions map every former read-only tool name to its replacement resource path, and every static resource and template description names the former tool it replaces so agents can discover the alternatives directly.
 - **MCP image resources carry their own MIME type**: resource reads preserve `image/png` for browser screenshots and `image/jpeg` for desktop captures instead of hardcoding `image/jpeg`.
 
 ### Tests
