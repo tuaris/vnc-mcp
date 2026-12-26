@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Browser MCP resources**: read-only views under `desktop://{endpoint}/browser/...` backed by the WinMCP agent's Marionette and devtools commands: Marionette session state, viewport and element PNG screenshots, element queries and text, devtools state/tabs, console capture, network list/detail (by `seq` or `resource_id`), and live DOM queries. JSON resources use a `desktop.browser.v1` envelope (`backend`, `view`, `endpoint`, `captured_at`, agent `data`) and screenshots return `image/png`. All browser resources are capability-gated on advertised `browser_*`/`rdp_*` commands, reject unknown/duplicate/malformed query parameters with Invalid argument, bound query sizes, and use a `timeout_ms + 10 s` read deadline capped at 60 s. `desktop://{endpoint}/features` now reports `resources.schemas` including `desktop.browser.v1` and `resources.browser` marionette/devtools flags.
+- **Browser resource templates** in `resources/templates/list` and static browser resources in `resources/list` for WinMCP-configured endpoints.
+
+### Changed
+- **Read-only browser tools moved to resources**: `vnc_browser_find`, `vnc_browser_text`, `vnc_browser_screenshot`, `vnc_browser_state`, `vnc_browser_console`, `vnc_browser_network` and `vnc_browser_dom` are no longer advertised in `tools/list` (46 tools remain advertised; browser actions stay tools). Their `tools/call` names remain accepted as compatibility aliases. Tool descriptions and initialize instructions point to `desktop://{endpoint}/browser/...` resources.
+- **MCP image resources carry their own MIME type**: resource reads preserve `image/png` for browser screenshots and `image/jpeg` for desktop captures instead of hardcoding `image/jpeg`.
+
+### Tests
+- Added scripted coverage for browser resource listing/templates, all Marionette and devtools views and queries, canonical query validation, handle/id path validation, capability gating, agent error mapping, `desktop.browser.v1` envelopes, PNG resource MIME, and browser feature flags. Existing desktop resource tests were updated for the added browser resources and templates.
+
 ## [0.16.0] - 2026-12-26
 
 ### Added

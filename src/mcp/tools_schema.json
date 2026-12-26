@@ -291,7 +291,7 @@
   },
   {
     "name": "vnc_browser_navigate",
-    "description": "Load a URL in the current tab of the target's running Firefox/Bloom browser; vnc_browser_find handles go stale. Returns final url/title, session_established (true: shared session was (re)created, so any prior handles are stale), and elapsed_ms. Requires the browser's remote agent (-marionette, port 2828) and WinMCP >= 0.7.0 on the target.",
+    "description": "Load a URL in the current tab of the target's running Firefox/Bloom browser; element handles from the browser/elements resource go stale. Returns final url/title, session_established (true: shared session was (re)created, so any prior handles are stale), and elapsed_ms. Requires the browser's remote agent (-marionette, port 2828) and WinMCP >= 0.7.0 on the target.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -303,23 +303,8 @@
     }
   },
   {
-    "name": "vnc_browser_find",
-    "description": "Find element(s) in the current page of the target's browser. Returns element handles for vnc_browser_click/type/text/screenshot. Handles go stale on navigation, session re-establish (browser restart, >60 min idle, vnc_browser_reset, reconnect), or DOM removal; then use errors 'stale element reference' and you must re-run this. Single mode errors 'no such element' on no match; all=true returns an array (possibly empty, max 64).",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "using": {"type": "string", "enum": ["css", "xpath", "id", "tag"], "description": "default css"},
-        "value": {"type": "string", "description": "CSS selector, XPath, element id, or tag name per using"},
-        "all": {"type": "boolean", "description": "default false"},
-        "timeout_ms": {"type": "integer", "description": "default 30000", "minimum": 1000, "maximum": 120000},
-        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
-      },
-      "required": ["value"]
-    }
-  },
-  {
     "name": "vnc_browser_click",
-    "description": "Trusted in-DOM click on an element handle from vnc_browser_find. Prefer over vnc_click for web content; use vnc_click only for browser chrome UI Marionette cannot see. On 'stale element reference', re-run vnc_browser_find.",
+    "description": "Trusted in-DOM click on an element handle from the desktop://{endpoint}/browser/elements resource. Prefer over vnc_click for web content; use vnc_click only for browser chrome UI Marionette cannot see. On 'stale element reference', read browser/elements again.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -332,7 +317,7 @@
   },
   {
     "name": "vnc_browser_type",
-    "description": "Focus an element (input, textarea, contenteditable) by vnc_browser_find handle and type plain text. No special keys; use vnc_browser_eval or vnc_key_press for Enter, Tab, or shortcuts. On 'stale element reference', re-run vnc_browser_find.",
+    "description": "Focus an element (input, textarea, contenteditable) by a handle from the desktop://{endpoint}/browser/elements resource and type plain text. No special keys; use vnc_browser_eval or vnc_key_press for Enter, Tab, or shortcuts. On 'stale element reference', read browser/elements again.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -345,31 +330,6 @@
     }
   },
   {
-    "name": "vnc_browser_text",
-    "description": "Read an element's rendered text by vnc_browser_find handle. For a form field's value use vnc_browser_eval. On 'stale element reference', re-run vnc_browser_find.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "element": {"type": "string"},
-        "timeout_ms": {"type": "integer", "description": "default 30000", "minimum": 1000, "maximum": 120000},
-        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
-      },
-      "required": ["element"]
-    }
-  },
-  {
-    "name": "vnc_browser_screenshot",
-    "description": "PNG screenshot of the target browser's viewport, or of one element if a vnc_browser_find handle is given. Observation only. For the full desktop use vnc_screenshot. On 'stale element reference', re-run vnc_browser_find.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "element": {"type": "string"},
-        "timeout_ms": {"type": "integer", "description": "default 30000", "minimum": 1000, "maximum": 120000},
-        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
-      }
-    }
-  },
-  {
     "name": "vnc_browser_reset",
     "description": "Tear down the shared Marionette session (all element handles die); the next browser op starts a fresh one. Use when the session is wedged. Does not affect vnc_browser_eval.",
     "inputSchema": {
@@ -377,73 +337,6 @@
       "properties": {
         "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
       }
-    }
-  },
-  {
-    "name": "vnc_browser_state",
-    "description": "Shared Marionette session diagnostics: alive, port, context, age/idle times, command count, current tab URL/title. A dead browser makes the call tear the session down and report alive=false. Sessions start lazily and are reaped after 60 min idle.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
-      }
-    }
-  },
-  {
-    "name": "vnc_browser_console",
-    "description": "Console messages, uncaught errors/promise rejections (with stacks), and page lifecycle events captured from the Firefox/Bloom tab through the devtools protocol. Capture starts at the first vnc_browser_* devtools call (current document's console output is replayed) and follows navigations. Pass since=<last_seq> to read only new entries. Requires WinMCP >= 0.9.0 and the browser launched with --start-debugger-server (see vnc_browser_devtools action=enable_profile).",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "since": {"type": "integer", "description": "return entries with seq greater than this; default 0", "minimum": 0},
-        "limit": {"type": "integer", "description": "default 100", "minimum": 1, "maximum": 2000},
-        "level": {"type": "string", "description": "comma list, e.g. \"error,warn\""},
-        "source": {"type": "string", "description": "comma list of console, error, document, target"},
-        "text": {"type": "string", "description": "case-insensitive substring of message text or URL"},
-        "port": {"type": "integer", "description": "devtools server port; default 6000"},
-        "timeout_ms": {"type": "integer", "description": "default 15000", "minimum": 1000, "maximum": 120000},
-        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
-      }
-    }
-  },
-  {
-    "name": "vnc_browser_network",
-    "description": "Network requests captured from the browser tab through the devtools protocol: method, URL, cause, status, MIME, sizes, timing, security state. With seq (or resource_id) returns one request in detail: request/response headers, cookies, post data, timings, security info and the response body. Requests made before the first devtools call are not captured. Requires WinMCP >= 0.9.0.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "since": {"type": "integer", "description": "list requests with seq greater than this; default 0", "minimum": 0},
-        "limit": {"type": "integer", "description": "default 100", "minimum": 1, "maximum": 1000},
-        "url": {"type": "string", "description": "URL substring filter"},
-        "method": {"type": "string", "description": "comma list, e.g. \"POST,PUT\""},
-        "failed": {"type": "boolean", "description": "only status >= 400, blocked, or no status"},
-        "seq": {"type": "integer", "description": "detail for this request"},
-        "resource_id": {"type": "number", "description": "detail by resource_id instead of seq"},
-        "body": {"type": "boolean", "description": "include the response body in detail; default true"},
-        "body_max": {"type": "integer", "description": "body byte cap; default 262144", "minimum": 0, "maximum": 8388608},
-        "port": {"type": "integer", "description": "devtools server port; default 6000"},
-        "timeout_ms": {"type": "integer", "description": "per devtools request; default 15000", "minimum": 1000, "maximum": 120000},
-        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
-      }
-    }
-  },
-  {
-    "name": "vnc_browser_dom",
-    "description": "Query the live DOM of the browser tab with a CSS selector through the devtools inspector. Returns node summaries (tag, attributes, child count, inline text, displayed) with a unique CSS selector and XPath per node, and optionally the outerHTML of the first match. Read-only. Requires WinMCP >= 0.9.0.",
-    "inputSchema": {
-      "type": "object",
-      "properties": {
-        "selector": {"type": "string"},
-        "all": {"type": "boolean", "description": "querySelectorAll; default false (first match only)"},
-        "limit": {"type": "integer", "description": "max nodes with all=true; default 20", "minimum": 1, "maximum": 200},
-        "selectors": {"type": "boolean", "description": "include unique selector and XPath; default true"},
-        "html": {"type": "boolean", "description": "include outerHTML of the first match"},
-        "html_max": {"type": "integer", "description": "outerHTML byte cap; default 65536", "minimum": 1024, "maximum": 8388608},
-        "port": {"type": "integer", "description": "devtools server port; default 6000"},
-        "timeout_ms": {"type": "integer", "description": "per devtools request; default 15000", "minimum": 1000, "maximum": 120000},
-        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
-      },
-      "required": ["selector"]
     }
   },
   {
@@ -463,7 +356,7 @@
   },
   {
     "name": "vnc_browser_devtools",
-    "description": "Control the agent's devtools protocol connection to Firefox/Bloom. action: state (default; connects, attaches to the selected tab, starts capture), tabs, select_tab (browser_id; clears capture), navigate (url, waits for load unless wait=false), back, forward, reload (bypass_cache), clear (empty capture buffers), disconnect, enable_profile (writes the devtools prefs into a profile's user.js by profile name or profile_path; takes effect on next launch with --start-debugger-server <port>). Responses carry session_established=true when the call (re)attached. Requires WinMCP >= 0.9.0.",
+    "description": "Control the agent's devtools protocol connection to Firefox/Bloom. action: state (default; connects, attaches to the selected tab, starts capture), tabs, select_tab (browser_id; clears capture), navigate (url, waits for load unless wait=false), back, forward, reload (bypass_cache), clear (empty capture buffers), disconnect, enable_profile (writes the devtools prefs into a profile's user.js by profile name or profile_path; takes effect on next launch with --start-debugger-server <port>). For read-only state and tabs prefer the browser/devtools and browser/tabs resources; the state and tabs actions remain compatibility aliases. Responses carry session_established=true when the call (re)attached. Requires WinMCP >= 0.9.0.",
     "inputSchema": {
       "type": "object",
       "properties": {

@@ -92,3 +92,32 @@ Phase 8 lands the Marionette backend; the issue #15 path can slot in behind
 the same tools without changing the MCP contract.
 
 Phase 9 (Firefox-native RDP client) is unaffected and stays on the roadmap.
+
+## MCP resource surface
+
+Read-only browser views are exposed as MCP resources under
+`desktop://{endpoint}/browser/...`, while actions stay tools:
+
+| Resource | Backend command |
+|---|---|
+| `/browser/marionette` | `browser_state` |
+| `/browser/marionette/screenshot` | `browser_screenshot` (viewport) |
+| `/browser/elements` | `browser_find` |
+| `/browser/elements/{handle}/text` | `browser_text` |
+| `/browser/elements/{handle}/screenshot` | `browser_screenshot` (element) |
+| `/browser/devtools` | `rdp_state` |
+| `/browser/tabs` | `rdp_tabs` |
+| `/browser/console` | `rdp_console` |
+| `/browser/network` | `rdp_network` |
+| `/browser/network/{seq}` | `rdp_network_detail` |
+| `/browser/network/resource/{resource_id}` | `rdp_network_detail` |
+| `/browser/dom` | `rdp_dom_query` |
+
+JSON resources return a `desktop.browser.v1` envelope and screenshots return
+`image/png` with metadata text. Resources are capability-gated on the
+advertised `browser_*` or `rdp_*` commands, endpoint-addressed, and use
+canonical query validation. The action tools are `vnc_browser_eval`,
+`vnc_browser_navigate`, `vnc_browser_click`, `vnc_browser_type`,
+`vnc_browser_reset`, `vnc_browser_devtools_eval` and
+`vnc_browser_devtools`. The read-only tool names remain callable as
+compatibility aliases but are not listed in `tools/list`.
