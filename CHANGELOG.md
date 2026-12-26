@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **RFB `vnc_screenshot` returned invalid MCP content**: `imageContentWithMeta` stored metadata text by reference while `toolScreenshot` built it in a temporary buffer released before MCP serialization. The stale/non-UTF-8 text was serialized by Zig as a JSON array of byte values (`[170,...]`) instead of a string, causing MCP clients to reject the result (`invalid_union on content[0]`). Image metadata text is now owned by the result across all image-returning tools.
+- **RFB-only clicks falsely reported an unacknowledged marker**: `vnc_click` attempted the WinMCP `click_marker` command even when the endpoint had no helper configured, producing `marker request was not acknowledged` on an otherwise successful click and confirmation capture. Marker requests are now sent only when a helper is configured; RFB-only clicks report `Click completed` and return the confirmation capture with the cursor highlight ring. Tool and README wording now distinguish the agent yellow marker from the RFB cursor highlight.
+
+### Tests
+- Added `imageContentWithMeta` metadata ownership regression (overwrites the source buffer before serializing and asserts the JSON text remains a string) and an RFB-only click test asserting no marker request is reported.
+
 ## [0.16.0] - 2026-12-26
 
 ### Added

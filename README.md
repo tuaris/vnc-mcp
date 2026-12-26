@@ -8,7 +8,7 @@ Built in **Zig**. The MCP server runs on FreeBSD or Linux and communicates with 
 
 - **53 MCP tools**: screen capture, mouse/keyboard input, clipboard, file transfer, UI automation, window management, process/service management, registry, command execution, persistent PowerShell sessions, browser control (Marionette), and browser debugging (devtools protocol: console, network, DOM)
 - **Coordinate calibration** — `vnc_calibrate` measures how your IDE displays screenshots (scaled/cropped) once, saves the transform per (client, endpoint, resolution), and `coordinate_space="calibrated"` then lets you read click coordinates straight off returned images
-- **Visual click confirmation** — clicks return a screenshot with a yellow marker ring at the exact click point
+- **Visual click confirmation** — clicks return a confirmation screenshot; WinMCP agent clicks add a yellow marker ring at the click point, RFB-only endpoints return the cursor highlight ring instead
 - **Cursor visibility** — screenshots default to a high-contrast cyan locator ring/ticks beneath the cursor plus position, hotspot, shape class and size metadata when the source provides it (WinMCP `cursor_highlight` or RFB cursor pseudo-encoding/pointer estimate); disable with `cursor_highlight=false`
 - **Coordinate grid** — `vnc_grid` overlays a labeled grid (A1–P12) and returns center coordinates for every cell
 - **Coordinate verification** — `vnc_probe` places a marker on a screenshot without interacting with the desktop
