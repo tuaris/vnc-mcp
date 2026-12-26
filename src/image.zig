@@ -213,6 +213,101 @@ pub fn snapshotRegionRgb(allocator: std.mem.Allocator, fb: *const rfb_client.Fra
     return resizeBoxRgb(allocator, rgb, rw, rh, out_w.*, out_h.*);
 }
 
+/// Copy a region from packed RGB888 as scaled packed RGB888.
+pub fn snapshotRegionRgbFromRgb(
+    allocator: std.mem.Allocator,
+    src_rgb: []const u8,
+    src_w: u16,
+    src_h: u16,
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+    scale: f32,
+    out_w: *u16,
+    out_h: *u16,
+) ![]u8 {
+    if (@as(usize, src_w) * @as(usize, src_h) * 3 > src_rgb.len)
+        return error.InvalidImageData;
+    const rx = @min(x, src_w -| 1);
+    const ry = @min(y, src_h -| 1);
+    const rw = @min(w, src_w - rx);
+    const rh = @min(h, src_h - ry);
+    if (rw == 0 or rh == 0) return error.EmptyRegion;
+
+    var rgb = try allocator.alloc(u8, @as(usize, rw) * rh * 3);
+    errdefer allocator.free(rgb);
+    var row: usize = 0;
+    while (row < rh) : (row += 1) {
+        const src_row_off =
+            ((@as(usize, ry) + row) * @as(usize, src_w) + @as(usize, rx)) * 3;
+        const dst_row_off = row * @as(usize, rw) * 3;
+        @memcpy(rgb[dst_row_off .. dst_row_off + @as(usize, rw) * 3], src_rgb[src_row_off .. src_row_off + @as(usize, rw) * 3]);
+    }
+    const scale_clamped = std.math.clamp(scale, 0.05, 4.0);
+    out_w.* = @intFromFloat(@max(1.0, @floor(@as(f32, @floatFromInt(rw)) * scale_clamped)));
+    out_h.* = @intFromFloat(@max(1.0, @floor(@as(f32, @floatFromInt(rh)) * scale_clamped)));
+    if (scale_clamped == 1.0 or (@as(usize, out_w.*) == rw and @as(usize, out_h.*) == rh)) return rgb;
+    defer allocator.free(rgb);
+    return resizeBoxRgb(allocator, rgb, rw, rh, out_w.*, out_h.*);
+}
+
+fn ownedRgbCopy(allocator: std.mem.Allocator, rgb: []const u8, w: u16, h: u16) ![]u8 {
+    if (@as(usize, w) * @as(usize, h) * 3 > rgb.len)
+        return error.InvalidImageData;
+    return allocator.dupe(u8, rgb);
+}
+
+pub fn encodeJpegWithProbeRgb(
+    allocator: std.mem.Allocator,
+    source_rgb: []const u8,
+    w: u16,
+    h: u16,
+    quality: u8,
+    cx: u16,
+    cy: u16,
+) ![]u8 {
+    const rgb = try ownedRgbCopy(allocator, source_rgb, w, h);
+    defer allocator.free(rgb);
+    drawProbeAnnotations(rgb, w, h, cx, cy);
+    drawMarker(rgb, w, h, cx, cy, 10, 2);
+    return encodeJpegRgb(allocator, rgb, w, h, quality);
+}
+
+pub fn encodeJpegWithGridRgb(
+    allocator: std.mem.Allocator,
+    source_rgb: []const u8,
+    w: u16,
+    h: u16,
+    quality: u8,
+    cols: u8,
+    rows: u8,
+) ![]u8 {
+    const rgb = try ownedRgbCopy(allocator, source_rgb, w, h);
+    defer allocator.free(rgb);
+    drawGrid(rgb, w, h, cols, rows);
+    return encodeJpegRgb(allocator, rgb, w, h, quality);
+}
+
+pub fn encodeJpegWithLabeledMarkersRgb(
+    allocator: std.mem.Allocator,
+    source_rgb: []const u8,
+    w: u16,
+    h: u16,
+    quality: u8,
+    markers: []const LabeledMarker,
+) ![]u8 {
+    const rgb = try ownedRgbCopy(allocator, source_rgb, w, h);
+    defer allocator.free(rgb);
+    for (markers) |m| {
+        const lx: i32 = @as(i32, @intCast(m.x)) + 16;
+        const ly: i32 = @as(i32, @intCast(m.y)) - 18;
+        drawStringOutlined(rgb, w, h, m.label, lx, ly, 2, 255, 255, 0);
+        drawMarker(rgb, w, h, m.x, m.y, 10, 2);
+    }
+    return encodeJpegRgb(allocator, rgb, w, h, quality);
+}
+
 /// Encode raw packed RGB888 as JPEG.
 pub fn encodeJpegRgb(allocator: std.mem.Allocator, rgb: []const u8, w: u16, h: u16, quality: u8) ![]u8 {
     var ctx = WriteContext{ .allocator = allocator };

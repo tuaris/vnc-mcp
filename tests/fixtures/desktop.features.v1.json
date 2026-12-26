@@ -26,6 +26,7 @@
       "request_ids",
       "concurrent_requests",
       "cancel",
+      "binary_channel",
       "window_identity_v1",
       "window_capture",
       "ui_snapshot_v1",
@@ -59,7 +60,7 @@
     "dpi": 96,
     "dpi_known": true
   },
-  "native": ["screenshot", "cursor_compose", "cursor_highlight"],
+  "native": ["screenshot", "cursor_compose", "cursor_highlight", "raw_frame"],
   "commands": [
     "capabilities",
     "window_list",

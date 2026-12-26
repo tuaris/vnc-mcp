@@ -152,6 +152,13 @@ legacy serialized transport with no `id` fields.
   subscriptions; two-way helper connections route these off the reader thread.
   Runtime resource subscriptions are documented in the README and the desktop
   resource model.
+- **Binary raw frames:** agents that advertise feature `binary_channel` and
+  native capability `raw_frame` accept a dedicated authenticated binary
+  channel (`{"command":"binary_channel","version":1}` handshake then 16-byte
+  `WBM1` framed `capture_raw` requests returning RGB888 frames). VncMcp uses it
+  for `vnc_probe`, `vnc_grid`, `vnc_calibrate` and `vnc_capture_burst` capture
+  with RFB fallback on VNC-enabled endpoints; the full wire format is in the
+  WinMCP agent protocol specification.
 
 ## Response Format
 

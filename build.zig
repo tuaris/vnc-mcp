@@ -47,6 +47,7 @@ pub fn build(b: *std.Build) void {
 
     test_mod.addCSourceFiles(.{
         .files = &.{"src/c/stb_impl.c"},
+        .flags = &.{"-fno-sanitize=undefined"},
     });
     test_mod.addIncludePath(b.path("src/c"));
     test_mod.linkSystemLibrary("crypto", .{});
