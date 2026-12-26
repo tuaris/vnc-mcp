@@ -22,9 +22,11 @@ Files:
 
 Conformance contract (enforced by `src/conformance.zig` tests in VncMcp):
 
-- `ui.v1` trees include `schema`, `endpoint`, opaque `window_id`, monotonic
-  `revision`, RFC 3339 `captured_at` (optional `settled_at`/`settle_ms` and
-  page `hints`), `order: "preorder"`, `root_id`, `nodes`, `page` (`cursor`,
+- `ui.v1` trees include `schema`, `endpoint`, opaque `window_id`, non-negative
+  `revision` (monotonic per window/source across snapshots; consumers
+  invalidate on change), RFC 3339 `captured_at` (optional
+  `settled_at`/`settle_ms` and page `hints`), `order: "preorder"`, `root_id`,
+  `nodes`, `page` (`cursor`,
   `next_cursor`, `limit` 1..2048, `depth` 0..16, `truncated`) and page
   `provenance` (`source` in `winmcp.uia`, `macmcp.ax`, `atspi`,
   `kumikokit`; `source_version`, `agent_version`).

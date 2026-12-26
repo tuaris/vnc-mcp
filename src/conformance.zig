@@ -77,13 +77,44 @@ fn isRfc3339Utc(value: []const u8) bool {
     }
     if (value[4] != '-' or value[7] != '-' or value[10] != 'T' or
         value[13] != ':' or value[16] != ':' or value[19] != 'Z') return false;
+    const year: u32 = @as(u32, value[0] - '0') * 1000 + @as(u32, value[1] - '0') * 100 +
+        @as(u32, value[2] - '0') * 10 + @as(u32, value[3] - '0');
     const month = (value[5] - '0') * 10 + (value[6] - '0');
     const day = (value[8] - '0') * 10 + (value[9] - '0');
     const hour = (value[11] - '0') * 10 + (value[12] - '0');
     const minute = (value[14] - '0') * 10 + (value[15] - '0');
     const second = (value[17] - '0') * 10 + (value[18] - '0');
-    return month >= 1 and month <= 12 and day >= 1 and day <= 31 and
-        hour <= 23 and minute <= 59 and second <= 60;
+    if (month < 1 or month > 12 or day < 1 or hour > 23 or minute > 59 or second > 60) return false;
+    const leap = (year % 4 == 0 and year % 100 != 0) or year % 400 == 0;
+    const max_day: u8 = switch (month) {
+        2 => if (leap) 29 else 28,
+        4, 6, 9, 11 => 30,
+        else => 31,
+    };
+    return day <= max_day;
+}
+
+fn isSessionState(state: []const u8) bool {
+    const states = [_][]const u8{
+        "active",  "connected", "connect_query", "shadow", "disconnected",
+        "idle",    "listen",    "reset",         "down",   "init",
+        "unknown",
+    };
+    for (states) |s| {
+        if (std.mem.eql(u8, state, s)) return true;
+    }
+    return false;
+}
+
+fn isIntegrityLevel(level: []const u8) bool {
+    const levels = [_][]const u8{
+        "untrusted", "low",     "medium", "medium_plus", "high", "system",
+        "protected", "unknown",
+    };
+    for (levels) |s| {
+        if (std.mem.eql(u8, level, s)) return true;
+    }
+    return false;
 }
 
 fn isNeutralRole(role: []const u8) bool {
@@ -297,7 +328,7 @@ test "shared ui.v1 fixture matches the neutral schema contract" {
     const next_cursor = page.object.get("next_cursor") orelse return error.TestUnexpectedResult;
     const truncated = try boolField(page, "truncated");
     if (truncated) {
-        try std.testing.expect(next_cursor == .string);
+        try std.testing.expect(next_cursor == .string and next_cursor.string.len > 0);
     } else {
         try std.testing.expect(next_cursor == .null);
     }
@@ -379,13 +410,13 @@ fn validateFeaturesFixture(
         const session = try objectField(root, "session");
         const session_id = try integerField(session, "id");
         try std.testing.expect(session_id >= -1);
-        try std.testing.expect((try stringField(session, "state")).len > 0);
+        try std.testing.expect(isSessionState(try stringField(session, "state")));
         const locked = try stringField(session, "locked");
         try std.testing.expect(std.mem.eql(u8, locked, "locked") or
             std.mem.eql(u8, locked, "unlocked") or
             std.mem.eql(u8, locked, "unknown"));
         _ = try boolField(session, "interactive");
-        try std.testing.expect((try stringField(root, "integrity")).len > 0);
+        try std.testing.expect(isIntegrityLevel(try stringField(root, "integrity")));
         const monitors = try objectField(root, "monitors");
         const list = (try arrayField(monitors, "list")).array.items;
         try std.testing.expect(list.len <= 16);
@@ -410,18 +441,30 @@ fn validateFeaturesFixture(
     try validateStringItems(commands, null);
 
     const families = try objectField(root, "command_families");
+    const seen = try allocator.alloc(bool, commands.len);
+    defer allocator.free(seen);
+    @memset(seen, false);
     var family_it = families.object.iterator();
-    var seen_commands: usize = 0;
     while (family_it.next()) |entry| {
         if (entry.value_ptr.* != .array) return error.TestUnexpectedResult;
         const family_cmds = entry.value_ptr.array.items;
         for (family_cmds) |cmd| {
             if (cmd != .string) return error.TestUnexpectedResult;
-            try std.testing.expect(contains(commands, cmd.string));
-            seen_commands += 1;
+            var found = false;
+            for (commands, 0..) |listed, idx| {
+                if (listed == .string and std.mem.eql(u8, listed.string, cmd.string)) {
+                    try std.testing.expect(!seen[idx]);
+                    seen[idx] = true;
+                    found = true;
+                    break;
+                }
+            }
+            try std.testing.expect(found);
         }
     }
-    if (!legacy) try std.testing.expectEqual(commands.len, seen_commands);
+    if (!legacy) {
+        for (seen) |assigned| try std.testing.expect(assigned);
+    }
 
     const resources = try objectField(root, "resources");
     const schemas = (try arrayField(resources, "schemas")).array.items;
