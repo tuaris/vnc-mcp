@@ -1049,7 +1049,9 @@ pub fn buildResourceTemplates(allocator: std.mem.Allocator) ![]u8 {
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows", "Window list", "Top-level window list from the WinMCP agent (desktop.windows.v1 or legacy v0).", "application/json");
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}", "Window detail", "Single window detail from a desktop.windows.v1 agent.", "application/json");
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}/screenshot", "Window screenshot", "Current bounds capture of one window (requires WinMCP window_capture).", "image/jpeg");
-    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/ui-tree", "UI tree", "UI Automation tree snapshot from the WinMCP agent.", "application/json");
+    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}/ui-tree", "Window UI tree", "Bounded ui.v1 accessibility tree page for one window.", "application/json");
+    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}/ui-tree/{node_id}", "Window UI subtree", "Bounded ui.v1 accessibility subtree rooted at one node id.", "application/json");
+    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/ui-tree", "UI tree", "UI Automation tree snapshot from the WinMCP agent (ui.v1 page on ui_snapshot_v1 agents, legacy snapshot otherwise).", "application/json");
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/clipboard", "Clipboard", "Current desktop clipboard text.", "text/plain");
     try out.append(allocator, ']');
     return out.toOwnedSlice(allocator);
@@ -1853,6 +1855,154 @@ fn windowScreenshotResource(
     return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta } };
 }
 
+fn includeHasToken(include: ?[]const u8, token: []const u8) bool {
+    const inc = include orelse return true;
+    var it = std.mem.splitScalar(u8, inc, ',');
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, token)) return true;
+    }
+    return false;
+}
+
+fn appendJsonField(allocator: std.mem.Allocator, out: *std.ArrayList(u8), first: *bool, key: []const u8) !void {
+    if (!first.*) try out.append(allocator, ',');
+    first.* = false;
+    try appendJsonString(allocator, out, key);
+    try out.append(allocator, ':');
+}
+
+fn serializeFilteredUiSnapshot(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    data_val: JsonValue,
+    include: ?[]const u8,
+) ![]u8 {
+    const inc_actions = includeHasToken(include, "actions");
+    const inc_states = includeHasToken(include, "states");
+    const inc_hints = includeHasToken(include, "hints");
+    const inc_provenance = includeHasToken(include, "provenance");
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '{');
+    var first = true;
+    var it = data_val.object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (std.mem.eql(u8, key, "endpoint")) continue;
+        try appendJsonField(allocator, &out, &first, key);
+        if (std.mem.eql(u8, key, "nodes") and include != null and entry.value_ptr.* == .array) {
+            try out.append(allocator, '[');
+            for (entry.value_ptr.array.items, 0..) |node, i| {
+                if (i > 0) try out.append(allocator, ',');
+                if (node != .object) {
+                    try appendJsonValueFormatted(allocator, &out, node);
+                    continue;
+                }
+                try out.append(allocator, '{');
+                var nfirst = true;
+                var nit = node.object.iterator();
+                while (nit.next()) |ne| {
+                    const nk = ne.key_ptr.*;
+                    if (std.mem.eql(u8, nk, "actions") and !inc_actions) continue;
+                    if (std.mem.eql(u8, nk, "states") and !inc_states) continue;
+                    if (std.mem.eql(u8, nk, "hints") and !inc_hints) continue;
+                    if (std.mem.eql(u8, nk, "provenance") and !inc_provenance) continue;
+                    try appendJsonField(allocator, &out, &nfirst, nk);
+                    try appendJsonValueFormatted(allocator, &out, ne.value_ptr.*);
+                }
+                try out.append(allocator, '}');
+            }
+            try out.append(allocator, ']');
+        } else {
+            try appendJsonValueFormatted(allocator, &out, entry.value_ptr.*);
+        }
+    }
+    if (!first) try out.append(allocator, ',');
+    try appendJsonString(allocator, &out, "endpoint");
+    try out.append(allocator, ':');
+    try appendJsonString(allocator, &out, ep.id);
+    try out.append(allocator, '}');
+    return out.toOwnedSlice(allocator);
+}
+
+fn agentUiSnapshotResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    arguments: JsonValue,
+    window_id: ?[]const u8,
+    node_id: ?[]const u8,
+    query: QueryParams,
+    deadline: u64,
+) !ResourceContent {
+    if (!ep.winmcpEnabled()) return error.ResourceUnavailable;
+    var params = std.ArrayList(u8){};
+    defer params.deinit(allocator);
+    var first = true;
+    if (window_id) |wid| {
+        try appendJsonField(allocator, &params, &first, "window_id");
+        try appendJsonString(allocator, &params, wid);
+    }
+    if (node_id) |nid| {
+        try appendJsonField(allocator, &params, &first, "node_id");
+        try appendJsonString(allocator, &params, nid);
+    }
+    if (query.depth) |depth| {
+        try appendJsonField(allocator, &params, &first, "depth");
+        const s = try std.fmt.allocPrint(allocator, "{d}", .{depth});
+        defer allocator.free(s);
+        try params.appendSlice(allocator, s);
+    } else if (query.cursor == null) {
+        try appendJsonField(allocator, &params, &first, "depth");
+        try params.appendSlice(allocator, "4");
+    }
+    if (query.limit) |limit| {
+        try appendJsonField(allocator, &params, &first, "limit");
+        const s = try std.fmt.allocPrint(allocator, "{d}", .{limit});
+        defer allocator.free(s);
+        try params.appendSlice(allocator, s);
+    } else if (query.cursor == null) {
+        try appendJsonField(allocator, &params, &first, "limit");
+        try params.appendSlice(allocator, "256");
+    }
+    if (query.cursor) |cursor| {
+        try appendJsonField(allocator, &params, &first, "cursor");
+        try appendJsonString(allocator, &params, cursor);
+    }
+
+    const timeout = helperTimeoutForDeadline(deadline) orelse return error.ResourceUnavailable;
+    const response = callHelperWithDeadline(allocator, arguments, "ui_snapshot", params.items, timeout, deadline) catch |err| {
+        if (err == error.AgentCommandUnsupported or err == error.AgentNativeUnsupported or err == error.AgentFeatureUnsupported) {
+            return error.ResourceUnsupported;
+        }
+        return error.ResourceUnavailable;
+    };
+    defer allocator.free(response);
+    var parsed = std.json.parseFromSlice(JsonValue, allocator, response, .{ .ignore_unknown_fields = true }) catch return error.ResourceUnavailable;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.ResourceUnavailable;
+    const root = parsed.value.object;
+    switch (helperClassifyParsedReply(root, "ui_snapshot")) {
+        .ok => {},
+        .rejected => {
+            const msg = getString(root, "message") orelse "";
+            if (std.mem.eql(u8, msg, "stale_revision")) return error.ResourceStaleRevision;
+            if (std.mem.eql(u8, msg, "node_not_found") or std.mem.eql(u8, msg, "window_not_found")) return error.ResourceNotFound;
+            if (std.mem.eql(u8, msg, "Invalid cursor")) return error.ResourceInvalidArgument;
+            return error.ResourceUnavailable;
+        },
+        .unknown_command => return error.ResourceUnsupported,
+        .invalid => return error.ResourceUnavailable,
+    }
+    const data_val = if (root.get("data")) |d| (if (d == .object) d else null) else null;
+    if (data_val == null) return error.ResourceUnavailable;
+    const schema = data_val.?.object.get("schema") orelse return error.ResourceUnavailable;
+    if (schema != .string or !std.mem.eql(u8, schema.string, "ui.v1")) return error.ResourceUnavailable;
+    const nodes = data_val.?.object.get("nodes") orelse return error.ResourceUnavailable;
+    if (nodes != .array) return error.ResourceUnavailable;
+    const body = try serializeFilteredUiSnapshot(allocator, ep, data_val.?, query.include);
+    return .{ .text = .{ .body = body, .mime_type = "application/json" } };
+}
+
 fn readDesktopResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, tail: []const u8) !ResourceContent {
     const deadline = nowNs() + resourceBudgetNs();
     const qmark = std.mem.indexOfScalar(u8, tail, '?');
@@ -1881,8 +2031,23 @@ fn readDesktopResource(allocator: std.mem.Allocator, ep: *const registry_mod.End
         return windowsResource(allocator, ep, arguments, deadline, null);
     }
     if (std.mem.startsWith(u8, path, "/windows/")) {
-        if (has_query) return error.ResourceInvalidArgument;
         const rest = path["/windows/".len..];
+        const ui_marker = "/ui-tree";
+        if (std.mem.indexOf(u8, rest, ui_marker)) |marker_pos| {
+            const raw_id = rest[0..marker_pos];
+            if (raw_id.len == 0 or std.mem.indexOfScalar(u8, raw_id, '/') != null) return error.ResourceNotFound;
+            const after = rest[marker_pos + ui_marker.len ..];
+            const window_id = percentDecodeEndpointId(allocator, raw_id) catch return error.ResourceNotFound;
+            defer allocator.free(window_id);
+            if (after.len == 0)
+                return agentUiSnapshotResource(allocator, ep, arguments, window_id, null, query, deadline);
+            if (after[0] != '/' or after.len == 1) return error.ResourceNotFound;
+            if (std.mem.indexOfScalar(u8, after[1..], '/') != null) return error.ResourceNotFound;
+            const node_id = percentDecodeEndpointId(allocator, after[1..]) catch return error.ResourceNotFound;
+            defer allocator.free(node_id);
+            return agentUiSnapshotResource(allocator, ep, arguments, window_id, node_id, query, deadline);
+        }
+        if (has_query) return error.ResourceInvalidArgument;
         const screenshot_suffix = "/screenshot";
         if (std.mem.endsWith(u8, rest, screenshot_suffix)) {
             const raw_id = rest[0 .. rest.len - screenshot_suffix.len];
@@ -1897,6 +2062,11 @@ fn readDesktopResource(allocator: std.mem.Allocator, ep: *const registry_mod.End
         return windowsResource(allocator, ep, arguments, deadline, window_id);
     }
     if (std.mem.eql(u8, path, "/ui-tree")) {
+        if (agentUiSnapshotResource(allocator, ep, arguments, null, null, query, deadline)) |res| {
+            return res;
+        } else |err| {
+            if (err != error.ResourceUnsupported) return err;
+        }
         if (query.limit != null or query.cursor != null or query.include != null) return error.ResourceUnsupported;
         const depth = query.depth orelse 3;
         if (depth < 1 or depth > 10) return error.ResourceUnsupported;
@@ -4185,6 +4355,11 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
                     } else if (std.mem.eql(u8, command, "ocr_region")) {
                         if (caps.supportsNative("ocr")) |supported| {
                             if (!supported) return error.AgentNativeUnsupported;
+                        }
+                    } else if (std.mem.eql(u8, command, "ui_snapshot")) {
+                        if (caps.protocol < 2) return error.AgentFeatureUnsupported;
+                        if (caps.supportsFeature("ui_snapshot_v1")) |supported| {
+                            if (!supported) return error.AgentFeatureUnsupported;
                         }
                     }
                 }
@@ -7379,6 +7554,7 @@ const TestAgent = struct {
     cursor_resp: ?[]const u8 = null,
     window_list_resp: ?[]const u8 = null,
     ui_tree_resp: ?[]const u8 = null,
+    ui_snapshot_resp: ?[]const u8 = null,
     scroll_resp: ?[]const u8 = null,
     scroll_responses: [12]?[]const u8 = .{ null, null, null, null, null, null, null, null, null, null, null, null },
     clipboard_responses: [10]?[]const u8 = .{ null, null, null, null, null, null, null, null, null, null },
@@ -7589,6 +7765,8 @@ const TestAgent = struct {
                     resp = self.window_list_resp orelse "{\"status\":\"ok\",\"data\":{\"windows\":[]}}\n";
                 } else if (hasCommand(req, "ui_tree")) {
                     resp = self.ui_tree_resp orelse "{\"status\":\"ok\",\"data\":{\"name\":\"Root\",\"controlType\":\"Window\",\"automationId\":\"\",\"className\":\"Notepad\",\"isEnabled\":true,\"x\":0,\"y\":0,\"w\":100,\"h\":100,\"children\":[]}}\n";
+                } else if (hasCommand(req, "ui_snapshot")) {
+                    resp = self.ui_snapshot_resp orelse "{\"status\":\"error\",\"message\":\"Unknown command: ui_snapshot\"}\n";
                 }
                 if (drop_reply) {
                     s.close();
@@ -12429,7 +12607,7 @@ test "resource list and templates follow endpoint protocols" {
     defer parsed_templates.deinit();
     try std.testing.expect(parsed_templates.value == .array);
     const templates = parsed_templates.value.array.items;
-    try std.testing.expectEqual(@as(usize, 9), templates.len);
+    try std.testing.expectEqual(@as(usize, 11), templates.len);
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/features"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/screenshot"));
@@ -12437,6 +12615,8 @@ test "resource list and templates follow endpoint protocols" {
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/windows"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/windows/{window_id}"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/windows/{window_id}/screenshot"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/windows/{window_id}/ui-tree"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/windows/{window_id}/ui-tree/{node_id}"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/ui-tree"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/clipboard"));
 }
@@ -14048,4 +14228,116 @@ test "desktop window screenshot resource requires window_capture" {
     try std.testing.expect(std.mem.indexOf(u8, req, "\"cursor\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, req, "\"cursor_highlight\":1") != null);
     try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/windows/w-0123456789abcdef/screenshot?x=1"));
+}
+
+test "desktop ui-tree resources use ui_snapshot v1 and filter include fields" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const snapshot_resp =
+        "{\"status\":\"ok\",\"data\":{\"schema\":\"ui.v1\"," ++
+        "\"window_id\":\"w-0123456789abcdef\",\"revision\":12," ++
+        "\"captured_at\":\"2026-12-26T12:00:00Z\",\"order\":\"preorder\"," ++
+        "\"root_id\":\"n-0123456789abcdef\",\"nodes\":[" ++
+        "{\"id\":\"n-0123456789abcdef\",\"parent_id\":null,\"role\":\"window\",\"name\":\"Root\"," ++
+        "\"bounds\":{\"x\":0,\"y\":0,\"w\":100,\"h\":100,\"coordinate_space\":\"framebuffer\"}," ++
+        "\"states\":[\"enabled\",\"visible\"],\"actions\":[{\"id\":\"close\",\"tool\":\"vnc_ui_click_element\",\"capability\":\"uia\",\"hints\":[]}]," ++
+        "\"hints\":[],\"provenance\":{\"control_type\":\"Window\",\"automation_id\":\"\",\"class_name\":\"Notepad\"}}," ++
+        "{\"id\":\"n-fedcba9876543210\",\"parent_id\":\"n-0123456789abcdef\",\"role\":\"button\",\"name\":\"OK\"," ++
+        "\"bounds\":{\"x\":1,\"y\":2,\"w\":3,\"h\":4,\"coordinate_space\":\"framebuffer\"}," ++
+        "\"states\":[\"enabled\",\"visible\"],\"actions\":[{\"id\":\"invoke\",\"tool\":\"vnc_ui_click_element\",\"capability\":\"uia\",\"hints\":[]}]," ++
+        "\"hints\":[\"sensitive\"],\"provenance\":{\"control_type\":\"Button\",\"automation_id\":\"ok\",\"class_name\":\"Button\"}}]," ++
+        "\"page\":{\"cursor\":null,\"next_cursor\":null,\"limit\":2,\"depth\":2,\"truncated\":false}," ++
+        "\"provenance\":{\"source\":\"winmcp.uia\",\"source_version\":\"1\",\"agent_version\":\"0.10.0\"}}}\n";
+    const capabilities = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"ui_snapshot\"",
+        .native = "",
+        .features = "\"command_families\",\"ui_snapshot_v1\"",
+        .families = "\"capability\":[\"capabilities\"],\"uia\":[\"ui_snapshot\"]",
+    });
+    defer allocator.free(capabilities);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = capabilities,
+        .ui_snapshot_resp = snapshot_resp,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const root_res = try readResource(arena.allocator(), "desktop://agent/ui-tree?limit=2&depth=2&include=states");
+    const root_text = switch (root_res) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const root_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), root_text.body, .{});
+    defer root_parsed.deinit();
+    try std.testing.expectEqualStrings("agent", root_parsed.value.object.get("endpoint").?.string);
+    try std.testing.expectEqualStrings("ui.v1", root_parsed.value.object.get("schema").?.string);
+    const root_nodes = root_parsed.value.object.get("nodes").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), root_nodes.len);
+    try std.testing.expect(root_nodes[0].object.get("states") != null);
+    try std.testing.expect(root_nodes[0].object.get("actions") == null);
+    try std.testing.expect(root_nodes[0].object.get("hints") == null);
+    try std.testing.expect(root_nodes[0].object.get("provenance") == null);
+    const root_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, root_req, "\"command\":\"ui_snapshot\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, root_req, "\"depth\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, root_req, "\"limit\":2") != null);
+
+    const win_res = try readResource(arena.allocator(), "desktop://agent/windows/w-0123456789abcdef/ui-tree?include=states,actions");
+    const win_text = switch (win_res) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const win_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), win_text.body, .{});
+    defer win_parsed.deinit();
+    const win_node0 = win_parsed.value.object.get("nodes").?.array.items[0].object;
+    try std.testing.expect(win_node0.get("states") != null);
+    try std.testing.expect(win_node0.get("actions") != null);
+    try std.testing.expect(win_node0.get("hints") == null);
+    try std.testing.expect(win_node0.get("provenance") == null);
+    const win_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, win_req, "\"window_id\":\"w-0123456789abcdef\"") != null);
+
+    const node_res = try readResource(arena.allocator(), "desktop://agent/windows/w-0123456789abcdef/ui-tree/n-fedcba9876543210?include=states,actions,hints,provenance");
+    const node_text = switch (node_res) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const node_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), node_text.body, .{});
+    defer node_parsed.deinit();
+    const node1 = node_parsed.value.object.get("nodes").?.array.items[1].object;
+    try std.testing.expect(node1.get("states") != null);
+    try std.testing.expect(node1.get("actions") != null);
+    try std.testing.expect(node1.get("hints") != null);
+    try std.testing.expect(node1.get("provenance") != null);
+    const node_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, node_req, "\"node_id\":\"n-fedcba9876543210\"") != null);
+
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/windows/w-0123456789abcdef/ui-tree/"));
+    try std.testing.expectError(error.ResourceInvalidArgument, readResource(arena.allocator(), "desktop://agent/windows/w-0123456789abcdef/ui-tree?include=bogus"));
 }
