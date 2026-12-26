@@ -8,6 +8,7 @@ Built in **Zig**. The MCP server runs on FreeBSD or Linux and communicates with 
 
 - **43 MCP tools**: screen capture, mouse/keyboard input, clipboard, file transfer, UI automation, window management, process/service management, registry, command execution, persistent PowerShell sessions, and four browser tools (Marionette actions/eval and devtools control/eval)
 - **Read-only browser MCP resources**: session state, viewport and element PNG screenshots, element handles/text, devtools state/tabs, captured console and network data, request detail, and live DOM queries under `desktop://{endpoint}/browser/...`
+- **MCP 2026-07-28 discovery and resource subscriptions**: stateless per-request `_meta` validation, `server/discover`, `subscriptions/listen` acknowledgements, coalesced dirty-URI invalidation notifications from WinMCP protocol 2 events, bounded output queue for slow consumers, and legacy handshake compatibility
 - **Coordinate calibration** — `vnc_calibrate` measures how your IDE displays screenshots (scaled/cropped) once, saves the transform per (client, endpoint, resolution), and `coordinate_space="calibrated"` then lets you read click coordinates straight off returned images
 - **Visual click confirmation** — clicks return a confirmation screenshot when capture succeeds; WinMCP agent clicks request a yellow marker ring at the click point, while RFB-only endpoints return the cursor highlight ring when available
 - **Cursor visibility** — screenshots default to a high-contrast cyan locator ring/ticks beneath the cursor plus position, hotspot, shape class and size metadata when the source provides it (WinMCP `cursor_highlight` or RFB cursor pseudo-encoding/pointer estimate); disable with `cursor_highlight=false`
@@ -178,7 +179,7 @@ endpoints: agent-only templates are omitted when no endpoint enables WinMCP, and
 templates are omitted when no endpoint enables VNC or WinMCP. Each desktop resource read
 shares a 10-second deadline across helper/screenshot steps; browser resources use a per-read
 deadline of `timeout_ms + 10 s` (capped at 60 s), with `timeout_ms` accepted in 1000-50000 ms and
-backend defaults of 30 s for Marionette and 15 s for devtools. Subscriptions are not advertised.
+backend defaults of 30 s for Marionette and 15 s for devtools.
 Browser resources are listed only for WinMCP-configured endpoints and require the matching
 advertised WinMCP command (`browser_*` or `rdp_*`); missing commands return Resource unavailable
 with the capability-gating message, and VNC-only endpoints return Resource unsupported. JSON
@@ -207,6 +208,45 @@ Only when no observation is known does the read wait up to the shared deadline f
 complete clipboard frame; no observation or a transport/framing failure returns
 `Resource unavailable`. RFB framing errors (unknown message type or unsupported rectangle
 encoding) retire the pooled stream instead of returning it to the pool.
+
+### MCP 2026-07-28 resource subscriptions
+
+The server supports both the legacy `initialize` handshake and the stateless MCP 2026-07-28 era.
+Requests carrying `_meta["io.modelcontextprotocol/protocolVersion"]` are validated per request
+(protocol version `2026-07-28`, required `clientCapabilities`, optional `clientInfo`);
+unsupported versions return JSON-RPC `-32022` with `supported`/`requested` data, and removed
+methods (`initialize`, `ping`, `logging/setLevel`, `resources/subscribe`,
+`resources/unsubscribe`) return `-32601`. Stateless results include `resultType: "complete"` and
+`_meta["io.modelcontextprotocol/serverInfo"]`, while list/read/discover results also include
+`ttlMs: 0` and `cacheScope: "private"`.
+
+`server/discover` is implemented for stateless clients and reports supported versions,
+capabilities (including `resources.subscribe` when a WinMCP endpoint is configured), instructions
+and server identity. `subscriptions/listen` opens a long-lived stdio notification stream:
+the server sends `notifications/subscriptions/acknowledged` first (carrying
+`io.modelcontextprotocol/subscriptionId` equal to the listen request id and the honored filter
+subset), forwards coalesced `notifications/resources/updated` invalidations (with the same
+subscription id) for accepted URIs, ends a client-cancelled stream on
+`notifications/cancelled` without a response, and on server shutdown sends the graceful
+`resultType: "complete"` completion result followed by a `notifications/cancelled` notification
+on stdio. Legacy handshake clients keep `initialize` with `resources.subscribe: false` and no
+subscription notifications.
+
+Supported subscription targets are `desktop://{endpoint}/features`, `/windows`,
+`/windows/{window_id}`, `/windows/{window_id}/ui-tree` (including node subtrees), `/ui-tree`,
+`/clipboard`, `/screenshot`, `/monitor/{n}/screenshot`, `/windows/{window_id}/screenshot` and the
+`vnc://screenshot` aliases. Unsupported, malformed, VNC-only or capability-unsupported URIs are
+omitted from the acknowledgement filter instead of failing the whole stream; at most 64 URIs per
+subscription and 32 active subscriptions are accepted. Each accepted endpoint is probed for
+WinMCP protocol 2 notifications support and the agent receives a connection-scoped
+`subscribe_events` / `unsubscribe_events` update for the union of active resource event kinds.
+Dirty URIs are deduplicated per subscription, coalesced with a 100 ms minimum interval and bounded
+per subscription; helper event lines are routed off the helper reader thread into a bounded output
+queue so a slow stdout consumer does not block tool dispatch or helper I/O. Losing a helper
+stream invalidates all subscribed URIs for that endpoint (`stale` invalidation), and a new
+`subscriptions/listen` re-probes and re-subscribes. Coalesced notifications are invalidation
+signals only; they never carry screenshot frames. A single coalesced update is sent for each
+dirty URI even if the agent emitted many events inside the window.
 
 ## Architecture
 

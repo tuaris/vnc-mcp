@@ -1,10 +1,28 @@
 const std = @import("std");
 const monotonic = @import("../monotonic.zig");
 const tools_mod = @import("tools.zig");
+const helper_mod = @import("../helper.zig");
+const subscriptions_mod = @import("../subscriptions.zig");
 const cal = @import("../calibration.zig");
 const registry_mod = @import("../registry.zig");
 
 const log = std.log.scoped(.mcp);
+
+pub const server_name = "vnc-mcp-server";
+pub const server_version = "0.16.0";
+pub const stateless_protocol_version = "2026-07-28";
+const subscription_setup_budget_ns: u64 = 10 * std.time.ns_per_s;
+const notification_queue_cap: usize = 64;
+const max_input_line_bytes: usize = 64 * 1024 * 1024;
+
+const result_type_prefix = "\"resultType\":\"complete\",";
+const result_meta_suffix = ",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"vnc-mcp-server\",\"version\":\"0.16.0\"}}";
+const cache_result_suffix = ",\"ttlMs\":0,\"cacheScope\":\"private\"";
+
+const OutLine = struct { data: []u8, is_notification: bool };
+const out_max_items: usize = 1024;
+const out_max_bytes: usize = 64 * 1024 * 1024;
+const out_max_notifications: usize = 128;
 
 pub const JsonValue = std.json.Value;
 
@@ -87,6 +105,26 @@ pub const McpServer = struct {
     /// Test-only override for the per-call deadline in nanoseconds.
     tool_deadline_override_ns: ?u64 = null,
 
+    /// True while handling a stateless 2026-07-28 request; result shapes add
+    /// `resultType` and `io.modelcontextprotocol/serverInfo` in that era.
+    stateless: bool = false,
+    wake_read_fd: ?std.posix.fd_t = null,
+    wake_write_fd: ?std.posix.fd_t = null,
+    subs_mutex: std.Thread.Mutex = .{},
+    subscriptions: subscriptions_mod.State,
+    /// Desired agent event mask last synced to each endpoint's helper stream.
+    agent_event_masks: std.StringHashMap(u8),
+
+    out_mutex: std.Thread.Mutex = .{},
+    out_cond: std.Thread.Condition = .{},
+    out_queue: std.ArrayList(OutLine) = .empty,
+    out_head: usize = 0,
+    out_bytes: usize = 0,
+    out_notification_count: usize = 0,
+    out_stop: bool = false,
+    out_error: bool = false,
+    out_thread: ?std.Thread = null,
+
     pub fn init(
         allocator: std.mem.Allocator,
         stdin: std.fs.File,
@@ -98,103 +136,513 @@ pub const McpServer = struct {
             .stdin = stdin,
             .stdout = stdout,
             .tool_handler = tool_handler,
+            .subscriptions = subscriptions_mod.State.init(allocator),
+            .agent_event_masks = std.StringHashMap(u8).init(allocator),
         };
     }
 
+    pub fn deinit(self: *McpServer) void {
+        self.stopOutputWriter();
+        self.closeWakePipe();
+        self.subscriptions.deinit();
+        var it = self.agent_event_masks.iterator();
+        while (it.next()) |entry| self.allocator.free(entry.key_ptr.*);
+        self.agent_event_masks.deinit();
+        self.agent_event_masks = std.StringHashMap(u8).init(self.allocator);
+        self.subscriptions = subscriptions_mod.State.init(self.allocator);
+    }
+
+    fn outputFailed(self: *McpServer) bool {
+        self.out_mutex.lock();
+        const failed = self.out_error;
+        self.out_mutex.unlock();
+        return failed;
+    }
+
+    fn outputWriterMain(self: *McpServer) void {
+        while (true) {
+            self.out_mutex.lock();
+            while (self.out_head >= self.out_queue.items.len and !self.out_stop) {
+                self.out_cond.wait(&self.out_mutex);
+            }
+            if (self.out_head >= self.out_queue.items.len and self.out_stop) {
+                self.out_mutex.unlock();
+                break;
+            }
+            const item = self.out_queue.items[self.out_head];
+            self.out_head += 1;
+            self.out_bytes -= item.data.len;
+            if (item.is_notification and self.out_notification_count > 0)
+                self.out_notification_count -= 1;
+            if (self.out_head >= 256 and
+                self.out_head * 2 >= self.out_queue.items.len)
+            {
+                const remaining = self.out_queue.items.len - self.out_head;
+                if (remaining > 0) {
+                    std.mem.copyForwards(
+                        OutLine,
+                        self.out_queue.items[0..remaining],
+                        self.out_queue.items[self.out_head..],
+                    );
+                }
+                self.out_queue.items.len = remaining;
+                self.out_head = 0;
+            }
+            self.out_cond.broadcast();
+            self.out_mutex.unlock();
+
+            const line = item.data;
+            var ok = true;
+            self.stdout.writeAll(line) catch {
+                ok = false;
+            };
+            if (ok) {
+                self.stdout.writeAll("\n") catch {
+                    ok = false;
+                };
+            }
+            self.allocator.free(line);
+
+            self.out_mutex.lock();
+            if (!ok) self.out_error = true;
+            self.out_cond.broadcast();
+            self.out_mutex.unlock();
+            if (!ok) {
+                self.wake();
+                break;
+            }
+        }
+    }
+
+    fn startOutputWriter(self: *McpServer) !void {
+        if (self.out_thread != null) return;
+        self.out_mutex.lock();
+        self.out_head = 0;
+        self.out_bytes = 0;
+        self.out_notification_count = 0;
+        self.out_stop = false;
+        self.out_error = false;
+        self.out_mutex.unlock();
+        self.out_thread = try std.Thread.spawn(.{}, outputWriterMain, .{self});
+    }
+
+    fn stopOutputWriter(self: *McpServer) void {
+        const thread = self.out_thread orelse return;
+        self.out_mutex.lock();
+        self.out_stop = true;
+        self.out_cond.broadcast();
+        self.out_mutex.unlock();
+        thread.join();
+        self.out_thread = null;
+        self.out_mutex.lock();
+        var i = self.out_head;
+        while (i < self.out_queue.items.len) : (i += 1) {
+            self.allocator.free(self.out_queue.items[i].data);
+        }
+        self.out_queue.clearRetainingCapacity();
+        self.out_head = 0;
+        self.out_bytes = 0;
+        self.out_notification_count = 0;
+        self.out_stop = false;
+        self.out_mutex.unlock();
+    }
+
+    fn enqueueOutput(self: *McpServer, line: []const u8, is_notification: bool, wait_if_full: bool) !void {
+        if (self.out_thread == null) {
+            self.stdout.writeAll(line) catch return error.BrokenPipe;
+            self.stdout.writeAll("\n") catch return error.BrokenPipe;
+            return;
+        }
+        self.out_mutex.lock();
+        while (!self.out_error) {
+            const count = self.out_queue.items.len - self.out_head;
+            const over_items = count >= out_max_items;
+            const over_bytes = self.out_bytes + line.len > out_max_bytes;
+            const over_notifications = is_notification and
+                self.out_notification_count >= out_max_notifications;
+            if (!over_items and !over_bytes and !over_notifications) break;
+            if (!wait_if_full) {
+                self.out_mutex.unlock();
+                return error.OutputBusy;
+            }
+            self.out_cond.wait(&self.out_mutex);
+        }
+        if (self.out_error) {
+            self.out_mutex.unlock();
+            return error.BrokenPipe;
+        }
+        const data = self.allocator.dupe(u8, line) catch |err| {
+            self.out_mutex.unlock();
+            return err;
+        };
+        self.out_queue.append(self.allocator, .{
+            .data = data,
+            .is_notification = is_notification,
+        }) catch |err| {
+            self.out_mutex.unlock();
+            self.allocator.free(data);
+            return err;
+        };
+        self.out_bytes += data.len;
+        if (is_notification) self.out_notification_count += 1;
+        self.out_cond.signal();
+        self.out_mutex.unlock();
+    }
+
+    fn resultTypePrefix(self: *McpServer) []const u8 {
+        return if (self.stateless) result_type_prefix else "";
+    }
+
+    fn resultMetaSuffix(self: *McpServer) []const u8 {
+        return if (self.stateless) result_meta_suffix else "";
+    }
+
+    fn resultCacheSuffix(self: *McpServer) []const u8 {
+        return if (self.stateless) cache_result_suffix else "";
+    }
+
+    fn ensureWakePipe(self: *McpServer) !void {
+        if (self.wake_read_fd != null) return;
+        const fds = try std.posix.pipe();
+        errdefer {
+            std.posix.close(fds[0]);
+            std.posix.close(fds[1]);
+        }
+        const nb: u32 = @bitCast(std.posix.O{ .NONBLOCK = true });
+        for (fds) |fd| {
+            const flags = try std.posix.fcntl(fd, std.posix.F.GETFL, 0);
+            _ = try std.posix.fcntl(fd, std.posix.F.SETFL, flags | nb);
+        }
+        self.wake_read_fd = fds[0];
+        self.wake_write_fd = fds[1];
+    }
+
+    fn closeWakePipe(self: *McpServer) void {
+        if (self.wake_read_fd) |fd| std.posix.close(fd);
+        if (self.wake_write_fd) |fd| std.posix.close(fd);
+        self.wake_read_fd = null;
+        self.wake_write_fd = null;
+    }
+
+    fn wake(self: *McpServer) void {
+        const fd = self.wake_write_fd orelse return;
+        const byte = [_]u8{1};
+        _ = std.posix.write(fd, &byte) catch {};
+    }
+
+    fn drainWake(self: *McpServer) void {
+        const fd = self.wake_read_fd orelse return;
+        var buf: [128]u8 = undefined;
+        while (true) {
+            const n = std.posix.read(fd, &buf) catch |err| switch (err) {
+                error.WouldBlock => break,
+                else => break,
+            };
+            if (n == 0) break;
+        }
+    }
+
+    fn waitWake(self: *McpServer, timeout_ns: ?u64) bool {
+        const wake_fd = self.wake_read_fd orelse return false;
+        const kq = std.posix.kqueue() catch return false;
+        defer std.posix.close(kq);
+        const change = [_]std.posix.Kevent{.{
+            .ident = @intCast(wake_fd),
+            .filter = std.c.EVFILT.READ,
+            .flags = std.c.EV.ADD,
+            .fflags = 0,
+            .data = 0,
+            .udata = 0,
+        }};
+        var events: [1]std.posix.Kevent = undefined;
+        var ts: std.posix.timespec = undefined;
+        var timeout_ptr: ?*const std.posix.timespec = null;
+        if (timeout_ns) |ns| {
+            const secs = ns / std.time.ns_per_s;
+            ts = .{
+                .sec = @intCast(secs),
+                .nsec = @intCast(ns - secs * std.time.ns_per_s),
+            };
+            timeout_ptr = &ts;
+        }
+        const n = std.posix.kevent(kq, &change, &events, timeout_ptr) catch return false;
+        return n > 0;
+    }
+
+    fn nextNotificationDeadlineNs(self: *McpServer) ?u64 {
+        self.subs_mutex.lock();
+        const due_ms = self.subscriptions.nextDueMs();
+        self.subs_mutex.unlock();
+        const ms = due_ms orelse return null;
+        return ms * std.time.ns_per_ms;
+    }
+
+    fn emitNotification(ctx: ?*anyopaque, id_json: []const u8, uri: []const u8) bool {
+        const self: *McpServer = @ptrCast(@alignCast(ctx.?));
+        const escaped_uri = jsonEscape(self.allocator, uri) catch return false;
+        defer self.allocator.free(escaped_uri);
+        const line = std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{{\"_meta\":{{\"io.modelcontextprotocol/subscriptionId\":{s}}},\"uri\":\"{s}\"}}}}", .{ id_json, escaped_uri }) catch return false;
+        defer self.allocator.free(line);
+        self.enqueueOutput(line, true, false) catch return false;
+        return true;
+    }
+
+    fn processDueNotifications(self: *McpServer) !void {
+        const now_ms: u64 = @intCast(nowNs() / std.time.ns_per_ms);
+        self.subs_mutex.lock();
+        const ok = self.subscriptions.drainDue(now_ms, self, emitNotification);
+        self.subs_mutex.unlock();
+        if (!ok and self.outputFailed()) return error.BrokenPipe;
+    }
+
+    const WaitResult = struct { stdin_ready: bool = false, wake_ready: bool = false };
+    fn waitReadable(self: *McpServer, timeout_ns: ?u64) WaitResult {
+        var result = WaitResult{};
+        const wake_fd = self.wake_read_fd orelse return result;
+        const stdin_fd = self.stdin.handle;
+        const kq = std.posix.kqueue() catch return result;
+        defer std.posix.close(kq);
+        var changes = [_]std.posix.Kevent{
+            .{
+                .ident = @intCast(stdin_fd),
+                .filter = std.c.EVFILT.READ,
+                .flags = std.c.EV.ADD,
+                .fflags = 0,
+                .data = 0,
+                .udata = 0,
+            },
+            .{
+                .ident = @intCast(wake_fd),
+                .filter = std.c.EVFILT.READ,
+                .flags = std.c.EV.ADD,
+                .fflags = 0,
+                .data = 0,
+                .udata = 1,
+            },
+        };
+        var events: [2]std.posix.Kevent = undefined;
+        var ts: std.posix.timespec = undefined;
+        var timeout_ptr: ?*const std.posix.timespec = null;
+        if (timeout_ns) |ns| {
+            const secs = ns / std.time.ns_per_s;
+            ts = .{
+                .sec = @intCast(secs),
+                .nsec = @intCast(ns - secs * std.time.ns_per_s),
+            };
+            timeout_ptr = &ts;
+        }
+        const n = std.posix.kevent(kq, &changes, &events, timeout_ptr) catch return result;
+        for (events[0..n]) |ev| {
+            if (ev.udata == 0) result.stdin_ready = true;
+            if (ev.udata == 1) result.wake_ready = true;
+        }
+        return result;
+    }
+
+    fn extractLine(allocator: std.mem.Allocator, leftover: *std.ArrayList(u8)) !?[]u8 {
+        const pos = std.mem.indexOfScalar(u8, leftover.items, '\n') orelse return null;
+        var line = leftover.items[0..pos];
+        if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+        const owned = try allocator.dupe(u8, line);
+        const rest = leftover.items.len - (pos + 1);
+        if (rest > 0) std.mem.copyForwards(u8, leftover.items[0..rest], leftover.items[pos + 1 ..]);
+        leftover.items.len = rest;
+        return owned;
+    }
+
+    fn serverHelperEvent(ctx: ?*anyopaque, endpoint_id: []const u8, line: []const u8) void {
+        const self: *McpServer = @ptrCast(@alignCast(ctx.?));
+        self.onHelperEvent(endpoint_id, line);
+    }
+
+    fn serverHelperDisconnect(ctx: ?*anyopaque, endpoint_id: []const u8) void {
+        const self: *McpServer = @ptrCast(@alignCast(ctx.?));
+        self.onHelperDisconnect(endpoint_id);
+    }
+
+    fn onHelperEvent(self: *McpServer, endpoint_id: []const u8, line: []const u8) void {
+        if (line.len > 64 * 1024) return;
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const parsed = std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), line, .{
+            .ignore_unknown_fields = true,
+        }) catch return;
+        if (parsed != .object) return;
+        const root = parsed.object;
+        const schema_val = root.get("schema") orelse return;
+        if (schema_val != .string or !std.mem.eql(u8, schema_val.string, "desktop.event.v1")) return;
+        const event_val = root.get("event") orelse return;
+        if (event_val != .string) return;
+        const event_kind = subscriptions_mod.eventKindFromName(event_val.string) orelse return;
+        var window_id: ?[]const u8 = null;
+        if (event_kind == .ui_changed) {
+            if (root.get("data")) |data| {
+                if (data == .object) {
+                    if (data.object.get("window_id")) |wid| {
+                        if (wid == .string and wid.string.len > 0 and wid.string.len <= 64)
+                            window_id = wid.string;
+                    }
+                }
+            }
+        }
+        const now_ms: u64 = @intCast(nowNs() / std.time.ns_per_ms);
+        self.subs_mutex.lock();
+        const changed = self.subscriptions.markEvent(endpoint_id, event_kind, window_id, now_ms);
+        self.subs_mutex.unlock();
+        if (changed) self.wake();
+    }
+
+    fn onHelperDisconnect(self: *McpServer, endpoint_id: []const u8) void {
+        const now_ms: u64 = @intCast(nowNs() / std.time.ns_per_ms);
+        self.subs_mutex.lock();
+        const changed = self.subscriptions.markEndpointStale(endpoint_id, now_ms);
+        self.subs_mutex.unlock();
+        if (changed) {
+            log.warn("helper event stream dropped for {s}; marking subscriptions stale", .{endpoint_id});
+            self.wake();
+        }
+    }
+
+    fn registerHelperEvents(self: *McpServer) void {
+        helper_mod.setEventCallback(.{
+            .ctx = self,
+            .on_event = serverHelperEvent,
+            .on_disconnect = serverHelperDisconnect,
+        });
+    }
+
     pub fn run(self: *McpServer) !void {
-        var line_buf = std.ArrayList(u8){};
-        defer line_buf.deinit(self.allocator);
+        try self.ensureWakePipe();
+        try self.startOutputWriter();
+        defer self.stopOutputWriter();
+        self.registerHelperEvents();
+        defer helper_mod.setEventCallback(null);
 
-        // Leftover data from previous reads that came after a newline
-        var leftover = std.ArrayList(u8){};
+        var leftover: std.ArrayList(u8) = .empty;
         defer leftover.deinit(self.allocator);
-
         var read_buf: [8192]u8 = undefined;
+        var stdin_open = true;
+        // kqueue on pipes/sockets reports EOF reliably; regular files and
+        // character devices such as /dev/null are read directly so EOF is
+        // observed without waiting on an unsupported knote.
+        const stdin_direct_read = blk: {
+            const st = std.posix.fstat(self.stdin.handle) catch break :blk false;
+            break :blk !(std.posix.S.ISFIFO(st.mode) or
+                std.posix.S.ISSOCK(st.mode));
+        };
 
         while (true) {
-            line_buf.clearRetainingCapacity();
-
-            // First, try to extract a complete line from leftover
-            var got_line = false;
-            if (leftover.items.len > 0) {
-                for (leftover.items, 0..) |ch, i| {
-                    if (ch == '\n') {
-                        line_buf.appendSlice(self.allocator, leftover.items[0..i]) catch return;
-                        // Shift remaining leftover
-                        const rest_start = i + 1;
-                        const rest_len = leftover.items.len - rest_start;
-                        if (rest_len > 0) {
-                            std.mem.copyForwards(u8, leftover.items[0..rest_len], leftover.items[rest_start..]);
-                        }
-                        leftover.items = leftover.items[0..rest_len];
-                        got_line = true;
-                        break;
+            if (self.outputFailed()) break;
+            try self.processDueNotifications();
+            if (try extractLine(self.allocator, &leftover)) |line| {
+                defer self.allocator.free(line);
+                self.processLine(line) catch |err| {
+                    if (err == error.BrokenPipe) break;
+                    log.err("request handling error: {}", .{err});
+                };
+                continue;
+            }
+            if (leftover.items.len > max_input_line_bytes) {
+                log.err("input line exceeds {d} bytes; dropping buffer", .{max_input_line_bytes});
+                leftover.clearRetainingCapacity();
+            }
+            if (!stdin_open) break;
+            if (stdin_direct_read) {
+                if (self.stdin.read(&read_buf)) |n| {
+                    if (n == 0) {
+                        stdin_open = false;
+                    } else {
+                        try leftover.appendSlice(self.allocator, read_buf[0..n]);
                     }
+                } else |_| {
+                    stdin_open = false;
                 }
-                if (!got_line) {
-                    // No newline in leftover — move it all to line_buf as partial
-                    line_buf.appendSlice(self.allocator, leftover.items) catch return;
-                    leftover.items = leftover.items[0..0];
+                continue;
+            }
+            var timeout_ns: ?u64 = null;
+            if (self.nextNotificationDeadlineNs()) |due_ns| {
+                const now = nowNs();
+                timeout_ns = if (due_ns > now) due_ns - now else 1;
+            }
+            const ready = self.waitReadable(timeout_ns);
+            if (ready.wake_ready) self.drainWake();
+            if (ready.stdin_ready) {
+                if (self.stdin.read(&read_buf)) |n| {
+                    if (n == 0) {
+                        stdin_open = false;
+                    } else {
+                        try leftover.appendSlice(self.allocator, read_buf[0..n]);
+                    }
+                } else |err| {
+                    if (err != error.WouldBlock) stdin_open = false;
                 }
             }
+        }
+        self.gracefulCloseSubscriptions();
+    }
 
-            // If we didn't get a complete line from leftover, read from stdin
-            if (!got_line) {
-                while (true) {
-                    const n = self.stdin.read(&read_buf) catch return;
-                    if (n == 0) return; // EOF
+    fn processLine(self: *McpServer, line: []const u8) !void {
+        if (line.len == 0) return;
+        const parsed = std.json.parseFromSlice(JsonValue, self.allocator, line, .{
+            .ignore_unknown_fields = true,
+        }) catch |err| {
+            log.err("JSON parse error: {}", .{err});
+            try self.sendError(null, -32700, "Parse error");
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            try self.sendError(null, -32600, "Invalid Request");
+            return;
+        }
+        const obj = parsed.value.object;
+        const method_val = obj.get("method") orelse {
+            try self.sendError(null, -32600, "Missing method");
+            return;
+        };
+        if (method_val != .string) {
+            try self.sendError(null, -32600, "Method must be a string");
+            return;
+        }
+        const method = method_val.string;
+        const id = obj.get("id");
+        const params = obj.get("params");
 
-                    var found_newline = false;
-                    for (read_buf[0..n], 0..) |ch, i| {
-                        if (ch == '\n') {
-                            line_buf.appendSlice(self.allocator, read_buf[0..i]) catch return;
-                            // Save remaining data as leftover
-                            if (i + 1 < n) {
-                                leftover.appendSlice(self.allocator, read_buf[i + 1 .. n]) catch return;
-                            }
-                            found_newline = true;
-                            break;
-                        }
-                    }
-                    if (found_newline) break;
-                    line_buf.appendSlice(self.allocator, read_buf[0..n]) catch return;
+        self.stateless = false;
+        defer self.stateless = false;
+
+        var meta_present = false;
+        if (params) |p| {
+            if (p == .object) {
+                if (p.object.get("_meta")) |meta| {
+                    if (meta == .object and
+                        meta.object.get("io.modelcontextprotocol/protocolVersion") != null)
+                        meta_present = true;
                 }
             }
+        }
+        if (meta_present) {
+            if (!try self.validateStatelessRequest(id, params.?)) return;
+            self.stateless = true;
+        }
 
-            const line = line_buf.items;
-            if (line.len == 0) continue;
-
-            // Parse JSON-RPC request
-            const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, line, .{
-                .ignore_unknown_fields = true,
-            }) catch |err| {
-                log.err("JSON parse error: {}", .{err});
-                try self.sendError(null, -32700, "Parse error");
-                continue;
-            };
-            defer parsed.deinit();
-
-            const obj = parsed.value.object;
-
-            const method = if (obj.get("method")) |m| m.string else {
-                try self.sendError(null, -32600, "Missing method");
-                continue;
-            };
-
-            const id = obj.get("id");
-            const params = obj.get("params");
-
-            // Route method
-            if (std.mem.eql(u8, method, "initialize")) {
-                try self.handleInitialize(id, params);
-            } else if (std.mem.eql(u8, method, "initialized")) {
-                self.initialized = true;
-                // Notification — no response needed
-            } else if (std.mem.eql(u8, method, "ping")) {
-                try self.sendResult(id, .{ .object = blk: {
-                    const m = std.json.ObjectMap.init(self.allocator);
-                    break :blk m;
-                } });
+        if (self.stateless) {
+            if (std.mem.eql(u8, method, "initialize") or
+                std.mem.eql(u8, method, "ping") or
+                std.mem.eql(u8, method, "logging/setLevel") or
+                std.mem.eql(u8, method, "resources/subscribe") or
+                std.mem.eql(u8, method, "resources/unsubscribe"))
+            {
+                try self.sendError(id, -32601, "Method not found");
+                return;
+            }
+            if (std.mem.eql(u8, method, "notifications/cancelled")) {
+                try self.handleCancelNotification(params);
+                return;
+            }
+            if (std.mem.eql(u8, method, "notifications/initialized")) return;
+            if (std.mem.eql(u8, method, "server/discover")) {
+                try self.handleDiscover(id);
             } else if (std.mem.eql(u8, method, "tools/list")) {
                 try self.handleToolsList(id);
             } else if (std.mem.eql(u8, method, "tools/call")) {
@@ -205,15 +653,476 @@ pub const McpServer = struct {
                 try self.handleResourcesTemplatesList(id);
             } else if (std.mem.eql(u8, method, "resources/read")) {
                 try self.handleResourcesRead(id, params);
-            } else if (std.mem.eql(u8, method, "notifications/cancelled")) {
-                // Ignore cancellation notifications
-            } else {
-                // Unknown method — check if it's a notification (no id)
-                if (id != null) {
-                    try self.sendError(id, -32601, "Method not found");
+            } else if (std.mem.eql(u8, method, "subscriptions/listen")) {
+                try self.handleSubscriptionsListen(id, params);
+            } else if (id != null) {
+                try self.sendError(id, -32601, "Method not found");
+            }
+            return;
+        }
+
+        if (std.mem.eql(u8, method, "server/discover") or
+            std.mem.eql(u8, method, "subscriptions/listen"))
+        {
+            if (id != null) try self.sendError(id, -32601, "Method not found");
+            return;
+        }
+        if (std.mem.eql(u8, method, "initialize")) {
+            try self.handleInitialize(id, params);
+        } else if (std.mem.eql(u8, method, "initialized")) {
+            self.initialized = true;
+        } else if (std.mem.eql(u8, method, "ping")) {
+            try self.sendResult(id, .{ .object = std.json.ObjectMap.init(self.allocator) });
+        } else if (std.mem.eql(u8, method, "tools/list")) {
+            try self.handleToolsList(id);
+        } else if (std.mem.eql(u8, method, "tools/call")) {
+            try self.handleToolsCall(id, params);
+        } else if (std.mem.eql(u8, method, "resources/list")) {
+            try self.handleResourcesList(id);
+        } else if (std.mem.eql(u8, method, "resources/templates/list")) {
+            try self.handleResourcesTemplatesList(id);
+        } else if (std.mem.eql(u8, method, "resources/read")) {
+            try self.handleResourcesRead(id, params);
+        } else if (std.mem.eql(u8, method, "notifications/cancelled")) {
+            try self.handleCancelNotification(params);
+        } else if (id != null) {
+            try self.sendError(id, -32601, "Method not found");
+        }
+    }
+
+    fn validateStatelessRequest(self: *McpServer, id: ?JsonValue, params: JsonValue) !bool {
+        if (params != .object) {
+            try self.sendError(id, -32602, "Invalid params");
+            return false;
+        }
+        const meta_val = params.object.get("_meta") orelse {
+            try self.sendError(id, -32602, "Invalid params: missing _meta");
+            return false;
+        };
+        if (meta_val != .object) {
+            try self.sendError(id, -32602, "Invalid params: _meta must be an object");
+            return false;
+        }
+        const meta = meta_val.object;
+        const pv_val = meta.get("io.modelcontextprotocol/protocolVersion") orelse {
+            try self.sendError(id, -32602, "Invalid params: missing _meta.io.modelcontextprotocol/protocolVersion");
+            return false;
+        };
+        if (pv_val != .string or pv_val.string.len == 0) {
+            try self.sendError(id, -32602, "Invalid params: _meta.io.modelcontextprotocol/protocolVersion must be a string");
+            return false;
+        }
+        if (!std.mem.eql(u8, pv_val.string, stateless_protocol_version)) {
+            const escaped = try jsonEscape(self.allocator, pv_val.string);
+            defer self.allocator.free(escaped);
+            const data = try std.fmt.allocPrint(self.allocator, "{{\"supported\":[\"{s}\"],\"requested\":\"{s}\"}}", .{ stateless_protocol_version, escaped });
+            defer self.allocator.free(data);
+            try self.sendErrorData(id, -32022, "Unsupported protocol version", data);
+            return false;
+        }
+        const cc_val = meta.get("io.modelcontextprotocol/clientCapabilities") orelse {
+            try self.sendError(id, -32602, "Invalid params: missing _meta.io.modelcontextprotocol/clientCapabilities");
+            return false;
+        };
+        if (cc_val != .object) {
+            try self.sendError(id, -32602, "Invalid params: _meta.io.modelcontextprotocol/clientCapabilities must be an object");
+            return false;
+        }
+        if (meta.get("io.modelcontextprotocol/clientInfo")) |ci| {
+            if (ci != .object) {
+                try self.sendError(id, -32602, "Invalid params: _meta.io.modelcontextprotocol/clientInfo must be an object");
+                return false;
+            }
+            const name_val = ci.object.get("name") orelse {
+                try self.sendError(id, -32602, "Invalid params: clientInfo.name is required");
+                return false;
+            };
+            const ver_val = ci.object.get("version") orelse {
+                try self.sendError(id, -32602, "Invalid params: clientInfo.version is required");
+                return false;
+            };
+            if (name_val != .string or name_val.string.len == 0 or
+                ver_val != .string or ver_val.string.len == 0)
+            {
+                try self.sendError(id, -32602, "Invalid params: clientInfo.name and version must be non-empty strings");
+                return false;
+            }
+            cal.setClientIdentity(name_val.string, ver_val.string);
+        }
+        return true;
+    }
+
+    fn handleDiscover(self: *McpServer, id: ?JsonValue) !void {
+        const id_str = try self.formatId(id);
+        defer self.allocator.free(id_str);
+        const escaped_instructions = try jsonEscape(self.allocator, self.instructionsText());
+        defer self.allocator.free(escaped_instructions);
+        const subscribe = tools_mod.anyWinMCPEndpointConfigured();
+        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"resultType\":\"complete\",\"supportedVersions\":[\"{s}\"],\"capabilities\":{{\"tools\":{{}},\"resources\":{{\"subscribe\":{s},\"listChanged\":false}}}},\"instructions\":\"{s}\",\"ttlMs\":0,\"cacheScope\":\"private\",\"_meta\":{{\"io.modelcontextprotocol/serverInfo\":{{\"name\":\"{s}\",\"version\":\"{s}\"}}}}}}}}", .{
+            id_str,
+            stateless_protocol_version,
+            if (subscribe) "true" else "false",
+            escaped_instructions,
+            server_name,
+            server_version,
+        });
+        defer self.allocator.free(response);
+        try self.writeLine(response);
+    }
+
+    fn setAgentEventMask(self: *McpServer, endpoint_id: []const u8, mask: u8) void {
+        if (mask == 0) {
+            if (self.agent_event_masks.fetchRemove(endpoint_id)) |kv| {
+                self.allocator.free(kv.key);
+            }
+            return;
+        }
+        if (self.agent_event_masks.getPtr(endpoint_id)) |ptr| {
+            ptr.* = mask;
+            return;
+        }
+        const key = self.allocator.dupe(u8, endpoint_id) catch return;
+        self.agent_event_masks.put(key, mask) catch {
+            self.allocator.free(key);
+        };
+    }
+
+    fn syncOneEndpointMask(self: *McpServer, endpoint_id: []const u8, mask: u8, deadline_ns: u64) bool {
+        const old = self.agent_event_masks.get(endpoint_id) orelse 0;
+        if (old == mask) return true;
+        tools_mod.syncEndpointEventSubscription(self.allocator, endpoint_id, mask, deadline_ns) catch |err| {
+            log.warn("failed to sync agent event subscription for {s} (mask {d}): {}", .{ endpoint_id, mask, err });
+            return false;
+        };
+        self.setAgentEventMask(endpoint_id, mask);
+        return true;
+    }
+
+    fn reconcileAgentSubscriptions(self: *McpServer, budget_ns: u64) void {
+        const deadline = nowNs() + budget_ns;
+        const Entry = struct { id: []u8, mask: u8 };
+        var entries: std.ArrayList(Entry) = .empty;
+        defer {
+            for (entries.items) |entry| self.allocator.free(entry.id);
+            entries.deinit(self.allocator);
+        }
+        self.subs_mutex.lock();
+        const ids = self.subscriptions.collectEndpointIds(self.allocator) catch {
+            self.subs_mutex.unlock();
+            return;
+        };
+        defer {
+            for (ids) |id| self.allocator.free(id);
+            self.allocator.free(ids);
+        }
+        for (ids) |id| {
+            const mask = self.subscriptions.endpointEventMask(id);
+            const copy = self.allocator.dupe(u8, id) catch continue;
+            entries.append(self.allocator, .{ .id = copy, .mask = mask }) catch {
+                self.allocator.free(copy);
+            };
+        }
+        self.subs_mutex.unlock();
+        for (entries.items) |entry| {
+            _ = self.syncOneEndpointMask(entry.id, entry.mask, deadline);
+        }
+        var stale: std.ArrayList([]u8) = .empty;
+        defer {
+            for (stale.items) |id| self.allocator.free(id);
+            stale.deinit(self.allocator);
+        }
+        var it = self.agent_event_masks.iterator();
+        while (it.next()) |map_entry| {
+            var present = false;
+            for (entries.items) |entry| {
+                if (std.mem.eql(u8, entry.id, map_entry.key_ptr.*)) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) {
+                const copy = self.allocator.dupe(u8, map_entry.key_ptr.*) catch continue;
+                stale.append(self.allocator, copy) catch self.allocator.free(copy);
+            }
+        }
+        for (stale.items) |id| {
+            _ = self.syncOneEndpointMask(id, 0, deadline);
+        }
+    }
+
+    fn handleCancelNotification(self: *McpServer, params: ?JsonValue) !void {
+        const p = params orelse return;
+        if (p != .object) return;
+        const req_id = p.object.get("requestId") orelse return;
+        const id_json = try self.formatId(req_id);
+        defer self.allocator.free(id_json);
+        var removed = false;
+        self.subs_mutex.lock();
+        removed = self.subscriptions.remove(id_json);
+        self.subs_mutex.unlock();
+        if (removed) self.reconcileAgentSubscriptions(subscription_setup_budget_ns);
+    }
+
+    fn handleSubscriptionsListen(self: *McpServer, id: ?JsonValue, params: ?JsonValue) !void {
+        if (id == null) {
+            try self.sendError(null, -32602, "subscriptions/listen requires an id");
+            return;
+        }
+        const p = params orelse {
+            try self.sendError(id, -32602, "Missing params");
+            return;
+        };
+        if (p != .object) {
+            try self.sendError(id, -32602, "Params must be an object");
+            return;
+        }
+        const filter_val = p.object.get("notifications") orelse {
+            try self.sendError(id, -32602, "Missing notifications filter");
+            return;
+        };
+        if (filter_val != .object) {
+            try self.sendError(id, -32602, "notifications must be an object");
+            return;
+        }
+        const filter = filter_val.object;
+        for ([_][]const u8{ "toolsListChanged", "promptsListChanged", "resourcesListChanged" }) |key| {
+            if (filter.get(key)) |v| {
+                if (v != .bool) {
+                    try self.sendError(id, -32602, "Invalid notifications filter field");
+                    return;
                 }
             }
         }
+
+        var requested_uris: std.ArrayList([]const u8) = .empty;
+        defer requested_uris.deinit(self.allocator);
+        if (filter.get("resourceSubscriptions")) |rs| {
+            if (rs != .array) {
+                try self.sendError(id, -32602, "resourceSubscriptions must be an array");
+                return;
+            }
+            if (rs.array.items.len > notification_queue_cap) {
+                try self.sendError(id, -32602, "Too many resource subscriptions");
+                return;
+            }
+            for (rs.array.items) |item| {
+                if (item != .string) {
+                    try self.sendError(id, -32602, "resourceSubscriptions entries must be strings");
+                    return;
+                }
+                if (item.string.len == 0 or item.string.len > 4096) continue;
+                var duplicate = false;
+                for (requested_uris.items) |existing| {
+                    if (std.mem.eql(u8, existing, item.string)) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) try requested_uris.append(self.allocator, item.string);
+            }
+        }
+
+        const id_json = try self.formatId(id);
+        defer self.allocator.free(id_json);
+        self.subs_mutex.lock();
+        const duplicate_active = self.subscriptions.hasId(id_json);
+        const active_count = self.subscriptions.count();
+        self.subs_mutex.unlock();
+        if (duplicate_active) {
+            try self.sendError(id, -32602, "Subscription id is already active");
+            return;
+        }
+        if (active_count >= subscriptions_mod.max_subscriptions) {
+            try self.sendError(id, -32602, "Too many active subscriptions");
+            return;
+        }
+
+        const deadline = nowNs() + subscription_setup_budget_ns;
+        const ProbeEntry = struct { endpoint_id: []const u8, support: tools_mod.NotificationSupport };
+        var probes: std.ArrayList(ProbeEntry) = .empty;
+        defer probes.deinit(self.allocator);
+        const Candidate = struct {
+            uri: []const u8,
+            endpoint_id: []const u8,
+            kind: subscriptions_mod.Kind,
+            window_id: ?[]u8,
+            needed_mask: u8,
+            keep: bool = true,
+        };
+        var candidates: std.ArrayList(Candidate) = .empty;
+        defer {
+            for (candidates.items) |c| {
+                if (c.window_id) |w| self.allocator.free(w);
+            }
+            candidates.deinit(self.allocator);
+        }
+
+        for (requested_uris.items) |uri| {
+            const target = tools_mod.parseSubscriptionUri(self.allocator, uri) catch continue;
+            var support: tools_mod.NotificationSupport = .{};
+            var found_probe = false;
+            for (probes.items) |pe| {
+                if (std.mem.eql(u8, pe.endpoint_id, target.endpoint_id)) {
+                    support = pe.support;
+                    found_probe = true;
+                    break;
+                }
+            }
+            if (!found_probe) {
+                support = tools_mod.probeEndpointNotificationSupport(self.allocator, target.endpoint_id, deadline) catch .{};
+                probes.append(self.allocator, .{ .endpoint_id = target.endpoint_id, .support = support }) catch {};
+            }
+            const needed = subscriptions_mod.neededEventMask(target.kind);
+            if (!support.supported or needed == 0 or
+                (needed & support.events_mask) != needed)
+            {
+                if (target.window_id) |w| self.allocator.free(w);
+                continue;
+            }
+            candidates.append(self.allocator, .{
+                .uri = uri,
+                .endpoint_id = target.endpoint_id,
+                .kind = target.kind,
+                .window_id = target.window_id,
+                .needed_mask = needed,
+            }) catch {
+                if (target.window_id) |w| self.allocator.free(w);
+                continue;
+            };
+        }
+
+        const EpPending = struct { id: []const u8, mask: u8, desired: u8 = 0, ok: bool = false };
+        var ep_pending: std.ArrayList(EpPending) = .empty;
+        defer ep_pending.deinit(self.allocator);
+        for (candidates.items) |c| {
+            var found = false;
+            for (ep_pending.items) |*ep| {
+                if (std.mem.eql(u8, ep.id, c.endpoint_id)) {
+                    ep.mask |= c.needed_mask;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                ep_pending.append(self.allocator, .{ .id = c.endpoint_id, .mask = c.needed_mask }) catch {};
+            }
+        }
+        for (ep_pending.items) |*ep| {
+            self.subs_mutex.lock();
+            const old_mask = self.subscriptions.endpointEventMask(ep.id);
+            self.subs_mutex.unlock();
+            ep.desired = old_mask | ep.mask;
+            if (tools_mod.syncEndpointEventSubscription(self.allocator, ep.id, ep.desired, deadline)) |_| {
+                ep.ok = true;
+                self.setAgentEventMask(ep.id, ep.desired);
+            } else |err| {
+                log.warn("failed to subscribe agent events for {s}: {}", .{ ep.id, err });
+            }
+        }
+        for (candidates.items) |*c| {
+            var ok = false;
+            for (ep_pending.items) |ep| {
+                if (ep.ok and std.mem.eql(u8, ep.id, c.endpoint_id)) {
+                    ok = true;
+                    break;
+                }
+            }
+            c.keep = ok;
+        }
+
+        var accepted_buf: [subscriptions_mod.max_uris_per_subscription]subscriptions_mod.AcceptedUri = undefined;
+        var accepted_count: usize = 0;
+        for (candidates.items) |c| {
+            if (!c.keep) continue;
+            accepted_buf[accepted_count] = .{
+                .uri = c.uri,
+                .endpoint_id = c.endpoint_id,
+                .kind = c.kind,
+                .window_id = c.window_id,
+            };
+            accepted_count += 1;
+        }
+        self.subs_mutex.lock();
+        const add_result = self.subscriptions.add(id_json, accepted_buf[0..accepted_count]);
+        self.subs_mutex.unlock();
+        if (add_result) |_| {} else |err| {
+            self.reconcileAgentSubscriptions(subscription_setup_budget_ns);
+            if (err == error.TooManySubscriptions)
+                try self.sendError(id, -32602, "Too many active subscriptions")
+            else
+                try self.sendError(id, -32603, "Failed to register subscription");
+            return;
+        }
+
+        var filter_out: std.ArrayList(u8) = .empty;
+        defer filter_out.deinit(self.allocator);
+        if (accepted_count == 0) {
+            try filter_out.appendSlice(self.allocator, "{}");
+        } else {
+            try filter_out.appendSlice(self.allocator, "{\"resourceSubscriptions\":[");
+            var first = true;
+            for (candidates.items) |c| {
+                if (!c.keep) continue;
+                if (!first) try filter_out.append(self.allocator, ',');
+                first = false;
+                const escaped = try jsonEscape(self.allocator, c.uri);
+                defer self.allocator.free(escaped);
+                try filter_out.append(self.allocator, '"');
+                try filter_out.appendSlice(self.allocator, escaped);
+                try filter_out.append(self.allocator, '"');
+            }
+            try filter_out.appendSlice(self.allocator, "]}");
+        }
+        const ack = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/subscriptions/acknowledged\",\"params\":{{\"_meta\":{{\"io.modelcontextprotocol/subscriptionId\":{s}}},\"notifications\":{s}}}}}", .{ id_json, filter_out.items });
+        defer self.allocator.free(ack);
+        self.writeLine(ack) catch |err| {
+            self.subs_mutex.lock();
+            _ = self.subscriptions.remove(id_json);
+            self.subs_mutex.unlock();
+            self.reconcileAgentSubscriptions(subscription_setup_budget_ns);
+            return err;
+        };
+    }
+
+    fn gracefulCloseSubscriptions(self: *McpServer) void {
+        const ids_opt: ?[][]u8 = blk: {
+            self.subs_mutex.lock();
+            defer self.subs_mutex.unlock();
+            break :blk self.subscriptions.collectIds(self.allocator) catch null;
+        };
+        defer if (ids_opt) |ids| {
+            for (ids) |id| self.allocator.free(id);
+            self.allocator.free(ids);
+        };
+        if (ids_opt) |ids| {
+            for (ids) |id_json| {
+                const completion = std.mem.concat(self.allocator, u8, &.{
+                    "{\"jsonrpc\":\"2.0\",\"id\":",
+                    id_json,
+                    ",\"result\":{\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"",
+                    server_name,
+                    "\",\"version\":\"",
+                    server_version,
+                    "\"},\"io.modelcontextprotocol/subscriptionId\":",
+                    id_json,
+                    "}}}",
+                }) catch continue;
+                defer self.allocator.free(completion);
+                self.writeLine(completion) catch {};
+                const cancelled = std.mem.concat(self.allocator, u8, &.{
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":",
+                    id_json,
+                    ",\"reason\":\"server shutdown\"}}",
+                }) catch continue;
+                defer self.allocator.free(cancelled);
+                self.writeLine(cancelled) catch {};
+            }
+        }
+        self.subs_mutex.lock();
+        self.subscriptions.deinit();
+        self.subscriptions = subscriptions_mod.State.init(self.allocator);
+        self.subs_mutex.unlock();
+        self.reconcileAgentSubscriptions(2 * std.time.ns_per_s);
     }
 
     fn handleInitialize(self: *McpServer, id: ?JsonValue, params: ?JsonValue) !void {
@@ -241,6 +1150,18 @@ pub const McpServer = struct {
         }
         cal.logInitialize(self.allocator, protocol_version);
 
+        const instructions = self.instructionsText();
+        const escaped_instructions = try jsonEscape(self.allocator, instructions);
+        defer self.allocator.free(escaped_instructions);
+
+        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}," ++
+            "\"resources\":{{\"subscribe\":false,\"listChanged\":false}}}},\"serverInfo\":{{\"name\":\"{s}\",\"version\":\"{s}\"}},\"instructions\":\"{s}\"}}}}", .{ id_str, server_name, server_version, escaped_instructions });
+        defer self.allocator.free(response);
+
+        try self.writeLine(response);
+    }
+
+    fn instructionsText(self: *McpServer) []const u8 {
         const instructions_reliability =
             "\n\nIMPORTANT — Interaction Strategy:\n" ++
             "1. Prefer keyboard navigation (Alt+Tab, Win+R, Tab, Enter, F6, Alt+D, Escape) over clicks — keys are always reliable.\n" ++
@@ -292,16 +1213,7 @@ pub const McpServer = struct {
             break :blk store.findAnyForClient(cid) != null;
         };
 
-        const instructions = if (calibrated) instructions_calibrated else instructions_uncalibrated;
-
-        const escaped_instructions = try jsonEscape(self.allocator, instructions);
-        defer self.allocator.free(escaped_instructions);
-
-        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}," ++
-            "\"resources\":{{\"subscribe\":false,\"listChanged\":false}}}},\"serverInfo\":{{\"name\":\"vnc-mcp-server\",\"version\":\"0.16.0\"}},\"instructions\":\"{s}\"}}}}", .{ id_str, escaped_instructions });
-        defer self.allocator.free(response);
-
-        try self.writeLine(response);
+        return if (calibrated) instructions_calibrated else instructions_uncalibrated;
     }
 
     fn handleToolsList(self: *McpServer, id: ?JsonValue) !void {
@@ -313,8 +1225,11 @@ pub const McpServer = struct {
         // Descriptions are tailored per client: spatial tools carry a clause
         // reflecting THIS client's calibration state (calibration notes in
         // static text describe generic behavior; the clause carries state).
+        const prefix = self.resultTypePrefix();
+        const meta = self.resultMetaSuffix();
+        const cache = self.resultCacheSuffix();
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, tools_json, .{}) catch {
-            const fallback = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":{s}}}}}", .{ id_str, tools_json });
+            const fallback = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{{s}\"tools\":{s}{s}{s}}}}}", .{ id_str, prefix, tools_json, meta, cache });
             defer self.allocator.free(fallback);
             try self.writeLine(fallback);
             return;
@@ -323,7 +1238,7 @@ pub const McpServer = struct {
         // Tailored strings join the parse arena so they are freed with the tree.
         tools_mod.tailorDescriptions(parsed.arena.allocator(), &parsed.value) catch {};
 
-        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"tools\":{f}}}}}", .{ id_str, std.json.fmt(parsed.value, .{}) });
+        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{{s}\"tools\":{f}{s}{s}}}}}", .{ id_str, prefix, std.json.fmt(parsed.value, .{}), meta, cache });
         defer self.allocator.free(response);
 
         try self.writeLine(response);
@@ -388,6 +1303,7 @@ pub const McpServer = struct {
 
         const handler = self.tool_handler;
         const backing = self.allocator;
+        const wake_target: ?*McpServer = if (self.wake_read_fd != null) self else null;
         const tool_ctx = try backing.create(ToolCtx);
         tool_ctx.* = .{ .arena = std.heap.ArenaAllocator.init(backing), .name = undefined };
         tool_ctx.cancel.deadline_ns = deadline - budget_margin_ns;
@@ -405,14 +1321,16 @@ pub const McpServer = struct {
         }
 
         const thread = std.Thread.spawn(.{}, struct {
-            fn run(ctx: *ToolCtx, h: @TypeOf(handler), b: std.mem.Allocator) void {
+            fn run(ctx: *ToolCtx, h: @TypeOf(handler), b: std.mem.Allocator, wake_srv: ?*McpServer) void {
                 tools_mod.beginCallTracking(&ctx.cancel);
                 const a = ctx.arena.allocator();
                 ctx.value = h(a, ctx.name, ctx.arguments) catch |err| blk: {
                     ctx.err_msg = std.fmt.allocPrint(a, "Tool error: {}", .{err}) catch "Tool error (unknown)";
                     break :blk null;
                 };
-                if (ctx.state.cmpxchgStrong(ToolCtx.running, ToolCtx.done, .acq_rel, .acquire) != null) {
+                const completed = ctx.state.cmpxchgStrong(ToolCtx.running, ToolCtx.done, .acq_rel, .acquire) == null;
+                if (wake_srv) |srv| srv.wake();
+                if (!completed) {
                     // The caller abandoned this call after the R6 timeout:
                     // we were detached, we own the context until it is freed
                     // here, and shutdown is waiting for us to stop using the
@@ -424,17 +1342,17 @@ pub const McpServer = struct {
                     tools_mod.detachedWorkerFinished();
                 }
             }
-        }.run, .{ tool_ctx, handler, backing }) catch {
+        }.run, .{ tool_ctx, handler, backing, wake_target }) catch {
             tool_ctx.destroy(backing);
             try self.sendToolError(id, "Failed to spawn tool thread");
             return;
         };
 
-        // Poll for completion with 100ms intervals
         var timed_out = false;
         var frame_in_progress_at_timeout = false;
         while (tool_ctx.state.load(.acquire) == ToolCtx.running) {
-            if (nowNs() >= deadline) {
+            const now = nowNs();
+            if (now >= deadline) {
                 timed_out = true;
                 log.warn("tool call '{s}' timed out after {d}s — interrupting", .{ name, timeout_ns / std.time.ns_per_s });
 
@@ -446,7 +1364,22 @@ pub const McpServer = struct {
                 frame_in_progress_at_timeout = tool_ctx.cancel.frame_write_in_progress.load(.acquire);
                 break;
             }
-            std.Thread.sleep(100 * std.time.ns_per_ms);
+            if (self.wake_read_fd != null) {
+                var wait_deadline = deadline;
+                if (self.nextNotificationDeadlineNs()) |due_ns| {
+                    if (due_ns < wait_deadline) wait_deadline = due_ns;
+                }
+                const now2 = nowNs();
+                if (wait_deadline <= now2) {
+                    try self.processDueNotifications();
+                    continue;
+                }
+                _ = self.waitWake(wait_deadline - now2);
+                self.drainWake();
+                self.processDueNotifications() catch {};
+            } else {
+                std.Thread.sleep(100 * std.time.ns_per_ms);
+            }
         }
 
         // Always join — after shutdown, worker will unblock and exit promptly.
@@ -570,7 +1503,7 @@ pub const McpServer = struct {
         defer if (owned) |r| self.allocator.free(r);
         const resources = owned orelse "[]";
 
-        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"resources\":{s}}}}}", .{ id_str, resources });
+        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{{s}\"resources\":{s}{s}{s}}}}}", .{ id_str, self.resultTypePrefix(), resources, self.resultMetaSuffix(), self.resultCacheSuffix() });
         defer self.allocator.free(response);
 
         try self.writeLine(response);
@@ -584,7 +1517,7 @@ pub const McpServer = struct {
         defer if (owned) |r| self.allocator.free(r);
         const templates = owned orelse "[]";
 
-        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"resourceTemplates\":{s}}}}}", .{ id_str, templates });
+        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{{s}\"resourceTemplates\":{s}{s}{s}}}}}", .{ id_str, self.resultTypePrefix(), templates, self.resultMetaSuffix(), self.resultCacheSuffix() });
         defer self.allocator.free(response);
 
         try self.writeLine(response);
@@ -626,6 +1559,9 @@ pub const McpServer = struct {
 
         const escaped_uri = try jsonEscape(self.allocator, uri);
         defer self.allocator.free(escaped_uri);
+        const prefix = self.resultTypePrefix();
+        const meta = self.resultMetaSuffix();
+        const cache = self.resultCacheSuffix();
 
         const response = switch (resource) {
             .image => |img| blk: {
@@ -635,19 +1571,19 @@ pub const McpServer = struct {
                 defer self.allocator.free(escaped_meta);
                 const escaped_blob = try jsonEscape(self.allocator, img.base64);
                 defer self.allocator.free(escaped_blob);
-                break :blk try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"contents\":[" ++
+                break :blk try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{{s}\"contents\":[" ++
                     "{{\"uri\":\"{s}\",\"mimeType\":\"text/plain\",\"text\":\"{s}\"}}," ++
                     "{{\"uri\":\"{s}\",\"mimeType\":\"{s}\",\"blob\":\"{s}\"}}" ++
-                    "]}}}}", .{ id_str, escaped_uri, escaped_meta, escaped_uri, escaped_mime, escaped_blob });
+                    "]{s}{s}}}}}", .{ id_str, prefix, escaped_uri, escaped_meta, escaped_uri, escaped_mime, escaped_blob, meta, cache });
             },
             .text => |txt| blk: {
                 const escaped_mime = try jsonEscape(self.allocator, txt.mime_type);
                 defer self.allocator.free(escaped_mime);
                 const escaped_text = try jsonEscape(self.allocator, txt.body);
                 defer self.allocator.free(escaped_text);
-                break :blk try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"contents\":[" ++
+                break :blk try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{{s}\"contents\":[" ++
                     "{{\"uri\":\"{s}\",\"mimeType\":\"{s}\",\"text\":\"{s}\"}}" ++
-                    "]}}}}", .{ id_str, escaped_uri, escaped_mime, escaped_text });
+                    "]{s}{s}}}}}", .{ id_str, prefix, escaped_uri, escaped_mime, escaped_text, meta, cache });
             },
         };
         defer self.allocator.free(response);
@@ -663,7 +1599,12 @@ pub const McpServer = struct {
         const content_json = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(content, .{})});
         defer self.allocator.free(content_json);
 
-        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ id_str, content_json });
+        const response = if (self.stateless) blk: {
+            const inner = if (content_json.len >= 2) content_json[1 .. content_json.len - 1] else "";
+            const result = try std.fmt.allocPrint(self.allocator, "{{{s}{s}{s}}}", .{ self.resultTypePrefix(), inner, self.resultMetaSuffix() });
+            defer self.allocator.free(result);
+            break :blk try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ id_str, result });
+        } else try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ id_str, content_json });
         defer self.allocator.free(response);
 
         try self.writeLine(response);
@@ -677,7 +1618,12 @@ pub const McpServer = struct {
         const escaped = try jsonEscape(self.allocator, message);
         defer self.allocator.free(escaped);
 
-        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"}}],\"isError\":true}}}}", .{ id_str, escaped });
+        const result = if (self.stateless)
+            try std.fmt.allocPrint(self.allocator, "{{{s}\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"}}],\"isError\":true{s}}}", .{ self.resultTypePrefix(), escaped, self.resultMetaSuffix() })
+        else
+            try std.fmt.allocPrint(self.allocator, "{{\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"}}],\"isError\":true}}", .{escaped});
+        defer self.allocator.free(result);
+        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ id_str, result });
         defer self.allocator.free(response);
 
         try self.writeLine(response);
@@ -686,10 +1632,22 @@ pub const McpServer = struct {
     fn sendError(self: *McpServer, id: ?JsonValue, code: i32, message: []const u8) !void {
         const id_str = try self.formatId(id);
         defer self.allocator.free(id_str);
+        const escaped = try jsonEscape(self.allocator, message);
+        defer self.allocator.free(escaped);
 
-        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":\"{s}\"}}}}", .{ id_str, code, message });
+        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":\"{s}\"}}}}", .{ id_str, code, escaped });
         defer self.allocator.free(response);
 
+        try self.writeLine(response);
+    }
+
+    fn sendErrorData(self: *McpServer, id: ?JsonValue, code: i32, message: []const u8, data_json: []const u8) !void {
+        const id_str = try self.formatId(id);
+        defer self.allocator.free(id_str);
+        const escaped = try jsonEscape(self.allocator, message);
+        defer self.allocator.free(escaped);
+        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":\"{s}\",\"data\":{s}}}}}", .{ id_str, code, escaped, data_json });
+        defer self.allocator.free(response);
         try self.writeLine(response);
     }
 
@@ -699,8 +1657,13 @@ pub const McpServer = struct {
 
         const result_json = try std.fmt.allocPrint(self.allocator, "{f}", .{std.json.fmt(result, .{})});
         defer self.allocator.free(result_json);
+        const result_out = if (self.stateless) blk: {
+            const inner = if (result_json.len >= 2) result_json[1 .. result_json.len - 1] else "";
+            break :blk try std.fmt.allocPrint(self.allocator, "{{{s}{s}{s}}}", .{ self.resultTypePrefix(), inner, self.resultMetaSuffix() });
+        } else try self.allocator.dupe(u8, result_json);
+        defer self.allocator.free(result_out);
 
-        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ id_str, result_json });
+        const response = try std.fmt.allocPrint(self.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ id_str, result_out });
         defer self.allocator.free(response);
 
         try self.writeLine(response);
@@ -723,8 +1686,7 @@ pub const McpServer = struct {
     }
 
     fn writeLine(self: *McpServer, line: []const u8) !void {
-        self.stdout.writeAll(line) catch return error.BrokenPipe;
-        self.stdout.writeAll("\n") catch return error.BrokenPipe;
+        return self.enqueueOutput(line, false, true);
     }
 };
 
@@ -733,6 +1695,16 @@ const McpToolResponse = struct {
     is_error: bool,
     content_len: usize,
 };
+
+fn serverTestLastJson(arena: std.mem.Allocator, out_file: *std.fs.File) !JsonValue {
+    try out_file.seekTo(0);
+    const raw = try out_file.readToEndAlloc(arena, 8 * 1024 * 1024);
+    var end = raw.len;
+    while (end > 0 and (raw[end - 1] == '\n' or raw[end - 1] == '\r')) end -= 1;
+    var start = end;
+    while (start > 0 and raw[start - 1] != '\n') start -= 1;
+    return std.json.parseFromSliceLeaky(JsonValue, arena, raw[start..end], .{});
+}
 
 fn readMcpToolResponse(arena: std.mem.Allocator, out_file: *std.fs.File) !McpToolResponse {
     try out_file.seekTo(0);
@@ -769,6 +1741,21 @@ fn serverTestRecordInt(req: []const u8, key: []const u8, dst: []i32, count: *std
 
 /// Scripted WinMCP agent for MCP-level deadline tests: configurable delays
 /// and reply withholding while recording wire requests.
+fn serverTestWriteAgentReply(s: std.net.Stream, reply: []const u8, req: []const u8) !void {
+    if (std.mem.startsWith(u8, req, "{\"id\":") and reply.len > 1 and reply[0] == '{') {
+        var end: usize = 6;
+        while (end < req.len and req[end] >= '0' and req[end] <= '9') end += 1;
+        if (end > 6 and end < req.len and req[end] == ',') {
+            try s.writeAll("{\"id\":");
+            try s.writeAll(req[6..end]);
+            try s.writeAll(",");
+            try s.writeAll(reply[1..]);
+            return;
+        }
+    }
+    try s.writeAll(reply);
+}
+
 const McpScriptedAgent = struct {
     listener: std.net.Server,
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -785,6 +1772,11 @@ const McpScriptedAgent = struct {
     clipboard_reply: ?[]const u8 = null,
     capabilities_reply: ?[]const u8 = null,
     drop_capabilities_reply: bool = false,
+    subscribe_events_reply: ?[]const u8 = null,
+    event_after_subscribe: ?[]const u8 = null,
+    event_after_subscribe_delay_ms: u64 = 0,
+    event_sent: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    subscribe_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     withhold_screen_info: bool = false,
     fragmented_scroll: bool = false,
     auth_challenge: bool = false,
@@ -962,6 +1954,9 @@ const McpScriptedAgent = struct {
                     if (self.window_list_reply) |r| reply = r;
                 } else if (serverTestHasCommand(req, "clipboard_get")) {
                     if (self.clipboard_reply) |r| reply = r;
+                } else if (serverTestHasCommand(req, "subscribe_events")) {
+                    _ = self.subscribe_calls.fetchAdd(1, .monotonic);
+                    if (self.subscribe_events_reply) |r| reply = r;
                 } else if (serverTestHasCommand(req, "browser_screenshot")) {
                     if (self.browser_screenshot_reply) |r| reply = r;
                 } else if (serverTestHasCommand(req, "rdp_dom_query")) {
@@ -974,12 +1969,26 @@ const McpScriptedAgent = struct {
                     break;
                 }
                 if (reply) |r| {
-                    s.writeAll(r) catch {
+                    serverTestWriteAgentReply(s, r, req) catch {
                         s.close();
                         active = null;
                         plen = 0;
                         break;
                     };
+                    if (serverTestHasCommand(req, "subscribe_events")) {
+                        if (self.event_after_subscribe) |ev| {
+                            if (self.event_sent.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) {
+                                if (self.event_after_subscribe_delay_ms > 0)
+                                    self.sleepInterruptible(self.event_after_subscribe_delay_ms);
+                                s.writeAll(ev) catch {
+                                    s.close();
+                                    active = null;
+                                    plen = 0;
+                                    break;
+                                };
+                            }
+                        }
+                    }
                 }
             }
             if (active == null) continue;
@@ -1814,6 +2823,126 @@ test "MCP resource RFB clipboard decodes Latin-1 as UTF-8 JSON" {
     try std.testing.expectEqualStrings("text/plain", contents[0].object.get("mimeType").?.string);
     try std.testing.expectEqualStrings("caf\xc3\xa9", contents[0].object.get("text").?.string);
     try std.testing.expect(fixture.request_seen.load(.acquire));
+}
+
+test "stateless discover and subscriptions/listen forward coalesced updates" {
+    const allocator = std.testing.allocator;
+    tools_mod.lockTestGlobals();
+    defer tools_mod.unlockTestGlobals();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const caps =
+        "{\"status\":\"ok\",\"data\":{\"version\":\"0.11.0\",\"protocol\":2," ++
+        "\"port\":9800,\"bind\":\"127.0.0.1\",\"auth_enabled\":false,\"pid\":1," ++
+        "\"image_path\":\"C:\\\\WinMCP\\\\winmcp.exe\",\"native\":[]," ++
+        "\"commands\":[\"capabilities\",\"subscribe_events\"],\"protocol_min\":1," ++
+        "\"auth_mode\":\"none\",\"auth_modes\":[\"none\"]," ++
+        "\"features\":[\"command_families\",\"request_ids\",\"concurrent_requests\",\"notifications\"]," ++
+        "\"session\":{\"id\":1,\"state\":\"active\",\"interactive\":true,\"locked\":\"unlocked\"}," ++
+        "\"integrity\":\"medium\",\"monitors\":[],\"monitors_complete\":true," ++
+        "\"dpi\":96,\"dpi_known\":true," ++
+        "\"command_families\":{\"capability\":[\"capabilities\"],\"events\":[\"subscribe_events\"]}," ++
+        "\"notifications\":{\"events\":[\"windows_changed\",\"clipboard_changed\",\"display_changed\",\"session_changed\",\"ui_changed\"],\"coalesce_ms\":100,\"queue_max\":64}}}\n";
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = McpScriptedAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_reply = caps,
+        .event_after_subscribe = "{\"schema\":\"desktop.event.v1\",\"event\":\"windows_changed\",\"seq\":1,\"coalesced\":1,\"dropped\":0,\"captured_at\":\"2026-12-26T00:00:00Z\",\"data\":{\"revision\":1,\"active_window_id\":null}}\n",
+        .event_after_subscribe_delay_ms = 150,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var reg = try serverTestLoadAgentRegistry(allocator, &tmp, agent.listener.listen_address.getPort());
+    defer reg.deinit();
+    var pool = tools_mod.ConnectionPool.init(allocator);
+    var h_pool = tools_mod.HelperPool.init(allocator);
+    tools_mod.setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        tools_mod.clearTestGlobals();
+    }
+
+    var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
+    defer out_file.close();
+    var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
+    defer server.deinit();
+    server.registerHelperEvents();
+    defer helper_mod.setEventCallback(null);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}";
+    const discover = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{{{s}}}}}", .{meta});
+    try server.processLine(discover);
+    const disc = try serverTestLastJson(a, &out_file);
+    const disc_result = disc.object.get("result").?.object;
+    try std.testing.expectEqualStrings("complete", disc_result.get("resultType").?.string);
+    try std.testing.expectEqualStrings("2026-07-28", disc_result.get("supportedVersions").?.array.items[0].string);
+    try std.testing.expect(disc_result.get("capabilities").?.object.get("resources").?.object.get("subscribe").?.bool);
+    try std.testing.expectEqual(@as(i64, 0), disc_result.get("ttlMs").?.integer);
+    try std.testing.expectEqualStrings("vnc-mcp-server", disc_result.get("_meta").?.object.get("io.modelcontextprotocol/serverInfo").?.object.get("name").?.string);
+
+    // Removed/legacy-only methods are rejected in the stateless era.
+    const init_req = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{{{s}}}}}", .{meta});
+    try server.processLine(init_req);
+    const init_resp = try serverTestLastJson(a, &out_file);
+    try std.testing.expectEqual(@as(i64, -32601), init_resp.object.get("error").?.object.get("code").?.integer);
+
+    try server.processLine("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2099-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}");
+    const bad_ver = try serverTestLastJson(a, &out_file);
+    const bad_ver_err = bad_ver.object.get("error").?.object;
+    try std.testing.expectEqual(@as(i64, -32022), bad_ver_err.get("code").?.integer);
+    try std.testing.expectEqualStrings("2026-07-28", bad_ver_err.get("data").?.object.get("supported").?.array.items[0].string);
+    try std.testing.expectEqualStrings("2099-01-01", bad_ver_err.get("data").?.object.get("requested").?.string);
+    try server.processLine("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}");
+    const bad_caps = try serverTestLastJson(a, &out_file);
+    try std.testing.expectEqual(@as(i64, -32602), bad_caps.object.get("error").?.object.get("code").?.integer);
+
+    const listen = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"subscriptions/listen\",\"params\":{{{s},\"notifications\":{{\"toolsListChanged\":true,\"resourceSubscriptions\":[\"desktop://agent/windows\",\"desktop://agent/browser/dom?selector=h1\"]}}}}}}", .{meta});
+    try server.processLine(listen);
+    const ack = try serverTestLastJson(a, &out_file);
+    try std.testing.expectEqualStrings("notifications/subscriptions/acknowledged", ack.object.get("method").?.string);
+    const ack_params = ack.object.get("params").?.object;
+    try std.testing.expectEqual(@as(i64, 7), ack_params.get("_meta").?.object.get("io.modelcontextprotocol/subscriptionId").?.integer);
+    const ack_filter = ack_params.get("notifications").?.object;
+    const ack_uris = ack_filter.get("resourceSubscriptions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), ack_uris.len);
+    try std.testing.expectEqualStrings("desktop://agent/windows", ack_uris[0].string);
+    try std.testing.expect(ack_filter.get("toolsListChanged") == null);
+    try std.testing.expectEqual(@as(u32, 1), agent.subscribe_calls.load(.acquire));
+
+    var update: ?JsonValue = null;
+    const update_deadline = nowNs() + 3 * std.time.ns_per_s;
+    while (nowNs() < update_deadline) {
+        std.Thread.sleep(25 * std.time.ns_per_ms);
+        try server.processDueNotifications();
+        const candidate = try serverTestLastJson(a, &out_file);
+        if (candidate == .object) {
+            if (candidate.object.get("method")) |m| {
+                if (m == .string and std.mem.eql(u8, m.string, "notifications/resources/updated")) {
+                    update = candidate;
+                    break;
+                }
+            }
+        }
+    }
+    try std.testing.expect(update != null);
+    const update_obj = update.?.object;
+    try std.testing.expectEqualStrings("notifications/resources/updated", update_obj.get("method").?.string);
+    try std.testing.expectEqualStrings("desktop://agent/windows", update_obj.get("params").?.object.get("uri").?.string);
+    try std.testing.expectEqual(@as(i64, 7), update_obj.get("params").?.object.get("_meta").?.object.get("io.modelcontextprotocol/subscriptionId").?.integer);
+
+    try server.processLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}");
+    const cancel_deadline = nowNs() + 2 * std.time.ns_per_s;
+    while (agent.subscribe_calls.load(.acquire) < 2 and nowNs() < cancel_deadline)
+        std.Thread.sleep(5 * std.time.ns_per_ms);
+    try std.testing.expect(agent.subscribe_calls.load(.acquire) >= 2);
+    try std.testing.expectEqual(@as(usize, 0), server.subscriptions.count());
 }
 
 test "MCP resource list, templates, and text reads use JSON-RPC shapes" {

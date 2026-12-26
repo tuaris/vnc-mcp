@@ -130,6 +130,7 @@ pub fn main() !void {
         log.warn("resolver worker still running at shutdown; exiting without teardown", .{});
         std.process.exit(0);
     }
+    server.deinit();
     reg.deinit();
     pool.deinit();
     helper_pool.deinit();
