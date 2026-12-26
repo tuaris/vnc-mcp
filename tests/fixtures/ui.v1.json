@@ -1,0 +1,148 @@
+{
+  "schema": "ui.v1",
+  "endpoint": "win11-dev",
+  "window_id": "w-0123456789abcdef",
+  "revision": 42,
+  "captured_at": "2026-12-26T12:00:00Z",
+  "order": "preorder",
+  "root_id": "n-0123456789abcdef",
+  "nodes": [
+    {
+      "id": "n-0123456789abcdef",
+      "parent_id": null,
+      "role": "window",
+      "name": "Untitled - Notepad",
+      "bounds": {
+        "x": 100,
+        "y": 80,
+        "w": 800,
+        "h": 600,
+        "coordinate_space": "framebuffer"
+      },
+      "states": ["enabled", "visible"],
+      "actions": [
+        {
+          "id": "close",
+          "tool": "vnc_ui_click_element",
+          "capability": "uia",
+          "hints": []
+        },
+        {
+          "id": "focus",
+          "tool": null,
+          "capability": "uia",
+          "hints": []
+        }
+      ],
+      "hints": [],
+      "provenance": {
+        "control_type": "Window",
+        "automation_id": "",
+        "class_name": "Notepad"
+      }
+    },
+    {
+      "id": "n-1111111111111111",
+      "parent_id": "n-0123456789abcdef",
+      "role": "group",
+      "name": "Text editor",
+      "bounds": {
+        "x": 100,
+        "y": 112,
+        "w": 800,
+        "h": 568,
+        "coordinate_space": "framebuffer"
+      },
+      "states": ["enabled", "visible"],
+      "actions": [],
+      "hints": [],
+      "provenance": {
+        "control_type": "Pane",
+        "automation_id": "",
+        "class_name": "RichEditD2DPT"
+      }
+    },
+    {
+      "id": "n-2222222222222222",
+      "parent_id": "n-1111111111111111",
+      "role": "text_field",
+      "name": "Text editor",
+      "description": "Document text area",
+      "value": "Hello, world!",
+      "bounds": {
+        "x": 104,
+        "y": 116,
+        "w": 792,
+        "h": 560,
+        "coordinate_space": "framebuffer"
+      },
+      "states": ["enabled", "focused", "visible", "editable"],
+      "actions": [
+        {
+          "id": "set_value",
+          "tool": null,
+          "capability": "uia",
+          "hints": []
+        },
+        {
+          "id": "focus",
+          "tool": null,
+          "capability": "uia",
+          "hints": []
+        }
+      ],
+      "hints": [],
+      "provenance": {
+        "control_type": "Edit",
+        "automation_id": "15",
+        "class_name": "Edit"
+      }
+    },
+    {
+      "id": "n-3333333333333333",
+      "parent_id": "n-0123456789abcdef",
+      "role": "button",
+      "name": "Close",
+      "bounds": {
+        "x": 860,
+        "y": 80,
+        "w": 40,
+        "h": 32,
+        "coordinate_space": "framebuffer"
+      },
+      "states": ["enabled", "visible"],
+      "actions": [
+        {
+          "id": "invoke",
+          "tool": "vnc_ui_click_element",
+          "capability": "uia",
+          "hints": ["destructive"]
+        },
+        {
+          "id": "focus",
+          "tool": null,
+          "capability": "uia",
+          "hints": []
+        }
+      ],
+      "hints": [],
+      "provenance": {
+        "control_type": "Button",
+        "automation_id": "Close",
+        "class_name": "Button"
+      }
+    }
+  ],
+  "page": {
+    "cursor": null,
+    "next_cursor": "u1:000000000000002a:4:4:4:n-0123456789abcdef",
+    "limit": 4,
+    "depth": 4,
+    "truncated": true
+  },
+  "provenance": {
+    "source": "winmcp.uia",
+    "source_version": "1",
+    "agent_version": "0.11.0"
+  }
+}

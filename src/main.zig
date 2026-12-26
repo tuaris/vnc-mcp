@@ -14,6 +14,7 @@ pub const rfb = struct {
 pub const image = @import("image.zig");
 pub const helper = @import("helper.zig");
 pub const registry = registry_mod;
+pub const conformance = @import("conformance.zig");
 pub const mcp = struct {
     pub const server = mcp_server;
     pub const tools_module = tools;

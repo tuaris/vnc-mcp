@@ -209,6 +209,17 @@ complete clipboard frame; no observation or a transport/framing failure returns
 `Resource unavailable`. RFB framing errors (unknown message type or unsupported rectangle
 encoding) retire the pooled stream instead of returning it to the pool.
 
+### Shared schema fixtures for cross-platform agents
+
+Canonical `ui.v1` and `desktop.features.v1` payloads and the neutral
+vocabulary/conformance contract live under `tests/fixtures/` and are validated
+by `src/conformance.zig`. MacMCP, NixMCP and LinMCP reuse these fixtures
+unchanged (platform differences are capability values, opaque ids, geometry,
+and `provenance.source`). The contract covers neutral roles/states/actions/
+hints, framebuffer bounds, page cursor/depth/limit bounds, monotonic
+revisions, feature resource support flags, subscription event kinds and
+resource limits.
+
 ### MCP 2026-07-28 resource subscriptions
 
 The server supports both the legacy `initialize` handshake and the stateless MCP 2026-07-28 era.

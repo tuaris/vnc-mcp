@@ -1,0 +1,108 @@
+{
+  "schema": "desktop.features.v1",
+  "captured_at": "2026-12-26T12:00:00Z",
+  "stale_generation": false,
+  "endpoint": {
+    "id": "win11-dev",
+    "description": "Windows 11 test desktop (agent only)",
+    "protocols": {
+      "vnc": false,
+      "winmcp": true
+    }
+  },
+  "transport": {
+    "vnc": false,
+    "winmcp": true,
+    "protocol": 2,
+    "bind": "127.0.0.1",
+    "port": 9800,
+    "auth_enabled": false,
+    "auth_mode": "none",
+    "auth_modes": ["none", "vnc-des"],
+    "features": [
+      "command_families",
+      "session_state",
+      "monitor_layout",
+      "request_ids",
+      "concurrent_requests",
+      "window_identity_v1",
+      "window_capture",
+      "ui_snapshot_v1",
+      "notifications"
+    ]
+  },
+  "agent": {
+    "version": "0.11.0",
+    "legacy": false,
+    "pid": 4242,
+    "image_path": "C:\\Program Files\\WinMCP\\winmcp.exe"
+  },
+  "session": {
+    "id": 1,
+    "state": "active",
+    "interactive": true,
+    "locked": "unlocked"
+  },
+  "integrity": "medium",
+  "monitors": {
+    "list": [
+      {
+        "x": 0,
+        "y": 0,
+        "w": 1920,
+        "h": 1080,
+        "primary": true
+      }
+    ],
+    "complete": true,
+    "dpi": 96,
+    "dpi_known": true
+  },
+  "native": ["screenshot", "cursor_compose", "cursor_highlight"],
+  "commands": [
+    "capabilities",
+    "window_list",
+    "active_window",
+    "ui_snapshot",
+    "screenshot",
+    "clipboard_get",
+    "subscribe_events",
+    "unsubscribe_events",
+    "shutdown"
+  ],
+  "command_families": {
+    "capability": ["capabilities", "shutdown"],
+    "events": ["subscribe_events", "unsubscribe_events"],
+    "screen": ["screenshot"],
+    "window": ["window_list", "active_window"],
+    "clipboard": ["clipboard_get"],
+    "uia": ["ui_snapshot"]
+  },
+  "resources": {
+    "schemas": ["ui.v1", "desktop.browser.v1"],
+    "stable_window_ids": true,
+    "ui_snapshot": true,
+    "window_capture": true,
+    "browser": {
+      "marionette": true,
+      "devtools": true
+    },
+    "subscriptions": true,
+    "subscription_events": [
+      "windows_changed",
+      "clipboard_changed",
+      "display_changed",
+      "session_changed",
+      "ui_changed"
+    ]
+  },
+  "limits": {
+    "page_default": 256,
+    "page_max": 2048,
+    "depth_default": 4,
+    "depth_max": 16,
+    "read_deadline_ms": 10000,
+    "notification_coalesce_ms": 100,
+    "coalesce_queue_max": 64
+  }
+}
