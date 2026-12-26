@@ -614,6 +614,7 @@ pub const McpServer = struct {
                 error.ResourceUnavailable => try self.sendError(id, -32602, "Resource unavailable"),
                 error.ResourceUnsupported => try self.sendError(id, -32602, "Resource unavailable: endpoint capabilities do not advertise the required WinMCP command"),
                 error.ResourceInvalidArgument => try self.sendError(id, -32602, "Invalid argument"),
+                error.ResourceStaleRevision => try self.sendError(id, -32602, "Resource unavailable: stale_revision"),
                 else => try self.sendError(id, -32603, "Resource read failed"),
             }
             return;
@@ -1876,7 +1877,7 @@ test "MCP resource list, templates, and text reads use JSON-RPC shapes" {
     try server.handleResourcesTemplatesList(JsonValue{ .integer = 2 });
     const tmpl_resp = try lastResponse(arena.allocator(), &out_file);
     const templates = tmpl_resp.object.get("result").?.object.get("resourceTemplates").?.array.items;
-    try std.testing.expectEqual(@as(usize, 9), templates.len);
+    try std.testing.expectEqual(@as(usize, 11), templates.len);
 
     const window_params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"uri\":\"desktop://agent/windows\"}", .{});
     try server.handleResourcesRead(JsonValue{ .integer = 3 }, window_params);

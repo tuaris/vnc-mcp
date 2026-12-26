@@ -119,7 +119,9 @@ Read-only MCP resources expose endpoint state and desktop views without a tool c
 | `desktop://{endpoint}/windows` | JSON window list from the WinMCP agent: normalized `desktop.windows.v1` (`schema`, `revision`, `active_window_id`, per-window `window_id`/`states` when the agent advertises `window_identity_v1`), or a `desktop.windows.v0` wrapper around the legacy list (no stable ids) |
 | `desktop://{endpoint}/windows/{window_id}` | Single window detail from a `desktop.windows.v1` agent (title, class, bounds, pid, foreground, window_id, revision, states); legacy agents return Resource unavailable/unsupported, unknown ids return Resource not found |
 | `desktop://{endpoint}/windows/{window_id}/screenshot` | JPEG capture of the window's current bounds with cursor highlight/metadata where supported; requires WinMCP protocol 2 `window_capture`. Agent-only; unknown/unsupported windows return explicit resource errors |
-| `desktop://{endpoint}/ui-tree` | JSON UI Automation tree from the WinMCP agent. Accepts canonical `?depth=N` (1-10 for legacy agents; default 3); `limit`, `cursor` and `include` are validated and currently return unsupported until `ui_snapshot_v1` agents exist. Unknown, duplicate or malformed query parameters return Invalid argument |
+| `desktop://{endpoint}/windows/{window_id}/ui-tree` | Bounded `ui.v1` accessibility tree page for one window (requires WinMCP `ui_snapshot_v1` and a valid `window_id`). Supports `?depth=0..16` (default 4), `?limit=1..2048` (default 256), `?cursor=...` continuation, and `?include=actions,states,hints,provenance` field filtering; response adds `endpoint` and preserves the agent revision/page metadata |
+| `desktop://{endpoint}/windows/{window_id}/ui-tree/{node_id}` | Bounded `ui.v1` subtree rooted at `node_id`; same query parameters and limits. Unknown node/window ids return Resource not found, stale cached revisions return `stale_revision` |
+| `desktop://{endpoint}/ui-tree` | On `ui_snapshot_v1` agents, returns the active/foreground window's `ui.v1` page with `depth` default 4, `limit` default 256 and cursor/include handling. On legacy agents, falls back to the legacy `ui_tree` snapshot with default depth 3 and accepts `?depth=1..10`; pagination/include/out-of-range depth return unsupported on legacy. Unknown, duplicate or malformed query parameters return Invalid argument |
 | `desktop://{endpoint}/clipboard` | Plain-text desktop clipboard; WinMCP agent with RFB fallback |
 
 `resources/list` is built from the configured endpoints and enabled protocols: WinMCP-only views
@@ -130,9 +132,12 @@ encoded with uppercase hex), so listed URIs round-trip exactly. Named reads acce
 canonical encoding (unreserved bytes literal, uppercase percent escapes for other bytes);
 equivalent noncanonical forms such as `%61` or lowercase hex are `Resource not found`.
 Resource query parameters use fixed ASCII names (`depth`, `limit`, `cursor`, `include`);
-duplicate or unknown names return Invalid argument. `/ui-tree` validates all four names now
-(`limit` 1-2048, `cursor` <= 2048 bytes, `include` comma list of `actions,states,hints,provenance`),
-while pagination/filtering requests remain unsupported until the endpoint advertises `ui_snapshot_v1`.
+duplicate or unknown names return Invalid argument. Tree resources validate all four names
+(`depth` 0-16, `limit` 1-2048, `cursor` <= 2048 bytes, `include` comma list of
+`actions,states,hints,provenance`); legacy `/ui-tree` fallback narrows depth to 1-10 and rejects
+pagination/include requests. Continuation cursors are opaque and passed through unchanged; on
+`ui_snapshot_v1` agents a cursor omitted depth/limit inherit the cursor-bound values, and an evicted
+or mismatched snapshot reports `stale_revision`.
 Resources that require a WinMCP command absent from the endpoint's negotiated capabilities
 report `Resource unavailable: endpoint capabilities do not advertise the required WinMCP
 command`; the composite resource marks gated fields with `"error":"unsupported"`.
