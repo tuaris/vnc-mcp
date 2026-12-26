@@ -89,6 +89,49 @@ pub const Framebuffer = struct {
         return pixelRgbAt(self.data[offset..], self.pixel_format);
     }
 
+    /// Set a pixel from RGB888 in this framebuffer's native pixel format.
+    pub fn setPixelRgb(self: *Framebuffer, x: u16, y: u16, rgb: [3]u8) void {
+        if (x >= self.width or y >= self.height) return;
+        const pf = self.pixel_format;
+        const bpp: usize = pf.bytesPerPixel();
+        if (bpp < 1 or bpp > 4) return;
+        const offset = (@as(usize, y) * @as(usize, self.width) + @as(usize, x)) * bpp;
+        if (offset + bpp > self.data.len) return;
+        if (pf.red_shift >= 32 or pf.green_shift >= 32 or pf.blue_shift >= 32) return;
+        const r: u32 = if (pf.red_max > 0) (@as(u32, rgb[0]) * @as(u32, pf.red_max)) / 255 else 0;
+        const g: u32 = if (pf.green_max > 0) (@as(u32, rgb[1]) * @as(u32, pf.green_max)) / 255 else 0;
+        const b: u32 = if (pf.blue_max > 0) (@as(u32, rgb[2]) * @as(u32, pf.blue_max)) / 255 else 0;
+        const raw: u32 = (r << @intCast(pf.red_shift)) |
+            (g << @intCast(pf.green_shift)) |
+            (b << @intCast(pf.blue_shift));
+        if (bpp == 4) {
+            if (pf.big_endian) {
+                std.mem.writeInt(u32, self.data[offset..][0..4], raw, .big);
+            } else {
+                std.mem.writeInt(u32, self.data[offset..][0..4], raw, .little);
+            }
+        } else if (bpp == 2) {
+            const v: u16 = @truncate(raw);
+            if (pf.big_endian) {
+                std.mem.writeInt(u16, self.data[offset..][0..2], v, .big);
+            } else {
+                std.mem.writeInt(u16, self.data[offset..][0..2], v, .little);
+            }
+        } else if (bpp == 3) {
+            if (pf.big_endian) {
+                self.data[offset] = @truncate(raw >> 16);
+                self.data[offset + 1] = @truncate(raw >> 8);
+                self.data[offset + 2] = @truncate(raw);
+            } else {
+                self.data[offset] = @truncate(raw);
+                self.data[offset + 1] = @truncate(raw >> 8);
+                self.data[offset + 2] = @truncate(raw >> 16);
+            }
+        } else {
+            self.data[offset] = @truncate(raw);
+        }
+    }
+
     /// Convert framebuffer to packed RGB888 for JPEG encoding
     pub fn toRgb888(self: *const Framebuffer, allocator: std.mem.Allocator) ![]u8 {
         const pixel_count = @as(usize, self.width) * @as(usize, self.height);
@@ -195,6 +238,81 @@ pub const Cursor = struct {
         }
     }
 };
+
+pub const CursorSnapshot = struct {
+    pointer_known: bool = false,
+    pointer_x: u16 = 0,
+    pointer_y: u16 = 0,
+    shape_known: bool = false,
+    shape_visible: bool = false,
+    hotspot_x: u16 = 0,
+    hotspot_y: u16 = 0,
+    width: u16 = 0,
+    height: u16 = 0,
+    shape: []const u8 = "unknown",
+};
+
+const cursor_highlight_ring_inner: i32 = 18;
+const cursor_highlight_ring_outer: i32 = 22;
+const cursor_highlight_tick_inner: i32 = 25;
+const cursor_highlight_tick_outer: i32 = 32;
+const cursor_highlight_outline: i32 = 2;
+
+fn cursorHighlightMarker(dx: i32, dy: i32) bool {
+    const d2 = dx * dx + dy * dy;
+    if (d2 >= cursor_highlight_ring_inner * cursor_highlight_ring_inner and
+        d2 <= cursor_highlight_ring_outer * cursor_highlight_ring_outer) return true;
+    const ax = if (dx < 0) -dx else dx;
+    const ay = if (dy < 0) -dy else dy;
+    if (ax <= 1 and ay >= cursor_highlight_tick_inner and ay <= cursor_highlight_tick_outer) return true;
+    if (ay <= 1 and ax >= cursor_highlight_tick_inner and ax <= cursor_highlight_tick_outer) return true;
+    return false;
+}
+
+fn drawCursorHighlight(fb: *Framebuffer, cx: i32, cy: i32) bool {
+    const w: i32 = @intCast(fb.width);
+    const h: i32 = @intCast(fb.height);
+    const reach = cursor_highlight_tick_outer + cursor_highlight_outline;
+    const x0 = @max(cx - reach, 0);
+    const y0 = @max(cy - reach, 0);
+    const x1 = @min(cx + reach, w - 1);
+    const y1 = @min(cy + reach, h - 1);
+    if (x1 < x0 or y1 < y0) return false;
+    var drawn = false;
+    var py = y0;
+    while (py <= y1) : (py += 1) {
+        var px = x0;
+        while (px <= x1) : (px += 1) {
+            const dx = px - cx;
+            const dy = py - cy;
+            if (cursorHighlightMarker(dx, dy)) {
+                fb.setPixelRgb(@intCast(px), @intCast(py), .{ 0, 230, 255 });
+                drawn = true;
+                continue;
+            }
+            var outline = false;
+            var oy: i32 = -cursor_highlight_outline;
+            while (oy <= cursor_highlight_outline and !outline) : (oy += 1) {
+                var ox: i32 = -cursor_highlight_outline;
+                while (ox <= cursor_highlight_outline) : (ox += 1) {
+                    if (cursorHighlightMarker(dx + ox, dy + oy)) {
+                        outline = true;
+                        break;
+                    }
+                }
+            }
+            if (outline) {
+                const p = fb.getPixelRgb(@intCast(px), @intCast(py));
+                fb.setPixelRgb(@intCast(px), @intCast(py), .{
+                    p[0] / 4,
+                    p[1] / 4,
+                    p[2] / 4,
+                });
+            }
+        }
+    }
+    return drawn;
+}
 
 pub const Client = struct {
     /// The live socket, or null while the client is a reservation that has
@@ -1247,10 +1365,39 @@ pub const Client = struct {
         return false;
     }
 
+    /// Snapshot of the cursor shape and pointer estimate for capture metadata.
+    pub fn cursorSnapshot(self: *const Client) CursorSnapshot {
+        var snap = CursorSnapshot{};
+        if (self.pointerEstimate()) |lp| {
+            snap.pointer_known = true;
+            snap.pointer_x = lp[0];
+            snap.pointer_y = lp[1];
+        }
+        if (self.cursor) |*c| {
+            snap.shape_known = true;
+            snap.shape_visible = c.visible;
+            snap.hotspot_x = c.hotspot_x;
+            snap.hotspot_y = c.hotspot_y;
+            snap.width = c.width;
+            snap.height = c.height;
+            snap.shape = "color";
+        }
+        return snap;
+    }
+
     /// Copy of the framebuffer with the cursor overlay stamped on top.
     /// The live framebuffer stays pure server state; image output uses
     /// this so composited cursor pixels never pollute screen content.
     pub fn compositedFramebuffer(self: *Client, allocator: std.mem.Allocator) ClientError!Framebuffer {
+        return self.compositedFramebufferWithHighlight(allocator, false);
+    }
+
+    /// compositedFramebuffer with an optional high-contrast locator ring/ticks
+    /// drawn beneath the cursor shape. When the server does not send a cursor
+    /// shape, the highlight is drawn at the pointer estimate on top of the
+    /// server-rendered pointer. A shape the server explicitly hides is never
+    /// highlighted.
+    pub fn compositedFramebufferWithHighlight(self: *Client, allocator: std.mem.Allocator, highlight: bool) ClientError!Framebuffer {
         const fb = &(self.framebuffer orelse return error.FramebufferNotReady);
         var out = try Framebuffer.init(allocator, fb.width, fb.height, fb.pixel_format);
         errdefer out.deinit();
@@ -1261,16 +1408,26 @@ pub const Client = struct {
         // there is nothing to anchor the shape to, so it is not painted.
         if (self.cursor) |*c| {
             if (c.visible) {
-                if (self.pointerEstimate()) |lp| c.stampInto(&out, lp[0], lp[1]);
+                if (self.pointerEstimate()) |lp| {
+                    if (highlight) _ = drawCursorHighlight(&out, lp[0], lp[1]);
+                    c.stampInto(&out, lp[0], lp[1]);
+                }
             }
+        } else if (highlight) {
+            if (self.pointerEstimate()) |lp| _ = drawCursorHighlight(&out, lp[0], lp[1]);
         }
         return out;
     }
 
     /// screenshot() plus the cursor composite, for image output.
     pub fn screenshotComposited(self: *Client, allocator: std.mem.Allocator) ClientError!Framebuffer {
+        return self.screenshotCompositedWithHighlight(allocator, false);
+    }
+
+    /// screenshot() plus the cursor composite and optional highlight overlay.
+    pub fn screenshotCompositedWithHighlight(self: *Client, allocator: std.mem.Allocator, highlight: bool) ClientError!Framebuffer {
         _ = try self.screenshot();
-        return try self.compositedFramebuffer(allocator);
+        return try self.compositedFramebufferWithHighlight(allocator, highlight);
     }
 
     /// Send a key event
@@ -2313,6 +2470,70 @@ test "SetEncodings entry expiry retires the desynchronized stream" {
     var wire: [32]u8 = undefined;
     const n = readPeerAvailable(conn.server, &wire);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 2, 0, 0, 2, 0, 0, 0, 0 }, wire[0..n]);
+}
+
+test "cursor highlight draws locator and metadata follows pointer estimate" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 80, 80);
+    defer conn.deinit();
+    conn.client.setPointerEstimate(40, 40);
+
+    const snap = conn.client.cursorSnapshot();
+    try std.testing.expect(snap.pointer_known);
+    try std.testing.expectEqual(@as(u16, 40), snap.pointer_x);
+    try std.testing.expectEqual(@as(u16, 40), snap.pointer_y);
+    try std.testing.expect(!snap.shape_known);
+
+    var plain = try conn.client.compositedFramebuffer(allocator);
+    defer plain.deinit();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, &plain.getPixelRgb(58, 40));
+
+    var highlighted = try conn.client.compositedFramebufferWithHighlight(allocator, true);
+    defer highlighted.deinit();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 230, 255 }, &highlighted.getPixelRgb(58, 40));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, &highlighted.getPixelRgb(40, 40));
+    // The live framebuffer stays pure server state.
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, &conn.client.framebuffer.?.getPixelRgb(58, 40));
+
+    // A visible shape is reported, then a zero-sized shape hides it and
+    // suppresses the highlight without clearing the shape metadata.
+    const white1 = [_]u8{ 0xFF, 0xFF, 0xFF, 0x00 };
+    try writeCursorMsg(conn.server, 0, 0, 1, 1, &white1);
+    _ = try conn.client.receiveUpdate();
+    const visible_snap = conn.client.cursorSnapshot();
+    try std.testing.expect(visible_snap.shape_known);
+    try std.testing.expect(visible_snap.shape_visible);
+    try writeCursorMsg(conn.server, 0, 0, 0, 0, "");
+    _ = try conn.client.receiveUpdate();
+    try std.testing.expect(conn.client.cursorSnapshot().shape_known);
+    try std.testing.expect(!conn.client.cursorSnapshot().shape_visible);
+    var hidden = try conn.client.compositedFramebufferWithHighlight(allocator, true);
+    defer hidden.deinit();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, &hidden.getPixelRgb(58, 40));
+}
+
+test "setPixelRgb encodes RGB565 pixels" {
+    const allocator = std.testing.allocator;
+    const pf = protocol.PixelFormat{
+        .bits_per_pixel = 16,
+        .depth = 16,
+        .big_endian = false,
+        .true_colour = true,
+        .red_max = 31,
+        .green_max = 63,
+        .blue_max = 31,
+        .red_shift = 11,
+        .green_shift = 5,
+        .blue_shift = 0,
+    };
+    var fb = try Framebuffer.init(allocator, 2, 2, pf);
+    defer fb.deinit();
+    fb.setPixelRgb(1, 1, .{ 255, 0, 0 });
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 0, 0 }, &fb.getPixelRgb(1, 1));
+    fb.setPixelRgb(1, 0, .{ 0, 255, 0 });
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 255, 0 }, &fb.getPixelRgb(1, 0));
+    fb.setPixelRgb(0, 1, .{ 0, 0, 255 });
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 255 }, &fb.getPixelRgb(0, 1));
 }
 
 test "RFB write backpressure honors the absolute I/O deadline" {

@@ -1213,7 +1213,7 @@ fn rfbScreenshotResource(allocator: std.mem.Allocator, arguments: JsonValue, dea
         cancel.deinit();
     }
     const client = getClient(arguments) catch return error.ResourceUnavailable;
-    var frame = client.screenshotComposited(allocator) catch return error.ResourceUnavailable;
+    var frame = client.screenshotCompositedWithHighlight(allocator, true) catch return error.ResourceUnavailable;
     defer frame.deinit();
     const jpeg = image.encodeJpeg(allocator, &frame, 90) catch return error.ResourceUnavailable;
     defer allocator.free(jpeg);
@@ -1221,15 +1221,20 @@ fn rfbScreenshotResource(allocator: std.mem.Allocator, arguments: JsonValue, dea
     const encoded_len = base64_encoder.Encoder.calcSize(jpeg.len);
     const encoded = try allocator.alloc(u8, encoded_len);
     _ = base64_encoder.Encoder.encode(encoded, jpeg);
-    const meta = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels", .{ frame.width, frame.height });
-    return .{ .image = .{ .base64 = encoded, .meta_text = meta } };
+    var meta_buf = std.ArrayList(u8){};
+    errdefer meta_buf.deinit(allocator);
+    const base = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels", .{ frame.width, frame.height });
+    defer allocator.free(base);
+    try meta_buf.appendSlice(allocator, base);
+    try appendRfbCursorSummary(allocator, &meta_buf, client, true);
+    return .{ .image = .{ .base64 = encoded, .meta_text = try meta_buf.toOwnedSlice(allocator) } };
 }
 
 fn screenshotResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, arguments: JsonValue, deadline: u64) !ResourceContent {
     if (ep.winmcpEnabled()) {
-        switch (fetchAgentScreenshotRegionOutcome(allocator, arguments, 90, null, deadline)) {
+        switch (fetchAgentScreenshotRegionOutcome(allocator, arguments, 90, null, true, deadline)) {
             .data => |shot| {
-                const meta = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture)", .{ shot.width, shot.height });
+                const meta = try formatAgentScreenshotMeta(allocator, null, shot, null, false);
                 return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta } };
             },
             .unsupported => {
@@ -1276,12 +1281,12 @@ fn monitorScreenshotResource(
     const mh = if (mon.get("h")) |v| (if (v == .integer) v.integer else null) else null;
     if (mx == null or my == null or mw == null or mh == null or mw.? <= 0 or mh.? <= 0) return error.ResourceUnavailable;
     const region = [4]i64{ mx.?, my.?, mw.?, mh.? };
-    const shot = switch (fetchAgentScreenshotRegionOutcome(allocator, arguments, 90, region, deadline)) {
+    const shot = switch (fetchAgentScreenshotRegionOutcome(allocator, arguments, 90, region, true, deadline)) {
         .data => |shot_data| shot_data,
         .unsupported => return error.ResourceUnsupported,
         .unavailable => return error.ResourceUnavailable,
     };
-    const meta = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture, monitor {d})", .{ shot.width, shot.height, monitor_index });
+    const meta = try formatAgentScreenshotMeta(allocator, null, shot, monitor_index, false);
     return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta } };
 }
 
@@ -1650,6 +1655,7 @@ pub fn handleTool(allocator: std.mem.Allocator, name: []const u8, arguments: ?Js
 fn toolScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     var quality: u8 = 75;
     var delay_ms: u64 = 0;
+    var cursor_highlight = true;
     if (arguments) |args| {
         if (args == .object) {
             if (getInt(args.object, "quality")) |q| {
@@ -1658,6 +1664,7 @@ fn toolScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
             if (getInt(args.object, "delay")) |d| {
                 delay_ms = @intCast(std.math.clamp(d, 0, 10000));
             }
+            cursor_highlight = getBoolFlag(args.object, "cursor_highlight", true);
         }
     }
 
@@ -1668,7 +1675,7 @@ fn toolScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
 
     // Prefer the WinMCP agent's DXGI capture; fall back to RFB framebuffer
     // when the agent is absent or its capture response is unusable.
-    const agent_outcome = fetchAgentScreenshotRegionOutcome(allocator, arguments, quality, null, null);
+    const agent_outcome = fetchAgentScreenshotRegionOutcome(allocator, arguments, quality, null, cursor_highlight, null);
     switch (agent_outcome) {
         .data => |shot| {
             if (agentScreenshotContent(allocator, arguments, shot)) |agent_result| return agent_result;
@@ -1682,19 +1689,24 @@ fn toolScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
 
     // VNC framebuffer capture (fallback and non-agent endpoints)
     const client = try getClient(arguments);
-    var frame = try client.screenshotComposited(allocator);
+    var frame = try client.screenshotCompositedWithHighlight(allocator, cursor_highlight);
     defer frame.deinit();
     const fb = &frame;
     const jpeg = try image.encodeJpeg(allocator, fb, quality);
     defer allocator.free(jpeg);
 
-    // Include resolution metadata so AI agents can compute coordinates,
-    // plus this client's calibration state for this endpoint/resolution.
+    // Include resolution and cursor metadata so AI agents can compute
+    // coordinates, plus calibration state for this endpoint/resolution.
+    var meta_buf = std.ArrayList(u8){};
+    defer meta_buf.deinit(allocator);
     const ep = try getEndpoint(arguments);
     const status = cal.statusLine(allocator, ep.id, fb.width, fb.height);
     defer allocator.free(status);
-    const meta = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels\n{s}", .{ fb.width, fb.height, status });
-    return imageContentWithMeta(allocator, jpeg, meta);
+    const base = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels\n{s}", .{ fb.width, fb.height, status });
+    defer allocator.free(base);
+    try meta_buf.appendSlice(allocator, base);
+    try appendRfbCursorSummary(allocator, &meta_buf, client, cursor_highlight);
+    return imageContentWithMeta(allocator, jpeg, meta_buf.items);
 }
 
 /// vnc_capture_burst (#21) — rapid frame sequence for transient UI states
@@ -1854,11 +1866,72 @@ fn toolCaptureBurst(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
 /// Try to capture a screenshot via the WinMCP agent's native DXGI backend.
 /// Returns null if the agent is unavailable, has no DLL, or the response
 /// cannot be parsed — the caller should fall back to VNC framebuffer.
+const AgentCursorResult = enum { raw, composed, not_separate, free, unknown };
+const AgentCursorShape = enum { unknown, color, monochrome, masked_color };
+
 const AgentScreenshotData = struct {
     content_b64: []u8,
     width: i64,
     height: i64,
+    has_cursor_meta: bool = false,
+    cursor_result: ?AgentCursorResult = null,
+    cursor_highlighted: bool = false,
+    cursor_visible: bool = false,
+    cursor_x: ?i64 = null,
+    cursor_y: ?i64 = null,
+    cursor_screen_x: ?i64 = null,
+    cursor_screen_y: ?i64 = null,
+    cursor_hotspot_x: ?i64 = null,
+    cursor_hotspot_y: ?i64 = null,
+    cursor_width: ?i64 = null,
+    cursor_height: ?i64 = null,
+    cursor_shape: AgentCursorShape = .unknown,
 };
+
+fn parseAgentCursorResult(value: ?JsonValue) ?AgentCursorResult {
+    const v = value orelse return null;
+    if (v != .string) return .unknown;
+    if (std.mem.eql(u8, v.string, "raw")) return .raw;
+    if (std.mem.eql(u8, v.string, "composed")) return .composed;
+    if (std.mem.eql(u8, v.string, "not_separate")) return .not_separate;
+    if (std.mem.eql(u8, v.string, "free")) return .free;
+    return .unknown;
+}
+
+fn parseAgentCursorShape(value: ?JsonValue) AgentCursorShape {
+    const v = value orelse return .unknown;
+    if (v != .string) return .unknown;
+    if (std.mem.eql(u8, v.string, "color")) return .color;
+    if (std.mem.eql(u8, v.string, "monochrome")) return .monochrome;
+    if (std.mem.eql(u8, v.string, "masked_color")) return .masked_color;
+    return .unknown;
+}
+
+fn agentCursorResultName(result: ?AgentCursorResult) []const u8 {
+    return switch (result orelse return "unknown") {
+        .raw => "raw",
+        .composed => "composed",
+        .not_separate => "not_separate",
+        .free => "free",
+        .unknown => "unknown",
+    };
+}
+
+fn agentCursorShapeName(shape: AgentCursorShape) []const u8 {
+    return switch (shape) {
+        .unknown => "unknown",
+        .color => "color",
+        .monochrome => "monochrome",
+        .masked_color => "masked_color",
+    };
+}
+
+fn jsonIntField(data: std.json.ObjectMap, key: []const u8) ?i64 {
+    if (data.get(key)) |v| {
+        if (v == .integer) return v.integer;
+    }
+    return null;
+}
 
 fn parseAgentScreenshotResponse(allocator: std.mem.Allocator, arguments: ?JsonValue, response: []const u8, deadline_ns: ?u64) ?AgentScreenshotData {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{
@@ -1872,15 +1945,16 @@ fn parseAgentScreenshotResponse(allocator: std.mem.Allocator, arguments: ?JsonVa
 
     const data = if (root.get("data")) |d| (if (d == .object) d.object else null) else null;
     if (data == null) return null;
+    const d = data.?;
 
-    const content_b64_ref = if (data.?.get("content")) |c| (if (c == .string) c.string else null) else null;
+    const content_b64_ref = if (d.get("content")) |c| (if (c == .string) c.string else null) else null;
     if (content_b64_ref == null or content_b64_ref.?.len == 0) return null;
 
     const content_b64 = allocator.dupe(u8, content_b64_ref.?) catch return null;
 
     // Get resolution from agent response (w/h may be 0 for full-screen)
-    var res_w: i64 = if (data.?.get("width")) |w| (if (w == .integer) w.integer else 0) else 0;
-    var res_h: i64 = if (data.?.get("height")) |h| (if (h == .integer) h.integer else 0) else 0;
+    var res_w: i64 = if (d.get("width")) |w| (if (w == .integer) w.integer else 0) else 0;
+    var res_h: i64 = if (d.get("height")) |h| (if (h == .integer) h.integer else 0) else 0;
 
     // If agent reported 0×0 (full-screen capture), look up actual dims from
     // screen_info within the same call budget; if the lookup cannot finish
@@ -1889,11 +1963,140 @@ fn parseAgentScreenshotResponse(allocator: std.mem.Allocator, arguments: ?JsonVa
         getScreenDimsDeadline(allocator, arguments, &res_w, &res_h, deadline_ns orelse 0);
     }
 
+    const has_cursor_meta = d.get("cursor_result") != null or
+        d.get("cursor_highlighted") != null or d.get("cursor_visible") != null;
+    const cursor_highlighted = if (d.get("cursor_highlighted")) |v|
+        (v == .bool and v.bool)
+    else
+        false;
+    const cursor_visible = if (d.get("cursor_visible")) |v|
+        (v == .bool and v.bool)
+    else
+        false;
+
     return AgentScreenshotData{
         .content_b64 = content_b64,
         .width = res_w,
         .height = res_h,
+        .has_cursor_meta = has_cursor_meta,
+        .cursor_result = parseAgentCursorResult(d.get("cursor_result")),
+        .cursor_highlighted = cursor_highlighted,
+        .cursor_visible = cursor_visible,
+        .cursor_x = jsonIntField(d, "cursor_x"),
+        .cursor_y = jsonIntField(d, "cursor_y"),
+        .cursor_screen_x = jsonIntField(d, "cursor_screen_x"),
+        .cursor_screen_y = jsonIntField(d, "cursor_screen_y"),
+        .cursor_hotspot_x = jsonIntField(d, "cursor_hotspot_x"),
+        .cursor_hotspot_y = jsonIntField(d, "cursor_hotspot_y"),
+        .cursor_width = jsonIntField(d, "cursor_width"),
+        .cursor_height = jsonIntField(d, "cursor_height"),
+        .cursor_shape = parseAgentCursorShape(d.get("cursor_shape")),
     };
+}
+
+fn appendCursorInt(allocator: std.mem.Allocator, out: *std.ArrayList(u8), label: []const u8, value: ?i64) !void {
+    const v = value orelse return;
+    const seg = try std.fmt.allocPrint(allocator, " {s}={d}", .{ label, v });
+    defer allocator.free(seg);
+    try out.appendSlice(allocator, seg);
+}
+
+fn appendCursorPair(allocator: std.mem.Allocator, out: *std.ArrayList(u8), label: []const u8, a: ?i64, b: ?i64) !void {
+    if (a == null or b == null) return;
+    const seg = try std.fmt.allocPrint(allocator, " {s}=({d},{d})", .{ label, a.?, b.? });
+    defer allocator.free(seg);
+    try out.appendSlice(allocator, seg);
+}
+
+fn appendCursorSize(allocator: std.mem.Allocator, out: *std.ArrayList(u8), width: ?i64, height: ?i64) !void {
+    if (width == null or height == null) return;
+    const seg = try std.fmt.allocPrint(allocator, " size={d}x{d}", .{ width.?, height.? });
+    defer allocator.free(seg);
+    try out.appendSlice(allocator, seg);
+}
+
+fn appendAgentCursorSummary(allocator: std.mem.Allocator, out: *std.ArrayList(u8), shot: AgentScreenshotData) !void {
+    if (!shot.has_cursor_meta) return;
+    if (out.items.len > 0) try out.append(allocator, '\n');
+    try out.appendSlice(allocator, "Cursor: visible=");
+    try out.appendSlice(allocator, if (shot.cursor_visible) "true" else "false");
+    if (shot.cursor_visible) {
+        try appendCursorInt(allocator, out, "x", shot.cursor_x);
+        try appendCursorInt(allocator, out, "y", shot.cursor_y);
+        try appendCursorPair(allocator, out, "screen", shot.cursor_screen_x, shot.cursor_screen_y);
+        try appendCursorPair(allocator, out, "hotspot", shot.cursor_hotspot_x, shot.cursor_hotspot_y);
+        try appendCursorSize(allocator, out, shot.cursor_width, shot.cursor_height);
+        if (shot.cursor_shape != .unknown) {
+            const seg = try std.fmt.allocPrint(allocator, " shape={s}", .{agentCursorShapeName(shot.cursor_shape)});
+            defer allocator.free(seg);
+            try out.appendSlice(allocator, seg);
+        }
+    }
+    try out.appendSlice(allocator, if (shot.cursor_highlighted) " highlighted=true" else " highlighted=false");
+    if (shot.cursor_result) |r| {
+        const seg = try std.fmt.allocPrint(allocator, " result={s}", .{agentCursorResultName(r)});
+        defer allocator.free(seg);
+        try out.appendSlice(allocator, seg);
+    }
+}
+
+fn formatAgentScreenshotMeta(
+    allocator: std.mem.Allocator,
+    arguments: ?JsonValue,
+    shot: AgentScreenshotData,
+    monitor_index: ?u32,
+    with_calibration: bool,
+) ![]u8 {
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    if (monitor_index) |idx| {
+        const base = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture, monitor {d})", .{ shot.width, shot.height, idx });
+        defer allocator.free(base);
+        try out.appendSlice(allocator, base);
+    } else {
+        const base = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture)", .{ shot.width, shot.height });
+        defer allocator.free(base);
+        try out.appendSlice(allocator, base);
+    }
+    if (with_calibration) {
+        const ep = try getEndpoint(arguments);
+        const status = cal.statusLine(allocator, ep.id, @intCast(@max(0, @min(shot.width, 65535))), @intCast(@max(0, @min(shot.height, 65535))));
+        defer allocator.free(status);
+        try out.append(allocator, '\n');
+        try out.appendSlice(allocator, status);
+    }
+    try appendAgentCursorSummary(allocator, &out, shot);
+    return out.toOwnedSlice(allocator);
+}
+
+fn appendRfbCursorSummary(allocator: std.mem.Allocator, out: *std.ArrayList(u8), client: *rfb_client.Client, highlighted: bool) !void {
+    const snap = client.cursorSnapshot();
+    if (!snap.pointer_known and !snap.shape_known) return;
+    if (out.items.len > 0) try out.append(allocator, '\n');
+    const visible = if (snap.shape_known) snap.shape_visible else snap.pointer_known;
+    try out.appendSlice(allocator, "Cursor: visible=");
+    try out.appendSlice(allocator, if (visible) "true" else "false");
+    if (visible and snap.pointer_known) {
+        const x: i64 = snap.pointer_x;
+        const y: i64 = snap.pointer_y;
+        try appendCursorInt(allocator, out, "x", x);
+        try appendCursorInt(allocator, out, "y", y);
+        try appendCursorPair(allocator, out, "screen", x, y);
+    }
+    if (snap.shape_known) {
+        const hx: i64 = snap.hotspot_x;
+        const hy: i64 = snap.hotspot_y;
+        const w: i64 = snap.width;
+        const h: i64 = snap.height;
+        try appendCursorPair(allocator, out, "hotspot", hx, hy);
+        try appendCursorSize(allocator, out, w, h);
+        const seg = try std.fmt.allocPrint(allocator, " shape={s}", .{snap.shape});
+        defer allocator.free(seg);
+        try out.appendSlice(allocator, seg);
+    }
+    const did_highlight = highlighted and visible and snap.pointer_known;
+    try out.appendSlice(allocator, if (did_highlight) " highlighted=true" else " highlighted=false");
+    try out.appendSlice(allocator, " source=rfb");
 }
 
 const ScreenshotAttempt = union(enum) {
@@ -1909,11 +2112,12 @@ const AgentScreenshotOutcome = union(enum) {
     unavailable,
 };
 
-fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, cursor_mode: u8, region: ?[4]i64, timeout_secs: u32, deadline_ns: u64) ScreenshotAttempt {
+fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, cursor_mode: u8, highlight: bool, region: ?[4]i64, timeout_secs: u32, deadline_ns: u64) ScreenshotAttempt {
+    const highlight_param: []const u8 = if (cursor_mode == 1 and highlight) ",\"cursor_highlight\":1" else "";
     const params = if (region) |r|
-        std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"w\":{d},\"h\":{d},\"quality\":{d},\"cursor\":{d}", .{ r[0], r[1], r[2], r[3], quality, cursor_mode }) catch return .unavailable
+        std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"w\":{d},\"h\":{d},\"quality\":{d},\"cursor\":{d}{s}", .{ r[0], r[1], r[2], r[3], quality, cursor_mode, highlight_param }) catch return .unavailable
     else
-        std.fmt.allocPrint(allocator, "\"quality\":{d},\"cursor\":{d}", .{ quality, cursor_mode }) catch return .unavailable;
+        std.fmt.allocPrint(allocator, "\"quality\":{d},\"cursor\":{d}{s}", .{ quality, cursor_mode, highlight_param }) catch return .unavailable;
     defer allocator.free(params);
 
     const response = callHelperWithDeadline(allocator, arguments, "screenshot", params, timeout_secs, deadline_ns) catch |err| {
@@ -1929,15 +2133,15 @@ fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonVal
     return .{ .data = data };
 }
 
-fn fetchAgentScreenshotRegionOutcome(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, region: ?[4]i64, deadline: ?u64) AgentScreenshotOutcome {
+fn fetchAgentScreenshotRegionOutcome(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, region: ?[4]i64, highlight: bool, deadline: ?u64) AgentScreenshotOutcome {
     const deadline_ns = deadline orelse 0;
     const compose_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
-    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, region, compose_timeout, deadline_ns)) {
+    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, region, compose_timeout, deadline_ns)) {
         .data => |shot| return .{ .data = shot },
         .unsupported => |err| return .{ .unsupported = err },
         .cursor_rejected => {
             const raw_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
-            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, region, raw_timeout, deadline_ns)) {
+            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, region, raw_timeout, deadline_ns)) {
                 .data => |shot| return .{ .data = shot },
                 .unsupported => |err| return .{ .unsupported = err },
                 .cursor_rejected, .unavailable => return .unavailable,
@@ -1947,15 +2151,15 @@ fn fetchAgentScreenshotRegionOutcome(allocator: std.mem.Allocator, arguments: ?J
     }
 }
 
-fn fetchAgentScreenshotRegionWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, region: ?[4]i64, deadline: ?u64) ?AgentScreenshotData {
-    return switch (fetchAgentScreenshotRegionOutcome(allocator, arguments, quality, region, deadline)) {
+fn fetchAgentScreenshotRegionWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, region: ?[4]i64, highlight: bool, deadline: ?u64) ?AgentScreenshotData {
+    return switch (fetchAgentScreenshotRegionOutcome(allocator, arguments, quality, region, highlight, deadline)) {
         .data => |shot| shot,
         else => null,
     };
 }
 
-fn fetchAgentScreenshotWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, deadline: ?u64) ?AgentScreenshotData {
-    return fetchAgentScreenshotRegionWithDeadline(allocator, arguments, quality, null, deadline);
+fn fetchAgentScreenshotWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, highlight: bool, deadline: ?u64) ?AgentScreenshotData {
+    return fetchAgentScreenshotRegionWithDeadline(allocator, arguments, quality, null, highlight, deadline);
 }
 
 /// Build MCP image content from an agent capture. Prefer cursor composition
@@ -1963,10 +2167,7 @@ fn fetchAgentScreenshotWithDeadline(allocator: std.mem.Allocator, arguments: ?Js
 /// composition is unsupported or explicitly rejected, retry raw once.
 fn agentScreenshotContent(allocator: std.mem.Allocator, arguments: ?JsonValue, shot: AgentScreenshotData) ?JsonValue {
     // Build MCP image content with pre-encoded base64 JPEG
-    const ep = getEndpoint(arguments) catch return null;
-    const cal_status = cal.statusLine(allocator, ep.id, @intCast(@max(0, @min(shot.width, 65535))), @intCast(@max(0, @min(shot.height, 65535))));
-    defer allocator.free(cal_status);
-    const meta = std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture)\n{s}", .{ shot.width, shot.height, cal_status }) catch return null;
+    const meta = formatAgentScreenshotMeta(allocator, arguments, shot, null, true) catch return null;
 
     var content_arr = std.json.Array.init(allocator);
 
@@ -2285,7 +2486,7 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     // Prefer the WinMCP agent's DXGI capture (with cursor composed, raw
     // fallback on cursor-specific rejection) so click confirmation works on
     // agent-only endpoints; fall back to RFB.
-    const agent_capture = if (capture_window) fetchAgentScreenshotWithDeadline(allocator, arguments, 65, deadline) else null;
+    const agent_capture = if (capture_window) fetchAgentScreenshotWithDeadline(allocator, arguments, 65, true, deadline) else null;
     if (agent_capture) |shot| {
         const ep = try getEndpoint(arguments);
         const status = cal.statusLine(allocator, ep.id, @intCast(@max(0, @min(shot.width, 65535))), @intCast(@max(0, @min(shot.height, 65535))));
@@ -2319,7 +2520,7 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     if (!agent_click and capture_window and rfb_click_client != null and deadlineRemainingNs(deadline) > std.time.ns_per_s) {
         if (rfb_click_client) |c| {
             c.setReadDeadline(deadline);
-            frame = c.screenshotComposited(allocator) catch null;
+            frame = c.screenshotCompositedWithHighlight(allocator, true) catch null;
             c.setReadDeadline(0);
         }
     }
@@ -3386,6 +3587,13 @@ fn toolPasteText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue
 
 /// Helper tool: call the WinMCP agent on the endpoint (persistent connection).
 /// timeout_secs: override SO_RCVTIMEO for this call (0 = use default 30s).
+fn stripCursorHighlightParam(params: ?[]const u8) ?[]const u8 {
+    const p = params orelse return null;
+    const suffix = ",\"cursor_highlight\":1";
+    if (std.mem.endsWith(u8, p, suffix)) return p[0 .. p.len - suffix.len];
+    return p;
+}
+
 fn callHelper(allocator: std.mem.Allocator, arguments: ?JsonValue, command: []const u8, extra_params: ?[]const u8) ![]u8 {
     return callHelperWithTimeout(allocator, arguments, command, extra_params, 0);
 }
@@ -3427,6 +3635,7 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
         while (attempt < max_dispatch_attempts) : (attempt += 1) {
             if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
             if (deadline_ns != 0 and helperTimeoutForDeadline(deadline_ns) == null) return error.CallCancelled;
+            var effective_params = extra_params;
 
             const decision = helperCapabilitiesForCall(ep, pw_slice, timeout_secs, deadline_ns) catch |err| {
                 if (err == error.CapabilityProbeSoftTimeout) {
@@ -3453,6 +3662,11 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
                                     if (!supported) return error.CursorComposeUnsupported;
                                 }
                             }
+                            if (std.mem.indexOf(u8, params, "\"cursor_highlight\":1") != null) {
+                                if (caps.supportsNative("cursor_highlight")) |supported| {
+                                    if (!supported) effective_params = stripCursorHighlightParam(effective_params);
+                                }
+                            }
                         }
                     } else if (std.mem.eql(u8, command, "ocr_region")) {
                         if (caps.supportsNative("ocr")) |supported| {
@@ -3472,7 +3686,7 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
                 ep,
                 pw_slice,
                 command,
-                extra_params,
+                effective_params,
                 timeout_secs,
                 deadline_ns,
                 null,
@@ -3924,7 +4138,8 @@ fn helperErr(allocator: std.mem.Allocator, err: anyerror) !JsonValue {
             allocator,
             "ERROR: the call was cancelled (timed out) before the request could be sent. No action was taken on the target.",
         ),
-        error.AuthFailed => errorTextContent(allocator,
+        error.AuthFailed => errorTextContent(
+            allocator,
             "ERROR: WinMCP authentication failed or its configured password file is unreadable, not absolute, or empty. Check protocols.winmcp.password_file (or the legacy password_file), the agent password, and retry. No request was sent.",
         ),
         error.AgentCommandUnsupported => errorTextContent(
@@ -12829,4 +13044,190 @@ test "protocol password overrides resolve independently for VNC and WinMCP" {
     try std.testing.expect(ep.winmcpEnabled());
     try std.testing.expectEqualStrings("/vnc", ep.password_file);
     try std.testing.expectEqualStrings("/winmcp", ep.winmcp_password_file);
+}
+
+test "agent cursor metadata parses and formats" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const response =
+        \\{"status":"ok","data":{"width":800,"height":600,
+        \\"cursor_mode":"compose","cursor_result":"composed",
+        \\"cursor_highlighted":true,"cursor_visible":true,
+        \\"cursor_x":100,"cursor_y":150,
+        \\"cursor_screen_x":400,"cursor_screen_y":300,
+        \\"cursor_hotspot_x":2,"cursor_hotspot_y":3,
+        \\"cursor_width":32,"cursor_height":48,"cursor_shape":"masked_color",
+        \\"content":"YWJj"}}
+    ;
+    const shot = parseAgentScreenshotResponse(a, null, response, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(shot.has_cursor_meta);
+    try std.testing.expectEqual(AgentCursorResult.composed, shot.cursor_result.?);
+    try std.testing.expect(shot.cursor_highlighted);
+    try std.testing.expect(shot.cursor_visible);
+    try std.testing.expectEqual(@as(?i64, 100), shot.cursor_x);
+    try std.testing.expectEqual(@as(?i64, 150), shot.cursor_y);
+    try std.testing.expectEqual(AgentCursorShape.masked_color, shot.cursor_shape);
+
+    const meta = try formatAgentScreenshotMeta(a, null, shot, null, false);
+    try std.testing.expectEqualStrings(
+        "Resolution: 800x600 pixels (WinMCP agent DXGI capture)\n" ++
+            "Cursor: visible=true x=100 y=150 screen=(400,300) hotspot=(2,3) size=32x48 " ++
+            "shape=masked_color highlighted=true result=composed",
+        meta,
+    );
+
+    const old_agent_response =
+        \\{"status":"ok","data":{"width":64,"height":64,"content":"YWJj"}}
+    ;
+    const old_shot = parseAgentScreenshotResponse(a, null, old_agent_response, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!old_shot.has_cursor_meta);
+    const old_meta = try formatAgentScreenshotMeta(a, null, old_shot, 2, false);
+    try std.testing.expectEqualStrings("Resolution: 64x64 pixels (WinMCP agent DXGI capture, monitor 2)", old_meta);
+
+    const hidden_response =
+        \\{"status":"ok","data":{"width":64,"height":64,
+        \\"cursor_result":"not_separate","cursor_highlighted":false,
+        \\"cursor_visible":false,"content":"YWJj"}}
+    ;
+    const hidden = parseAgentScreenshotResponse(a, null, hidden_response, null) orelse return error.TestUnexpectedResult;
+    const hidden_meta = try formatAgentScreenshotMeta(a, null, hidden, null, false);
+    try std.testing.expect(std.mem.indexOf(u8, hidden_meta, "Cursor: visible=false highlighted=false result=not_separate") != null);
+
+    try std.testing.expectEqualStrings(
+        "\"quality\":75,\"cursor\":1",
+        stripCursorHighlightParam("\"quality\":75,\"cursor\":1,\"cursor_highlight\":1").?,
+    );
+    try std.testing.expectEqualStrings(
+        "\"quality\":75,\"cursor\":1",
+        stripCursorHighlightParam("\"quality\":75,\"cursor\":1").?,
+    );
+    try std.testing.expect(stripCursorHighlightParam(null) == null);
+}
+
+test "agent screenshot highlight is capability-gated and reported" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var asset_arena = std.heap.ArenaAllocator.init(allocator);
+    defer asset_arena.deinit();
+    const assets = asset_arena.allocator();
+    const capabilities = try testV2Caps(assets, .{
+        .commands = "\"capabilities\",\"screen_info\",\"screenshot\"",
+        .native = "\"screenshot\",\"cursor_compose\",\"cursor_highlight\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\"]",
+    });
+    const screenshot_resp = try std.fmt.allocPrint(
+        assets,
+        "{{\"status\":\"ok\",\"data\":{{\"width\":64,\"height\":64," ++
+            "\"cursor_mode\":\"compose\",\"cursor_result\":\"composed\"," ++
+            "\"cursor_highlighted\":true,\"cursor_visible\":true," ++
+            "\"cursor_x\":10,\"cursor_y\":20,\"cursor_screen_x\":110,\"cursor_screen_y\":120," ++
+            "\"cursor_hotspot_x\":0,\"cursor_hotspot_y\":0," ++
+            "\"cursor_width\":32,\"cursor_height\":32,\"cursor_shape\":\"color\"," ++
+            "\"jpeg_bytes\":411,\"content\":\"{s}\"}}}}\n",
+        .{test_jpeg_b64},
+    );
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = capabilities,
+        .screenshot_resp = screenshot_resp,
+    };
+    defer agent.close();
+    try agent.start();
+
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const on_result = try toolScreenshot(arena.allocator(), null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(on_result), "Cursor: visible=true x=10 y=20 screen=(110,120) hotspot=(0,0) size=32x32 shape=color highlighted=true result=composed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, agent.recordedRequest(agent.requestCount() - 1), "\"cursor\":1,\"cursor_highlight\":1") != null);
+
+    const off_result = try toolScreenshot(arena.allocator(), try testArgs(arena.allocator(), "{\"cursor_highlight\":false}"));
+    _ = off_result;
+    const off_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, off_req, "\"cursor\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, off_req, "cursor_highlight") == null);
+    try std.testing.expectEqual(@as(u32, 2), agent.screenshot_calls.load(.acquire));
+}
+
+test "agent screenshot omits cursor_highlight when capability is absent" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var asset_arena = std.heap.ArenaAllocator.init(allocator);
+    defer asset_arena.deinit();
+    const assets = asset_arena.allocator();
+    const capabilities = try testV2Caps(assets, .{
+        .commands = "\"capabilities\",\"screen_info\",\"screenshot\"",
+        .native = "\"screenshot\",\"cursor_compose\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\"]",
+    });
+    const screenshot_resp = try std.fmt.allocPrint(
+        assets,
+        "{{\"status\":\"ok\",\"data\":{{\"width\":64,\"height\":64," ++
+            "\"cursor_mode\":\"compose\",\"cursor_result\":\"composed\"," ++
+            "\"jpeg_bytes\":411,\"content\":\"{s}\"}}}}\n",
+        .{test_jpeg_b64},
+    );
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = capabilities,
+        .screenshot_resp = screenshot_resp,
+    };
+    defer agent.close();
+    try agent.start();
+
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const result = try toolScreenshot(arena.allocator(), null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(result), "Resolution: 64x64") != null);
+    const req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, req, "\"cursor\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req, "cursor_highlight") == null);
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
 }
