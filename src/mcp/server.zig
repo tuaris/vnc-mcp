@@ -12,11 +12,10 @@ pub const server_name = "vnc-mcp-server";
 pub const server_version = "0.16.0";
 pub const stateless_protocol_version = "2026-07-28";
 const subscription_setup_budget_ns: u64 = 10 * std.time.ns_per_s;
-const notification_queue_cap: usize = 64;
 const max_input_line_bytes: usize = 64 * 1024 * 1024;
 
 const result_type_prefix = "\"resultType\":\"complete\",";
-const result_meta_suffix = ",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"vnc-mcp-server\",\"version\":\"0.16.0\"}}";
+const result_meta_suffix = std.fmt.comptimePrint(",\"_meta\":{{\"io.modelcontextprotocol/serverInfo\":{{\"name\":\"{s}\",\"version\":\"{s}\"}}}}", .{ server_name, server_version });
 const cache_result_suffix = ",\"ttlMs\":0,\"cacheScope\":\"private\"";
 
 const OutLine = struct { data: []u8, is_notification: bool };
@@ -143,6 +142,8 @@ pub const McpServer = struct {
 
     pub fn deinit(self: *McpServer) void {
         self.stopOutputWriter();
+        self.out_queue.deinit(self.allocator);
+        self.out_queue = .empty;
         self.closeWakePipe();
         self.subscriptions.deinit();
         var it = self.agent_event_masks.iterator();
@@ -239,7 +240,8 @@ pub const McpServer = struct {
         while (i < self.out_queue.items.len) : (i += 1) {
             self.allocator.free(self.out_queue.items[i].data);
         }
-        self.out_queue.clearRetainingCapacity();
+        self.out_queue.deinit(self.allocator);
+        self.out_queue = .empty;
         self.out_head = 0;
         self.out_bytes = 0;
         self.out_notification_count = 0;
@@ -611,6 +613,19 @@ pub const McpServer = struct {
         self.stateless = false;
         defer self.stateless = false;
 
+        // Notifications never receive a JSON-RPC response, even when they
+        // carry partial modern _meta fields; process their side effect only.
+        if (id == null) {
+            if (std.mem.eql(u8, method, "notifications/cancelled")) {
+                try self.handleCancelNotification(params);
+            } else if (std.mem.eql(u8, method, "initialized") or
+                std.mem.eql(u8, method, "notifications/initialized"))
+            {
+                self.initialized = true;
+            }
+            return;
+        }
+
         var meta_present = false;
         if (params) |p| {
             if (p == .object) {
@@ -864,10 +879,7 @@ pub const McpServer = struct {
     }
 
     fn handleSubscriptionsListen(self: *McpServer, id: ?JsonValue, params: ?JsonValue) !void {
-        if (id == null) {
-            try self.sendError(null, -32602, "subscriptions/listen requires an id");
-            return;
-        }
+        if (id == null) return;
         const p = params orelse {
             try self.sendError(id, -32602, "Missing params");
             return;
@@ -901,7 +913,7 @@ pub const McpServer = struct {
                 try self.sendError(id, -32602, "resourceSubscriptions must be an array");
                 return;
             }
-            if (rs.array.items.len > notification_queue_cap) {
+            if (rs.array.items.len > subscriptions_mod.max_uris_per_subscription) {
                 try self.sendError(id, -32602, "Too many resource subscriptions");
                 return;
             }
@@ -1034,6 +1046,7 @@ pub const McpServer = struct {
         var accepted_count: usize = 0;
         for (candidates.items) |c| {
             if (!c.keep) continue;
+            if (accepted_count >= accepted_buf.len) break;
             accepted_buf[accepted_count] = .{
                 .uri = c.uri,
                 .endpoint_id = c.endpoint_id,
@@ -2937,12 +2950,30 @@ test "stateless discover and subscriptions/listen forward coalesced updates" {
     try std.testing.expectEqualStrings("desktop://agent/windows", update_obj.get("params").?.object.get("uri").?.string);
     try std.testing.expectEqual(@as(i64, 7), update_obj.get("params").?.object.get("_meta").?.object.get("io.modelcontextprotocol/subscriptionId").?.integer);
 
-    try server.processLine("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":7}}");
+    const partial_cancel = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{{{s},\"requestId\":7}}}}", .{meta});
+    const out_before_cancel = (try out_file.stat()).size;
+    try server.processLine(partial_cancel);
+    try std.testing.expectEqual(out_before_cancel, (try out_file.stat()).size);
     const cancel_deadline = nowNs() + 2 * std.time.ns_per_s;
     while (agent.subscribe_calls.load(.acquire) < 2 and nowNs() < cancel_deadline)
         std.Thread.sleep(5 * std.time.ns_per_ms);
     try std.testing.expect(agent.subscribe_calls.load(.acquire) >= 2);
     try std.testing.expectEqual(@as(usize, 0), server.subscriptions.count());
+}
+
+test "output writer stop releases queue backing storage" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var out_file = try tmp.dir.createFile("out.json", .{ .read = true, .truncate = true });
+    defer out_file.close();
+    var server = McpServer.init(allocator, std.fs.File.stdin(), out_file, tools_mod.handleTool);
+    defer server.deinit();
+    try server.startOutputWriter();
+    try server.enqueueOutput("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\"}", true, true);
+    server.stopOutputWriter();
+    try std.testing.expectEqual(@as(usize, 0), server.out_queue.capacity);
+    try std.testing.expectEqual(@as(usize, 0), server.out_queue.items.len);
 }
 
 test "MCP resource list, templates, and text reads use JSON-RPC shapes" {

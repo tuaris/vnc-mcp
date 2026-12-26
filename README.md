@@ -235,11 +235,12 @@ subscription notifications.
 Supported subscription targets are `desktop://{endpoint}/features`, `/windows`,
 `/windows/{window_id}`, `/windows/{window_id}/ui-tree` (including node subtrees), `/ui-tree`,
 `/clipboard`, `/screenshot`, `/monitor/{n}/screenshot`, `/windows/{window_id}/screenshot` and the
-`vnc://screenshot` aliases. Unsupported, malformed, VNC-only or capability-unsupported URIs are
-omitted from the acknowledgement filter instead of failing the whole stream; at most 64 URIs per
-subscription and 32 active subscriptions are accepted. Each accepted endpoint is probed for
-WinMCP protocol 2 notifications support and the agent receives a connection-scoped
-`subscribe_events` / `unsubscribe_events` update for the union of active resource event kinds.
+`vnc://screenshot` aliases. Unsupported, malformed URI strings, VNC-only or capability-unsupported URIs are
+omitted from the acknowledgement filter instead of failing the whole stream; non-string
+`resourceSubscriptions` entries or more than 64 entries fail the request with `-32602`, and at most
+32 active subscriptions are accepted. Each accepted endpoint is probed for WinMCP protocol 2
+notifications support and the agent receives a connection-scoped `subscribe_events` update for the
+union of active resource event kinds (`"events":[]` clears the subscription when no kinds remain).
 Dirty URIs are deduplicated per subscription, coalesced with a 100 ms minimum interval and bounded
 per subscription; helper event lines are routed off the helper reader thread into a bounded output
 queue so a slow stdout consumer does not block tool dispatch or helper I/O. Losing a helper

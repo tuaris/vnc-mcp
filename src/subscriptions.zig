@@ -204,7 +204,7 @@ pub const State = struct {
                 else => false,
             },
             .session_changed => switch (u.kind) {
-                .features, .screenshot, .monitor_screenshot => true,
+                .features, .screenshot, .monitor_screenshot, .window_screenshot => true,
                 else => false,
             },
         };
@@ -423,6 +423,37 @@ test "subscription emits all endpoints stale and drops removed ids" {
         allocator.free(ids);
     }
     try std.testing.expectEqual(@as(usize, 0), ids.len);
+}
+
+test "subscription gating and URI matching agree for every resource kind" {
+    const allocator = std.testing.allocator;
+    const kinds = [_]Kind{
+        .features, .windows,   .window,     .window_screenshot,  .window_ui_tree,
+        .ui_tree,  .clipboard, .screenshot, .monitor_screenshot,
+    };
+    const events = [_]EventKind{
+        .windows_changed, .clipboard_changed, .display_changed,
+        .session_changed, .ui_changed,
+    };
+    for (kinds) |kind| {
+        const mask = neededEventMask(kind);
+        for (events) |ev| {
+            var state = State.init(allocator);
+            defer state.deinit();
+            const window_id: ?[]const u8 = switch (kind) {
+                .window, .window_screenshot, .window_ui_tree => "w-1",
+                else => null,
+            };
+            try state.add("1", &.{.{
+                .uri = "desktop://ep/x",
+                .endpoint_id = "ep",
+                .kind = kind,
+                .window_id = window_id,
+            }});
+            const changed = state.markEvent("ep", ev, window_id, 1000);
+            try std.testing.expectEqual((mask & eventMask(ev)) != 0, changed);
+        }
+    }
 }
 
 test "subscription bounds count, URI count and duplicate ids" {

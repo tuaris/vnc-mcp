@@ -3325,6 +3325,8 @@ pub fn probeEndpointNotificationSupport(
     const data_val = parsed.value.object.get("data") orelse return .{};
     if (data_val != .object) return .{};
     const data = data_val.object;
+    const protocol_val = data.get("protocol") orelse return .{};
+    if (protocol_val != .integer or protocol_val.integer != 2) return .{};
     if (!jsonArrayContains(data.get("features"), "notifications")) return .{};
     if (!jsonArrayContains(data.get("features"), "request_ids") or
         !jsonArrayContains(data.get("features"), "concurrent_requests"))

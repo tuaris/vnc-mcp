@@ -331,10 +331,20 @@ const MuxSession = struct {
 
     fn handleLine(self: *MuxSession, line: []const u8) !void {
         const parsed = muxLineId(line) orelse {
-            const is_event = line.len <= 1024 * 1024 and
-                std.mem.indexOf(u8, line, "desktop.event.v1") != null and
-                std.mem.indexOf(u8, line, "\"event\"") != null;
-            if (!is_event) return error.ProtocolError;
+            const EventEnvelope = struct {
+                schema: []const u8 = "",
+                event: []const u8 = "",
+            };
+            if (line.len > 1024 * 1024) return error.ProtocolError;
+            const event_parsed = std.json.parseFromSlice(EventEnvelope, self.allocator, line, .{
+                .ignore_unknown_fields = true,
+                .duplicate_field_behavior = .@"error",
+            }) catch return error.ProtocolError;
+            defer event_parsed.deinit();
+            if (!std.mem.eql(u8, event_parsed.value.schema, "desktop.event.v1") or
+                event_parsed.value.event.len == 0 or
+                event_parsed.value.event.len > 64)
+                return error.ProtocolError;
             dispatchEvent(self.endpoint_id, line);
             return;
         };
