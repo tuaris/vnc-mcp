@@ -249,7 +249,8 @@ pub const McpServer = struct {
             "5. For window switching, use Alt+Tab or vnc_set_active_window — do NOT click taskbar buttons by guessing.\n" ++
             "9. vnc_ui_click_element / vnc_ui_element_text match names EXACTLY by default (pass match=\"substring\" for case-insensitive partial match). " ++
             "If multiple elements match, the tools act on nothing and return the match count plus candidate bounding rects — retry with index (0-based) or click a candidate rect's center via vnc_click.\n" ++
-            "10. Helper tools (vnc_run_command, vnc_window_list, vnc_active_window, vnc_screen_info, vnc_ocr_region, vnc_list_processes, vnc_list_services, vnc_registry_read) provide authoritative system state — prefer them over visual guessing.";
+            "10. Helper tools (vnc_run_command, vnc_window_list, vnc_active_window, vnc_screen_info, vnc_ocr_region, vnc_list_processes, vnc_list_services, vnc_registry_read) provide authoritative system state — prefer them over visual guessing.\n" ++
+            "11. Read-only browser views are desktop://{endpoint}/browser/... MCP resources (use resources/list and resources/templates/list). Former read-only tool names map as follows: vnc_browser_state -> /browser/marionette; vnc_browser_screenshot -> /browser/marionette/screenshot or /browser/elements/{handle}/screenshot; vnc_browser_find -> /browser/elements?value=...; vnc_browser_text -> /browser/elements/{handle}/text; vnc_browser_console -> /browser/console; vnc_browser_network -> /browser/network, /browser/network/{seq} or /browser/network/resource/{resource_id}; vnc_browser_dom -> /browser/dom?selector=... . Prefix each path with desktop://{endpoint}. Browser action tools remain tools: vnc_browser (action navigate/click/type/reset), vnc_browser_eval, vnc_browser_devtools_eval and vnc_browser_devtools; tools/call still accepts the legacy read-only tool names.";
 
         const instructions_uncalibrated =
             "VNC remote desktop control server. Use vnc_list_endpoints to see available machines. " ++
@@ -628,7 +629,7 @@ pub const McpServer = struct {
 
         const response = switch (resource) {
             .image => |img| blk: {
-                const escaped_mime = try jsonEscape(self.allocator, "image/jpeg");
+                const escaped_mime = try jsonEscape(self.allocator, img.mime_type);
                 defer self.allocator.free(escaped_mime);
                 const escaped_meta = try jsonEscape(self.allocator, img.meta_text);
                 defer self.allocator.free(escaped_meta);
@@ -778,6 +779,8 @@ const McpScriptedAgent = struct {
     marker_delay_ms: u64 = 0,
     withhold_screenshot: bool = false,
     screenshot_reply: ?[]const u8 = null,
+    browser_screenshot_reply: ?[]const u8 = null,
+    rdp_dom_query_reply: ?[]const u8 = null,
     window_list_reply: ?[]const u8 = null,
     clipboard_reply: ?[]const u8 = null,
     capabilities_reply: ?[]const u8 = null,
@@ -959,6 +962,10 @@ const McpScriptedAgent = struct {
                     if (self.window_list_reply) |r| reply = r;
                 } else if (serverTestHasCommand(req, "clipboard_get")) {
                     if (self.clipboard_reply) |r| reply = r;
+                } else if (serverTestHasCommand(req, "browser_screenshot")) {
+                    if (self.browser_screenshot_reply) |r| reply = r;
+                } else if (serverTestHasCommand(req, "rdp_dom_query")) {
+                    if (self.rdp_dom_query_reply) |r| reply = r;
                 }
                 if (self.drop_capabilities_reply and serverTestHasCommand(req, "capabilities")) {
                     s.close();
@@ -1821,6 +1828,8 @@ test "MCP resource list, templates, and text reads use JSON-RPC shapes" {
         .listener = try h_addr.listen(.{}),
         .window_list_reply = "{\"status\":\"ok\",\"data\":{\"windows\":[{\"title\":\"Editor\"}]}}\n",
         .clipboard_reply = "{\"status\":\"ok\",\"data\":{\"text\":\"line 1\\nline 2\\u000cpage\\b \\u00e9\"}}\n",
+        .browser_screenshot_reply = "{\"status\":\"ok\",\"data\":{\"png_b64\":\"iVBORw0KGgo=\",\"element\":false,\"session_established\":false,\"elapsed_ms\":4}}\n",
+        .rdp_dom_query_reply = "{\"status\":\"ok\",\"data\":{\"count\":1,\"nodes\":[{\"tag\":\"h1\",\"text\":\"RDP test\"}]}}\n",
     };
     defer agent.close();
     try agent.start();
@@ -1873,11 +1882,14 @@ test "MCP resource list, templates, and text reads use JSON-RPC shapes" {
     try std.testing.expect(hasUri(resources, "desktop://agent/windows"));
     try std.testing.expect(hasUri(resources, "desktop://agent/ui-tree"));
     try std.testing.expect(hasUri(resources, "desktop://agent/clipboard"));
+    try std.testing.expect(hasUri(resources, "desktop://agent/browser/marionette"));
+    try std.testing.expect(hasUri(resources, "desktop://agent/browser/console"));
+    try std.testing.expect(hasUri(resources, "desktop://agent/browser/network"));
 
     try server.handleResourcesTemplatesList(JsonValue{ .integer = 2 });
     const tmpl_resp = try lastResponse(arena.allocator(), &out_file);
     const templates = tmpl_resp.object.get("result").?.object.get("resourceTemplates").?.array.items;
-    try std.testing.expectEqual(@as(usize, 11), templates.len);
+    try std.testing.expectEqual(@as(usize, 23), templates.len);
 
     const window_params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"uri\":\"desktop://agent/windows\"}", .{});
     try server.handleResourcesRead(JsonValue{ .integer = 3 }, window_params);
@@ -1895,6 +1907,23 @@ test "MCP resource list, templates, and text reads use JSON-RPC shapes" {
     try std.testing.expectEqual(@as(usize, 1), clip_contents.len);
     try std.testing.expectEqualStrings("text/plain", clip_contents[0].object.get("mimeType").?.string);
     try std.testing.expectEqualStrings("line 1\nline 2\x0cpage\x08 \xc3\xa9", clip_contents[0].object.get("text").?.string);
+
+    const dom_params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"uri\":\"desktop://agent/browser/dom?selector=h1\"}", .{});
+    try server.handleResourcesRead(JsonValue{ .integer = 6 }, dom_params);
+    const dom_resp = try lastResponse(arena.allocator(), &out_file);
+    const dom_contents = dom_resp.object.get("result").?.object.get("contents").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), dom_contents.len);
+    try std.testing.expectEqualStrings("application/json", dom_contents[0].object.get("mimeType").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, dom_contents[0].object.get("text").?.string, "\"view\":\"dom\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dom_contents[0].object.get("text").?.string, "\"text\":\"RDP test\"") != null);
+
+    const browser_shot_params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"uri\":\"desktop://agent/browser/marionette/screenshot\"}", .{});
+    try server.handleResourcesRead(JsonValue{ .integer = 7 }, browser_shot_params);
+    const browser_shot_resp = try lastResponse(arena.allocator(), &out_file);
+    const browser_shot_contents = browser_shot_resp.object.get("result").?.object.get("contents").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), browser_shot_contents.len);
+    try std.testing.expectEqualStrings("image/png", browser_shot_contents[1].object.get("mimeType").?.string);
+    try std.testing.expectEqualStrings("iVBORw0KGgo=", browser_shot_contents[1].object.get("blob").?.string);
 
     const missing_params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"uri\":\"desktop://missing\"}", .{});
     try server.handleResourcesRead(JsonValue{ .integer = 5 }, missing_params);
@@ -2091,4 +2120,45 @@ test "MCP click deadline preserves confirmed click when optional capture expires
     try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), agent.screenshot_cursor_count.load(.acquire));
     try std.testing.expectEqual(@as(i32, 1), agent.screenshot_cursors[0]);
+}
+
+test "tools schema advertises browser action tools only" {
+    const tools_json = @embedFile("tools_schema.json");
+    var parsed = try std.json.parseFromSlice(JsonValue, std.testing.allocator, tools_json, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value == .array);
+    const tools = parsed.value.array.items;
+    try std.testing.expectEqual(@as(usize, 43), tools.len);
+    const removed = [_][]const u8{
+        "vnc_browser_find",
+        "vnc_browser_text",
+        "vnc_browser_screenshot",
+        "vnc_browser_state",
+        "vnc_browser_console",
+        "vnc_browser_network",
+        "vnc_browser_dom",
+        "vnc_browser_navigate",
+        "vnc_browser_click",
+        "vnc_browser_type",
+        "vnc_browser_reset",
+    };
+    const expected = [_][]const u8{
+        "vnc_browser",
+        "vnc_browser_eval",
+        "vnc_browser_devtools_eval",
+        "vnc_browser_devtools",
+    };
+    var seen = [_]bool{false} ** expected.len;
+    for (tools) |tool_val| {
+        if (tool_val != .object) return error.TestUnexpectedResult;
+        const name_val = tool_val.object.get("name") orelse return error.TestUnexpectedResult;
+        if (name_val != .string) return error.TestUnexpectedResult;
+        for (removed) |needle| {
+            try std.testing.expect(!std.mem.eql(u8, name_val.string, needle));
+        }
+        for (expected, 0..) |want, i| {
+            if (std.mem.eql(u8, name_val.string, want)) seen[i] = true;
+        }
+    }
+    for (seen) |present| try std.testing.expect(present);
 }
