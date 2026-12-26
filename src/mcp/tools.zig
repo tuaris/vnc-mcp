@@ -1464,10 +1464,19 @@ fn monitorScreenshotResource(
     const mw = if (mon.get("w")) |v| (if (v == .integer) v.integer else null) else null;
     const mh = if (mon.get("h")) |v| (if (v == .integer) v.integer else null) else null;
     if (mx == null or my == null or mw == null or mh == null or mw.? <= 0 or mh.? <= 0) return error.ResourceUnavailable;
-    const region = [4]i64{ mx.?, my.?, mw.?, mh.? };
-    const shot = switch (fetchAgentScreenshotRegionOutcome(allocator, arguments, 90, region, true, deadline)) {
+    // Agents advertising native multi_monitor capture the selected monitor
+    // directly by index (coordinates relative to that monitor). Older agents
+    // keep the legacy virtual-desktop region crop.
+    const shot = switch (fetchAgentScreenshotMonitorOutcome(allocator, arguments, 90, monitor_index, true, deadline)) {
         .data => |shot_data| shot_data,
-        .unsupported => return error.ResourceUnsupported,
+        .unsupported => blk: {
+            const region = [4]i64{ mx.?, my.?, mw.?, mh.? };
+            break :blk switch (fetchAgentScreenshotRegionOutcome(allocator, arguments, 90, region, true, deadline)) {
+                .data => |shot_data| shot_data,
+                .unsupported => return error.ResourceUnsupported,
+                .unavailable => return error.ResourceUnavailable,
+            };
+        },
         .unavailable => return error.ResourceUnavailable,
     };
     const meta = try formatAgentScreenshotMeta(allocator, null, shot, monitor_index, false);
@@ -4096,13 +4105,15 @@ const AgentScreenshotOutcome = union(enum) {
     unavailable,
 };
 
-fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, cursor_mode: u8, highlight: bool, region: ?[4]i64, window_id: ?[]const u8, timeout_secs: u32, deadline_ns: u64) ScreenshotAttempt {
+fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, cursor_mode: u8, highlight: bool, region: ?[4]i64, window_id: ?[]const u8, monitor: ?u32, timeout_secs: u32, deadline_ns: u64) ScreenshotAttempt {
     const highlight_param: []const u8 = if (cursor_mode == 1 and highlight) ",\"cursor_highlight\":1" else "";
     const params = if (window_id) |wid| blk: {
         const escaped = helper.jsonEscape(allocator, wid) catch return .unavailable;
         defer allocator.free(escaped);
         break :blk std.fmt.allocPrint(allocator, "\"window_id\":\"{s}\",\"quality\":{d},\"cursor\":{d}{s}", .{ escaped, quality, cursor_mode, highlight_param }) catch return .unavailable;
-    } else if (region) |r|
+    } else if (monitor) |mid|
+        std.fmt.allocPrint(allocator, "\"monitor\":{d},\"quality\":{d},\"cursor\":{d}{s}", .{ mid, quality, cursor_mode, highlight_param }) catch return .unavailable
+    else if (region) |r|
         std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"w\":{d},\"h\":{d},\"quality\":{d},\"cursor\":{d}{s}", .{ r[0], r[1], r[2], r[3], quality, cursor_mode, highlight_param }) catch return .unavailable
     else
         std.fmt.allocPrint(allocator, "\"quality\":{d},\"cursor\":{d}{s}", .{ quality, cursor_mode, highlight_param }) catch return .unavailable;
@@ -4124,12 +4135,12 @@ fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonVal
 fn fetchAgentScreenshotRegionOutcome(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, region: ?[4]i64, highlight: bool, deadline: ?u64) AgentScreenshotOutcome {
     const deadline_ns = deadline orelse 0;
     const compose_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
-    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, region, null, compose_timeout, deadline_ns)) {
+    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, region, null, null, compose_timeout, deadline_ns)) {
         .data => |shot| return .{ .data = shot },
         .unsupported => |err| return .{ .unsupported = err },
         .cursor_rejected => {
             const raw_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
-            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, region, null, raw_timeout, deadline_ns)) {
+            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, region, null, null, raw_timeout, deadline_ns)) {
                 .data => |shot| return .{ .data = shot },
                 .unsupported => |err| return .{ .unsupported = err },
                 .cursor_rejected, .unavailable => return .unavailable,
@@ -4142,12 +4153,30 @@ fn fetchAgentScreenshotRegionOutcome(allocator: std.mem.Allocator, arguments: ?J
 fn fetchAgentWindowScreenshotOutcome(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, window_id: []const u8, highlight: bool, deadline: ?u64) AgentScreenshotOutcome {
     const deadline_ns = deadline orelse 0;
     const compose_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
-    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, null, window_id, compose_timeout, deadline_ns)) {
+    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, null, window_id, null, compose_timeout, deadline_ns)) {
         .data => |shot| return .{ .data = shot },
         .unsupported => |err| return .{ .unsupported = err },
         .cursor_rejected => {
             const raw_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
-            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, null, window_id, raw_timeout, deadline_ns)) {
+            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, null, window_id, null, raw_timeout, deadline_ns)) {
+                .data => |shot| return .{ .data = shot },
+                .unsupported => |err| return .{ .unsupported = err },
+                .cursor_rejected, .unavailable => return .unavailable,
+            }
+        },
+        .unavailable => return .unavailable,
+    }
+}
+
+fn fetchAgentScreenshotMonitorOutcome(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, monitor_index: u32, highlight: bool, deadline: ?u64) AgentScreenshotOutcome {
+    const deadline_ns = deadline orelse 0;
+    const compose_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
+    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, null, null, monitor_index, compose_timeout, deadline_ns)) {
+        .data => |shot| return .{ .data = shot },
+        .unsupported => |err| return .{ .unsupported = err },
+        .cursor_rejected => {
+            const raw_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
+            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, null, null, monitor_index, raw_timeout, deadline_ns)) {
                 .data => |shot| return .{ .data = shot },
                 .unsupported => |err| return .{ .unsupported = err },
                 .cursor_rejected, .unavailable => return .unavailable,
@@ -5891,6 +5920,7 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
             if (callCancelled() or deadlineExpired(deadline_ns)) return error.CallCancelled;
             if (deadline_ns != 0 and helperTimeoutForDeadline(deadline_ns) == null) return error.CallCancelled;
             var effective_params = extra_params;
+            const wants_monitor = extra_params != null and std.mem.indexOf(u8, extra_params.?, "\"monitor\":") != null;
 
             const decision = helperCapabilitiesForCall(ep, pw_slice, timeout_secs, deadline_ns) catch |err| {
                 if (err == error.CapabilityProbeSoftTimeout) {
@@ -5912,6 +5942,11 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
                             if (!supported) return error.AgentNativeUnsupported;
                         }
                         if (extra_params) |params| {
+                            if (std.mem.indexOf(u8, params, "\"monitor\":") != null) {
+                                if (caps.protocol < 2) return error.AgentFeatureUnsupported;
+                                if (caps.supportsNative("multi_monitor") != true)
+                                    return error.AgentNativeUnsupported;
+                            }
                             if (std.mem.indexOf(u8, params, "\"cursor\":1") != null) {
                                 if (caps.supportsNative("cursor_compose")) |supported| {
                                     if (!supported) return error.CursorComposeUnsupported;
@@ -5941,6 +5976,7 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
                     }
                 }
             }
+            if (wants_monitor and decision.entry == null) return error.AgentFeatureUnsupported;
 
             // The capability probe shares the call's absolute budget; recheck
             // before the command can be written.
@@ -17975,4 +18011,67 @@ test "click confirmation prefers agent raw frames" {
     try std.testing.expect(std.mem.indexOf(u8, raw_req, "\"command\":\"capture_raw\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, raw_req, "\"x\":0,\"y\":0,\"w\":0,\"h\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, raw_req, "\"cursor\":1,\"cursor_highlight\":1") != null);
+}
+
+test "monitor screenshot uses indexed multi_monitor agent capture" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const jpeg = try makeTestJpeg(arena.allocator(), 1280, 1024);
+
+    const capabilities_v2 = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"screen_info\",\"screenshot\"",
+        .native = "\"screenshot\",\"cursor_compose\",\"multi_monitor\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\"]",
+        .monitors = "[{\"x\":0,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":true},{\"x\":1920,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":false}]",
+    });
+    defer allocator.free(capabilities_v2);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .screenshot_resp = jpeg.response,
+        .screen_info_resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":true},{\"x\":1920,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":false}],\"dpi\":96}}\n",
+        .capabilities_resp = capabilities_v2,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    const mon_shot = try readResource(arena.allocator(), "desktop://agent/monitor/1/screenshot");
+    const mon_img = switch (mon_shot) {
+        .image => |v| v,
+        else => return error.TestUnexpectedResult,
+    };
+    try expectJpegBase64(mon_img.base64, jpeg.b64_len);
+    try std.testing.expect(std.mem.indexOf(u8, mon_img.meta_text, "monitor 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mon_img.meta_text, "1280x1024") != null);
+    const mon_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, mon_req, "\"command\":\"screenshot\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mon_req, "\"monitor\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mon_req, "\"x\":") == null);
+    try std.testing.expect(std.mem.indexOf(u8, mon_req, "\"cursor\":1") != null);
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/monitor/2/screenshot"));
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
 }
