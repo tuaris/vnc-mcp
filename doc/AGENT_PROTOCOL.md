@@ -160,11 +160,13 @@ legacy serialized transport with no `id` fields.
   agent-confirmed click confirmation capture with RFB or legacy agent
   screenshot fallback; the full wire format is in the WinMCP agent protocol
   specification.
-- **Indexed multi-monitor capture:** agents that advertise native
+- **Indexed multi-monitor capture:** protocol 2 agents that advertise native
   `multi_monitor` accept `screenshot` with a zero-based `monitor` index
-  matching the `screen_info` monitors array. VncMcp uses this for
+  matching the `screen_info` monitors array. VncMcp gates the indexed request
+  on validated protocol 2 + `multi_monitor` capabilities for
   `desktop://{endpoint}/monitor/{n}/screenshot` and falls back to the legacy
-  virtual-desktop region crop when the capability is absent.
+  virtual-desktop region crop for protocol 1, no-capabilities legacy, or
+  capability-absent agents.
 
 ## Response Format
 

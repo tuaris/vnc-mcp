@@ -5934,6 +5934,11 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
             const expected_generation = decision.generation;
             if (decision.entry) |caps_entry| {
                 if (caps_entry.available()) |caps| {
+                    if (wants_monitor) {
+                        if (caps.protocol < 2) return error.AgentFeatureUnsupported;
+                        if (caps.supportsNative("multi_monitor") != true)
+                            return error.AgentNativeUnsupported;
+                    }
                     if (caps.supportsCommand(command)) |supported| {
                         if (!supported) return error.AgentCommandUnsupported;
                     }
@@ -5942,11 +5947,6 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
                             if (!supported) return error.AgentNativeUnsupported;
                         }
                         if (extra_params) |params| {
-                            if (std.mem.indexOf(u8, params, "\"monitor\":") != null) {
-                                if (caps.protocol < 2) return error.AgentFeatureUnsupported;
-                                if (caps.supportsNative("multi_monitor") != true)
-                                    return error.AgentNativeUnsupported;
-                            }
                             if (std.mem.indexOf(u8, params, "\"cursor\":1") != null) {
                                 if (caps.supportsNative("cursor_compose")) |supported| {
                                     if (!supported) return error.CursorComposeUnsupported;
@@ -5974,6 +5974,8 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
                             if (!supported) return error.AgentFeatureUnsupported;
                         }
                     }
+                } else if (wants_monitor) {
+                    return error.AgentFeatureUnsupported;
                 }
             }
             if (wants_monitor and decision.entry == null) return error.AgentFeatureUnsupported;
@@ -18074,4 +18076,168 @@ test "monitor screenshot uses indexed multi_monitor agent capture" {
     try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://agent/monitor/2/screenshot"));
     try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+}
+
+test "legacy agent without capabilities uses region fallback for monitor screenshot" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const jpeg = try makeTestJpeg(arena.allocator(), 1280, 1024);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = "{\"status\":\"error\",\"message\":\"Unknown command: capabilities\"}\n",
+        .screenshot_resp = jpeg.response,
+        .screen_info_resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":true},{\"x\":1920,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":false}],\"dpi\":96}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    const mon_shot = try readResource(arena.allocator(), "desktop://agent/monitor/1/screenshot");
+    const mon_img = switch (mon_shot) {
+        .image => |v| v,
+        else => return error.TestUnexpectedResult,
+    };
+    try expectJpegBase64(mon_img.base64, jpeg.b64_len);
+    try std.testing.expect(std.mem.indexOf(u8, mon_img.meta_text, "monitor 1") != null);
+    try std.testing.expect(agent.findRequest("\"monitor\":") == null);
+    const mon_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, mon_req, "\"x\":1920,\"y\":0,\"w\":1280,\"h\":1024") != null);
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+}
+
+test "protocol 1 agent uses region fallback for monitor screenshot" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const jpeg = try makeTestJpeg(arena.allocator(), 1280, 1024);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1}}\n",
+        .screenshot_resp = jpeg.response,
+        .screen_info_resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":true},{\"x\":1920,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":false}],\"dpi\":96}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    const mon_shot = try readResource(arena.allocator(), "desktop://agent/monitor/1/screenshot");
+    const mon_img = switch (mon_shot) {
+        .image => |v| v,
+        else => return error.TestUnexpectedResult,
+    };
+    try expectJpegBase64(mon_img.base64, jpeg.b64_len);
+    try std.testing.expect(std.mem.indexOf(u8, mon_img.meta_text, "monitor 1") != null);
+    try std.testing.expect(agent.findRequest("\"monitor\":") == null);
+    const mon_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, mon_req, "\"x\":1920,\"y\":0,\"w\":1280,\"h\":1024") != null);
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+}
+
+test "monitor screenshot cursor rejection retries raw without unsupported highlight" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const jpeg = try makeTestJpeg(arena.allocator(), 1280, 1024);
+    const capabilities_v2 = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"screen_info\",\"screenshot\"",
+        .native = "\"screenshot\",\"cursor_compose\",\"multi_monitor\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\"]",
+        .monitors = "[{\"x\":0,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":true},{\"x\":1920,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":false}]",
+    });
+    defer allocator.free(capabilities_v2);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .cursor_reject = true,
+        .screenshot_resp = jpeg.response,
+        .capabilities_resp = capabilities_v2,
+        .screen_info_resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":true},{\"x\":1920,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":false}],\"dpi\":96}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    const mon_shot = try readResource(arena.allocator(), "desktop://agent/monitor/1/screenshot");
+    const mon_img = switch (mon_shot) {
+        .image => |v| v,
+        else => return error.TestUnexpectedResult,
+    };
+    try expectJpegBase64(mon_img.base64, jpeg.b64_len);
+    try std.testing.expect(std.mem.indexOf(u8, mon_img.meta_text, "monitor 1") != null);
+    try std.testing.expectEqual(@as(u32, 2), agent.screenshot_calls.load(.acquire));
+    const first_req = agent.recordedRequest(agent.requestCount() - 2);
+    const second_req = agent.recordedRequest(agent.requestCount() - 1);
+    try std.testing.expect(std.mem.indexOf(u8, first_req, "\"monitor\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_req, "\"cursor\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_req, "cursor_highlight") == null);
+    try std.testing.expect(std.mem.indexOf(u8, second_req, "\"monitor\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second_req, "\"cursor\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second_req, "cursor_highlight") == null);
+    try std.testing.expect(std.mem.indexOf(u8, second_req, "\"x\":") == null);
 }
