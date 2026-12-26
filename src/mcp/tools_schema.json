@@ -1,13 +1,14 @@
 [
   {
     "name": "vnc_screenshot",
-    "description": "Capture the remote desktop as a JPEG. The response includes 'Resolution: WxH' (framebuffer size); your view of the image may be scaled, so compute coordinates in framebuffer pixels from that resolution. For click targeting prefer window positions from vnc_window_list/vnc_active_window and text from vnc_ocr_region over estimating from the image.",
+    "description": "Capture the remote desktop as a JPEG. The response includes 'Resolution: WxH' (framebuffer size); your view of the image may be scaled, so compute coordinates in framebuffer pixels from that resolution. By default draws a high-contrast cursor locator ring/ticks and reports cursor position/shape metadata when known. For click targeting prefer window positions from vnc_window_list/vnc_active_window and text from vnc_ocr_region over estimating from the image.",
     "inputSchema": {
       "type": "object",
       "properties": {
         "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"},
         "quality": {"type": "integer", "description": "JPEG quality; default 75", "minimum": 1, "maximum": 100},
-        "delay": {"type": "integer", "description": "ms to wait before capture so the screen can settle; default 0", "minimum": 0, "maximum": 10000}
+        "delay": {"type": "integer", "description": "ms to wait before capture so the screen can settle; default 0", "minimum": 0, "maximum": 10000},
+        "cursor_highlight": {"type": "boolean", "description": "draw a high-contrast locator ring/ticks around the pointer and include cursor metadata; default true"}
       }
     }
   },

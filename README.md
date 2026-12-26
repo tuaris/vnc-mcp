@@ -9,6 +9,7 @@ Built in **Zig**. The MCP server runs on FreeBSD or Linux and communicates with 
 - **53 MCP tools**: screen capture, mouse/keyboard input, clipboard, file transfer, UI automation, window management, process/service management, registry, command execution, persistent PowerShell sessions, browser control (Marionette), and browser debugging (devtools protocol: console, network, DOM)
 - **Coordinate calibration** — `vnc_calibrate` measures how your IDE displays screenshots (scaled/cropped) once, saves the transform per (client, endpoint, resolution), and `coordinate_space="calibrated"` then lets you read click coordinates straight off returned images
 - **Visual click confirmation** — clicks return a screenshot with a yellow marker ring at the exact click point
+- **Cursor visibility** — screenshots default to a high-contrast cyan locator ring/ticks beneath the cursor plus position, hotspot, shape class and size metadata when the source provides it (WinMCP `cursor_highlight` or RFB cursor pseudo-encoding/pointer estimate); disable with `cursor_highlight=false`
 - **Coordinate grid** — `vnc_grid` overlays a labeled grid (A1–P12) and returns center coordinates for every cell
 - **Coordinate verification** — `vnc_probe` places a marker on a screenshot without interacting with the desktop
 - **Resolution metadata** — screenshots include pixel dimensions so AI agents can compute coordinates accurately
@@ -24,7 +25,7 @@ Built in **Zig**. The MCP server runs on FreeBSD or Linux and communicates with 
 
 | Tool | Description |
 |------|-------------|
-| `vnc_screenshot` | Capture screen as JPEG with resolution metadata. Optional quality and delay. |
+| `vnc_screenshot` | Capture screen as JPEG with resolution metadata. Optional quality, delay and `cursor_highlight` (default true: high-contrast locator ring/ticks plus cursor position/shape metadata when known; set false for a natural cursor-only capture). |
 | `vnc_capture_burst` | Capture a rapid frame sequence (1–30 frames, 50–5000 ms apart) in one call for transient UI states. Optional region crop, downscale, quality; per-frame timestamps included. |
 | `vnc_probe` | Place a yellow marker at coordinates on a screenshot *without* clicking or moving the mouse. |
 | `vnc_grid` | Overlay a labeled coordinate grid (A1–P12) on a screenshot with cell center coordinates. |
@@ -112,7 +113,7 @@ Read-only MCP resources expose endpoint state and desktop views without a tool c
 |---------------------|---------|
 | `vnc://screenshot` (alias), `vnc://screenshot/{endpoint}` | JPEG screenshot; WinMCP agent DXGI capture when available, RFB fallback |
 | `desktop://{endpoint}` | Composite JSON: endpoint/protocol configuration, VNC connection state, freshly probed WinMCP capabilities (protocol 2 own-session state/interactive/locked, integrity, monitors/completeness, logical DPI/provenance, command families when advertised), screen info, cursor position, and active window when available |
-| `desktop://{endpoint}/screenshot` | JPEG desktop screenshot; same agent-first/RFB fallback as `vnc_screenshot` |
+| `desktop://{endpoint}/screenshot` | JPEG desktop screenshot; same agent-first/RFB fallback as `vnc_screenshot`, with cursor highlight and metadata |
 | `desktop://{endpoint}/monitor/{n}/screenshot` | JPEG crop of zero-based monitor `n`; requires the WinMCP agent `screen_info`/`screenshot` commands |
 | `desktop://{endpoint}/windows` | JSON window list from the WinMCP agent |
 | `desktop://{endpoint}/ui-tree` | JSON UI Automation tree (depth 3) from the WinMCP agent |
