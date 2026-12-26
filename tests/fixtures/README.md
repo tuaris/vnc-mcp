@@ -52,8 +52,9 @@ Conformance contract (enforced by `src/conformance.zig` tests in VncMcp):
   `window_identity_v1`; `ui_snapshot` from `ui_snapshot_v1`;
   `window_capture` from `window_capture`; `subscriptions` from
   `notifications`; `cancel` advertises one-way request cancellation frames and
-  `binary_channel` advertises the dedicated binary raw-frame channel without
-  changing resource flags; native `raw_frame` advertises the agent's raw RGB888
+  `binary_channel` advertises the dedicated binary raw-frame channel and
+  `stream` advertises the bounded latest-frame capture stream on that channel
+  without changing resource flags; native `raw_frame` advertises the agent's raw RGB888
   capture export used by the server's probe/grid/calibrate/burst backend and
   `multi_monitor` advertises indexed per-monitor capture for monitor screenshot
   resources), and browser flags mirror advertised commands
