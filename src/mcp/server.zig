@@ -1866,6 +1866,7 @@ test "MCP resource list, templates, and text reads use JSON-RPC shapes" {
     }.check;
     try std.testing.expect(hasUri(resources, "vnc://screenshot"));
     try std.testing.expect(hasUri(resources, "desktop://agent"));
+    try std.testing.expect(hasUri(resources, "desktop://agent/features"));
     try std.testing.expect(hasUri(resources, "desktop://agent/screenshot"));
     try std.testing.expect(hasUri(resources, "desktop://agent/windows"));
     try std.testing.expect(hasUri(resources, "desktop://agent/ui-tree"));
@@ -1874,7 +1875,7 @@ test "MCP resource list, templates, and text reads use JSON-RPC shapes" {
     try server.handleResourcesTemplatesList(JsonValue{ .integer = 2 });
     const tmpl_resp = try lastResponse(arena.allocator(), &out_file);
     const templates = tmpl_resp.object.get("result").?.object.get("resourceTemplates").?.array.items;
-    try std.testing.expectEqual(@as(usize, 6), templates.len);
+    try std.testing.expectEqual(@as(usize, 7), templates.len);
 
     const window_params = try std.json.parseFromSliceLeaky(JsonValue, arena.allocator(), "{\"uri\":\"desktop://agent/windows\"}", .{});
     try server.handleResourcesRead(JsonValue{ .integer = 3 }, window_params);

@@ -113,6 +113,7 @@ Read-only MCP resources expose endpoint state and desktop views without a tool c
 |---------------------|---------|
 | `vnc://screenshot` (alias), `vnc://screenshot/{endpoint}` | JPEG screenshot; WinMCP agent DXGI capture when available, RFB fallback |
 | `desktop://{endpoint}` | Composite JSON: endpoint/protocol configuration, VNC connection state, freshly probed WinMCP capabilities (protocol 2 own-session state/interactive/locked, integrity, monitors/completeness, logical DPI/provenance, command families when advertised), screen info, cursor position, and active window when available |
+| `desktop://{endpoint}/features` | Normalized `desktop.features.v1` capability map: endpoint protocols, transport/agent negotiation, session/integrity, monitors/DPI, native/commands/command families, server resource support flags (`ui.v1`, stable ids, UI snapshot, window capture, subscriptions) and resource limits; legacy protocol 1 and VNC-only endpoints return valid envelopes, unsupported capabilities are reported in `errors` |
 | `desktop://{endpoint}/screenshot` | JPEG desktop screenshot; same agent-first/RFB fallback as `vnc_screenshot`, with cursor highlight and metadata |
 | `desktop://{endpoint}/monitor/{n}/screenshot` | JPEG crop of zero-based monitor `n`; requires the WinMCP agent `screen_info`/`screenshot` commands |
 | `desktop://{endpoint}/windows` | JSON window list from the WinMCP agent |

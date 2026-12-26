@@ -992,6 +992,13 @@ pub fn buildResourceList(allocator: std.mem.Allocator) ![]u8 {
                 defer allocator.free(name);
                 try appendResourceDescriptor(allocator, &out, &first, base, name, "Composite endpoint, protocol, and live desktop state.", "application/json");
             }
+            {
+                const uri = try std.fmt.allocPrint(allocator, "{s}/features", .{base});
+                defer allocator.free(uri);
+                const name = try std.fmt.allocPrint(allocator, "Features: {s}", .{ep.id});
+                defer allocator.free(name);
+                try appendResourceDescriptor(allocator, &out, &first, uri, name, "Normalized desktop.features.v1 capability and feature map.", "application/json");
+            }
             if (ep.winmcpEnabled() or ep.vncEnabled()) {
                 const uri = try std.fmt.allocPrint(allocator, "{s}/screenshot", .{base});
                 defer allocator.free(uri);
@@ -1036,6 +1043,7 @@ pub fn buildResourceTemplates(allocator: std.mem.Allocator) ![]u8 {
     try out.append(allocator, '[');
     var first = true;
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}", "Desktop state", "Composite endpoint, protocol, and live desktop state.", "application/json");
+    try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/features", "Features", "Normalized desktop.features.v1 capability and feature map.", "application/json");
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/screenshot", "Desktop screenshot", "Current desktop screenshot (WinMCP agent DXGI when available, RFB fallback).", "image/jpeg");
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/monitor/{n}/screenshot", "Monitor screenshot", "Zero-based monitor crop from the WinMCP agent.", "image/jpeg");
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows", "Window list", "Top-level window list from the WinMCP agent.", "application/json");
@@ -1411,10 +1419,249 @@ fn compositeDesktopResource(
     return .{ .text = .{ .body = try out.toOwnedSlice(allocator), .mime_type = "application/json" } };
 }
 
+fn formatRfc3339Utc(allocator: std.mem.Allocator, epoch_secs: i64) ![]u8 {
+    const days = @divFloor(epoch_secs, 86400);
+    const sod = @mod(epoch_secs, 86400);
+    const hour = @divFloor(sod, 3600);
+    const minute = @divFloor(@mod(sod, 3600), 60);
+    const second = @mod(sod, 60);
+    const z = days + 719468;
+    const era = @divFloor(z, 146097);
+    const doe = z - era * 146097;
+    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
+    var year = yoe + era * 400;
+    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+    const mp = @divFloor(5 * doy + 2, 153);
+    const day = doy - @divFloor(153 * mp + 2, 5) + 1;
+    const month = mp + (if (mp < 10) @as(i64, 3) else -9);
+    if (month <= 2) year += 1;
+    return std.fmt.allocPrint(allocator, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        @as(u64, @intCast(year)),
+        @as(u64, @intCast(month)),
+        @as(u64, @intCast(day)),
+        @as(u64, @intCast(hour)),
+        @as(u64, @intCast(minute)),
+        @as(u64, @intCast(second)),
+    });
+}
+
+fn appendJsonValueFormatted(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: JsonValue) !void {
+    const text = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(value, .{})});
+    defer allocator.free(text);
+    try out.appendSlice(allocator, text);
+}
+
+fn appendCapsField(allocator: std.mem.Allocator, out: *std.ArrayList(u8), caps_data: ?JsonValue, key: []const u8, fallback: []const u8) !void {
+    if (caps_data) |data| {
+        if (data == .object) {
+            if (data.object.get(key)) |v| {
+                try appendJsonValueFormatted(allocator, out, v);
+                return;
+            }
+        }
+    }
+    try out.appendSlice(allocator, fallback);
+}
+
+fn jsonArrayContains(value: ?JsonValue, needle: []const u8) bool {
+    const v = value orelse return false;
+    if (v != .array) return false;
+    for (v.array.items) |item| {
+        if (item == .string and std.mem.eql(u8, item.string, needle)) return true;
+    }
+    return false;
+}
+
+fn isUnknownCapabilitiesResponse(value: JsonValue) bool {
+    if (value != .object) return false;
+    const status = value.object.get("status") orelse return false;
+    if (status != .string) return false;
+    if (!std.mem.eql(u8, status.string, "error")) return false;
+    const message = value.object.get("message") orelse return false;
+    if (message != .string) return false;
+    return std.mem.eql(u8, message.string, "Unknown command: capabilities");
+}
+
+fn featuresResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    arguments: JsonValue,
+    deadline: u64,
+) !ResourceContent {
+    var caps_memo = CapabilityMemo{};
+    const previous_memo = tls_capability_memo;
+    tls_capability_memo = &caps_memo;
+    defer {
+        tls_capability_memo = previous_memo;
+        caps_memo.clear();
+    }
+
+    var caps_parsed: ?std.json.Parsed(JsonValue) = null;
+    defer if (caps_parsed) |*p| p.deinit();
+    var caps_unsupported = false;
+
+    if (ep.winmcpEnabled()) {
+        const timeout = helperTimeoutForDeadline(deadline) orelse return error.ResourceUnavailable;
+        if (callHelperWithDeadline(allocator, arguments, "capabilities", "\"protocol\":2", timeout, deadline)) |response| {
+            defer allocator.free(response);
+            const parsed = std.json.parseFromSlice(JsonValue, allocator, response, .{ .ignore_unknown_fields = true }) catch return error.ResourceUnavailable;
+            if (capabilities_mod.validateBoundedRoot(parsed.value, response.len) == null) {
+                if (isUnknownCapabilitiesResponse(parsed.value)) {
+                    parsed.deinit();
+                    caps_unsupported = true;
+                } else {
+                    parsed.deinit();
+                    return error.ResourceUnavailable;
+                }
+            } else {
+                caps_parsed = parsed;
+            }
+        } else |err| {
+            if (err == error.AgentCommandUnsupported) {
+                caps_unsupported = true;
+            } else {
+                return error.ResourceUnavailable;
+            }
+        }
+    }
+
+    var caps_data: ?JsonValue = null;
+    var caps_protocol: ?i64 = null;
+    if (caps_parsed) |p| {
+        if (p.value == .object) {
+            if (p.value.object.get("data")) |data| {
+                if (data == .object) {
+                    caps_data = data;
+                    if (data.object.get("protocol")) |proto| {
+                        caps_protocol = if (proto == .integer) proto.integer else null;
+                    }
+                }
+            }
+        }
+    }
+
+    const captured_at = try formatRfc3339Utc(allocator, std.time.timestamp());
+    defer allocator.free(captured_at);
+    const features_val = if (caps_data) |data| data.object.get("features") else null;
+    const legacy = caps_protocol != null and caps_protocol.? == 1;
+    const stable_ids = jsonArrayContains(features_val, "window_identity_v1");
+    const ui_snapshot = jsonArrayContains(features_val, "ui_snapshot_v1");
+    const window_capture = jsonArrayContains(features_val, "window_capture");
+    const notifications = jsonArrayContains(features_val, "notifications");
+
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"schema\":\"desktop.features.v1\",\"captured_at\":");
+    try appendJsonString(allocator, &out, captured_at);
+    try out.appendSlice(allocator, ",\"stale_generation\":");
+    try out.appendSlice(allocator, if (caps_memo.stale) "true" else "false");
+    try out.appendSlice(allocator, ",\"endpoint\":{\"id\":");
+    try appendJsonString(allocator, &out, ep.id);
+    try out.appendSlice(allocator, ",\"description\":");
+    try appendJsonString(allocator, &out, ep.description);
+    try out.appendSlice(allocator, ",\"protocols\":{\"vnc\":");
+    try out.appendSlice(allocator, if (ep.vncEnabled()) "true" else "false");
+    try out.appendSlice(allocator, ",\"winmcp\":");
+    try out.appendSlice(allocator, if (ep.winmcpEnabled()) "true" else "false");
+    try out.appendSlice(allocator, "}},\"transport\":{\"vnc\":");
+    try out.appendSlice(allocator, if (ep.vncEnabled()) "true" else "false");
+    try out.appendSlice(allocator, ",\"winmcp\":");
+    try out.appendSlice(allocator, if (ep.winmcpEnabled()) "true" else "false");
+    if (caps_data) |data| {
+        const transport_fields = [_][]const u8{ "protocol", "bind", "port", "auth_enabled", "auth_mode", "auth_modes" };
+        for (transport_fields) |key| {
+            if (data.object.get(key)) |v| {
+                try out.append(allocator, ',');
+                try appendJsonString(allocator, &out, key);
+                try out.append(allocator, ':');
+                try appendJsonValueFormatted(allocator, &out, v);
+            }
+        }
+    }
+    try out.appendSlice(allocator, ",\"features\":");
+    try appendCapsField(allocator, &out, caps_data, "features", "[]");
+    try out.append(allocator, '}');
+
+    if (caps_data != null) {
+        try out.appendSlice(allocator, ",\"agent\":{\"version\":");
+        try appendCapsField(allocator, &out, caps_data, "version", "null");
+        try out.appendSlice(allocator, ",\"legacy\":");
+        try out.appendSlice(allocator, if (legacy) "true" else "false");
+        if (caps_data) |data| {
+            for ([_][]const u8{ "pid", "image_path" }) |key| {
+                if (data.object.get(key)) |v| {
+                    try out.append(allocator, ',');
+                    try appendJsonString(allocator, &out, key);
+                    try out.append(allocator, ':');
+                    try appendJsonValueFormatted(allocator, &out, v);
+                }
+            }
+        }
+        try out.append(allocator, '}');
+        if (caps_data) |data| {
+            if (data.object.get("session")) |session| {
+                try out.appendSlice(allocator, ",\"session\":");
+                try appendJsonValueFormatted(allocator, &out, session);
+            }
+            if (data.object.get("integrity")) |integrity| {
+                try out.appendSlice(allocator, ",\"integrity\":");
+                try appendJsonValueFormatted(allocator, &out, integrity);
+            }
+            if (data.object.get("monitors")) |monitors| {
+                try out.appendSlice(allocator, ",\"monitors\":{\"list\":");
+                try appendJsonValueFormatted(allocator, &out, monitors);
+                if (data.object.get("monitors_complete")) |v| {
+                    try out.appendSlice(allocator, ",\"complete\":");
+                    try appendJsonValueFormatted(allocator, &out, v);
+                }
+                if (data.object.get("dpi")) |v| {
+                    try out.appendSlice(allocator, ",\"dpi\":");
+                    try appendJsonValueFormatted(allocator, &out, v);
+                }
+                if (data.object.get("dpi_known")) |v| {
+                    try out.appendSlice(allocator, ",\"dpi_known\":");
+                    try appendJsonValueFormatted(allocator, &out, v);
+                }
+                try out.append(allocator, '}');
+            }
+        }
+    }
+
+    try out.appendSlice(allocator, ",\"native\":");
+    try appendCapsField(allocator, &out, caps_data, "native", "[]");
+    try out.appendSlice(allocator, ",\"commands\":");
+    try appendCapsField(allocator, &out, caps_data, "commands", "[]");
+    try out.appendSlice(allocator, ",\"command_families\":");
+    try appendCapsField(allocator, &out, caps_data, "command_families", "{}");
+    try out.appendSlice(allocator, ",\"resources\":{\"schemas\":[\"ui.v1\"],\"stable_window_ids\":");
+    try out.appendSlice(allocator, if (stable_ids) "true" else "false");
+    try out.appendSlice(allocator, ",\"ui_snapshot\":");
+    try out.appendSlice(allocator, if (ui_snapshot) "true" else "false");
+    try out.appendSlice(allocator, ",\"window_capture\":");
+    try out.appendSlice(allocator, if (window_capture) "true" else "false");
+    try out.appendSlice(allocator, ",\"subscriptions\":");
+    try out.appendSlice(allocator, if (notifications) "true" else "false");
+    try out.appendSlice(allocator, ",\"subscription_events\":[]},\"limits\":{\"page_default\":256,\"page_max\":2048,\"depth_default\":4,\"depth_max\":16,\"read_deadline_ms\":10000,\"notification_coalesce_ms\":100,\"coalesce_queue_max\":64}");
+    if (caps_unsupported or caps_memo.stale) {
+        try out.appendSlice(allocator, ",\"errors\":{");
+        if (caps_unsupported) {
+            try out.appendSlice(allocator, "\"capabilities\":\"unsupported\"");
+        }
+        if (caps_memo.stale) {
+            if (caps_unsupported) try out.append(allocator, ',');
+            try out.appendSlice(allocator, "\"stale_generation\":\"stale generation\"");
+        }
+        try out.append(allocator, '}');
+    }
+    try out.append(allocator, '}');
+    return .{ .text = .{ .body = try out.toOwnedSlice(allocator), .mime_type = "application/json" } };
+}
+
 fn readDesktopResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, tail: []const u8) !ResourceContent {
     const deadline = nowNs() + resourceBudgetNs();
     const arguments = try endpointArguments(allocator, ep.id);
     if (tail.len == 0) return compositeDesktopResource(allocator, ep, arguments, deadline);
+    if (std.mem.eql(u8, tail, "/features")) return featuresResource(allocator, ep, arguments, deadline);
     if (std.mem.eql(u8, tail, "/screenshot")) return screenshotResource(allocator, ep, arguments, deadline);
     if (std.mem.eql(u8, tail, "/clipboard")) return clipboardResource(allocator, ep, arguments, deadline);
     if (std.mem.eql(u8, tail, "/windows")) return helperJsonResource(allocator, ep, arguments, "window_list", null, .windows, deadline);
@@ -11890,14 +12137,16 @@ test "resource list and templates follow endpoint protocols" {
     defer parsed_list.deinit();
     try std.testing.expect(parsed_list.value == .array);
     const resources = parsed_list.value.array.items;
-    try std.testing.expectEqual(@as(usize, 9), resources.len);
+    try std.testing.expectEqual(@as(usize, 11), resources.len);
     try std.testing.expect(resourceHasUri(resources, "vnc://screenshot"));
     try std.testing.expect(resourceHasUri(resources, "desktop://agent"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://agent/features"));
     try std.testing.expect(resourceHasUri(resources, "desktop://agent/screenshot"));
     try std.testing.expect(resourceHasUri(resources, "desktop://agent/windows"));
     try std.testing.expect(resourceHasUri(resources, "desktop://agent/ui-tree"));
     try std.testing.expect(resourceHasUri(resources, "desktop://agent/clipboard"));
     try std.testing.expect(resourceHasUri(resources, "desktop://vnc"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://vnc/features"));
     try std.testing.expect(resourceHasUri(resources, "desktop://vnc/screenshot"));
     try std.testing.expect(resourceHasUri(resources, "desktop://vnc/clipboard"));
     try std.testing.expect(!resourceHasUri(resources, "desktop://vnc/windows"));
@@ -11908,8 +12157,9 @@ test "resource list and templates follow endpoint protocols" {
     defer parsed_templates.deinit();
     try std.testing.expect(parsed_templates.value == .array);
     const templates = parsed_templates.value.array.items;
-    try std.testing.expectEqual(@as(usize, 6), templates.len);
+    try std.testing.expectEqual(@as(usize, 7), templates.len);
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/features"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/screenshot"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/monitor/{n}/screenshot"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/windows"));
@@ -12182,8 +12432,9 @@ test "desktop resource URIs percent-encode endpoint ids and round trip" {
     const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), list_json, .{});
     defer parsed.deinit();
     const resources = parsed.value.array.items;
-    try std.testing.expectEqual(@as(usize, 4), resources.len);
+    try std.testing.expectEqual(@as(usize, 7), resources.len);
     try std.testing.expect(resourceHasUri(resources, "desktop://a%2Fb"));
+    try std.testing.expect(resourceHasUri(resources, "desktop://a%2Fb/features"));
     try std.testing.expect(resourceHasUri(resources, "desktop://a%22b%5Cc"));
     try std.testing.expect(resourceHasUri(resources, "desktop://sp%20ace"));
 
@@ -13044,6 +13295,129 @@ test "protocol password overrides resolve independently for VNC and WinMCP" {
     try std.testing.expect(ep.winmcpEnabled());
     try std.testing.expectEqualStrings("/vnc", ep.password_file);
     try std.testing.expectEqualStrings("/winmcp", ep.winmcp_password_file);
+}
+
+test "desktop features resource reports agent capabilities and vnc-only endpoints" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    try std.testing.expectEqualStrings("1970-01-01T00:00:00Z", try formatRfc3339Utc(arena.allocator(), 0));
+    try std.testing.expectEqualStrings("2024-02-29T12:34:56Z", try formatRfc3339Utc(arena.allocator(), 1709210096));
+
+    const capabilities_v2 = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"screen_info\",\"screenshot\"",
+        .native = "\"screenshot\",\"cursor_compose\"",
+        .features = "\"command_families\",\"window_identity_v1\",\"ui_snapshot_v1\",\"window_capture\",\"notifications\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\"]",
+    });
+    defer allocator.free(capabilities_v2);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = capabilities_v2,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"agent\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"winmcp\":{{\"port\":{d}}}}}}},{{\"id\":\"vnc\",\"host\":\"127.0.0.1\",\"protocols\":{{\"vnc\":{{\"port\":5900}}}}}}]}}",
+        .{agent.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    const agent_res = try readResource(arena.allocator(), "desktop://agent/features");
+    const agent_text = switch (agent_res) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("application/json", agent_text.mime_type);
+    const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), agent_text.body, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("desktop.features.v1", root.get("schema").?.string);
+    try std.testing.expect(std.mem.endsWith(u8, root.get("captured_at").?.string, "Z"));
+    try std.testing.expect(!root.get("stale_generation").?.bool);
+    try std.testing.expectEqualStrings("agent", root.get("endpoint").?.object.get("id").?.string);
+    try std.testing.expect(root.get("endpoint").?.object.get("protocols").?.object.get("winmcp").?.bool);
+    try std.testing.expect(!root.get("endpoint").?.object.get("protocols").?.object.get("vnc").?.bool);
+    const transport = root.get("transport").?.object;
+    try std.testing.expect(transport.get("winmcp").?.bool);
+    try std.testing.expect(!transport.get("vnc").?.bool);
+    try std.testing.expectEqual(@as(i64, 2), transport.get("protocol").?.integer);
+    try std.testing.expectEqualStrings("none", transport.get("auth_mode").?.string);
+    try std.testing.expect(jsonArrayHasString(transport.get("features"), "window_identity_v1"));
+    const agent_info = root.get("agent").?.object;
+    try std.testing.expectEqualStrings("0.9.0", agent_info.get("version").?.string);
+    try std.testing.expect(!agent_info.get("legacy").?.bool);
+    try std.testing.expectEqualStrings("active", root.get("session").?.object.get("state").?.string);
+    try std.testing.expectEqualStrings("medium", root.get("integrity").?.string);
+    try std.testing.expectEqual(@as(usize, 1), root.get("monitors").?.object.get("list").?.array.items.len);
+    try std.testing.expect(root.get("monitors").?.object.get("complete").?.bool);
+    try std.testing.expectEqual(@as(i64, 96), root.get("monitors").?.object.get("dpi").?.integer);
+    try std.testing.expectEqual(@as(usize, 2), root.get("native").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 3), root.get("commands").?.array.items.len);
+    try std.testing.expect(root.get("command_families").?.object.get("capability") != null);
+    const resources = root.get("resources").?.object;
+    try std.testing.expectEqualStrings("ui.v1", resources.get("schemas").?.array.items[0].string);
+    try std.testing.expect(resources.get("stable_window_ids").?.bool);
+    try std.testing.expect(resources.get("ui_snapshot").?.bool);
+    try std.testing.expect(resources.get("window_capture").?.bool);
+    try std.testing.expect(resources.get("subscriptions").?.bool);
+    const limits = root.get("limits").?.object;
+    try std.testing.expectEqual(@as(i64, 256), limits.get("page_default").?.integer);
+    try std.testing.expectEqual(@as(i64, 2048), limits.get("page_max").?.integer);
+    try std.testing.expectEqual(@as(i64, 4), limits.get("depth_default").?.integer);
+    try std.testing.expectEqual(@as(i64, 16), limits.get("depth_max").?.integer);
+    try std.testing.expectEqual(@as(i64, 10000), limits.get("read_deadline_ms").?.integer);
+    try std.testing.expect(root.get("errors") == null);
+    try std.testing.expect(agent.findRequest("\"command\":\"capabilities\",\"protocol\":2") != null);
+
+    const vnc_res = try readResource(arena.allocator(), "desktop://vnc/features");
+    const vnc_text = switch (vnc_res) {
+        .text => |t| t,
+        else => return error.TestUnexpectedResult,
+    };
+    const vnc_parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), vnc_text.body, .{});
+    defer vnc_parsed.deinit();
+    const vnc_root = vnc_parsed.value.object;
+    try std.testing.expectEqualStrings("desktop.features.v1", vnc_root.get("schema").?.string);
+    try std.testing.expect(vnc_root.get("endpoint").?.object.get("protocols").?.object.get("vnc").?.bool);
+    try std.testing.expect(!vnc_root.get("endpoint").?.object.get("protocols").?.object.get("winmcp").?.bool);
+    try std.testing.expect(vnc_root.get("transport").?.object.get("vnc").?.bool);
+    try std.testing.expect(!vnc_root.get("transport").?.object.get("winmcp").?.bool);
+    try std.testing.expect(vnc_root.get("agent") == null);
+    try std.testing.expect(!vnc_root.get("resources").?.object.get("stable_window_ids").?.bool);
+    try std.testing.expectEqual(@as(usize, 0), vnc_root.get("commands").?.array.items.len);
+}
+
+fn jsonArrayHasString(value: ?JsonValue, needle: []const u8) bool {
+    const v = value orelse return false;
+    if (v != .array) return false;
+    for (v.array.items) |item| {
+        if (item == .string and std.mem.eql(u8, item.string, needle)) return true;
+    }
+    return false;
 }
 
 test "agent cursor metadata parses and formats" {
