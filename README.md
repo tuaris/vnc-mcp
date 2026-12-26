@@ -81,6 +81,12 @@ running its devtools server: profile prefs `devtools.debugger.remote-enabled`,
 `vnc_browser_devtools action=enable_profile`) and the launch flag
 `--start-debugger-server 6000`. The server listens on 127.0.0.1 only. Capture starts with the
 first devtools call and follows navigations.
+
+All `vnc_browser_*` tools attach to an already-running Firefox/Bloom on the endpoint; they do not
+launch a browser. Start the browser on the target first (for example through `vnc_shell`) with
+`-marionette` for the Marionette tools and `--start-debugger-server 6000` (plus the profile prefs
+above) for the devtools tools. `vnc_browser_state` reports `alive:false` until such a browser is
+running and attached.
 | `vnc_screen_info` | Get monitor layout, resolution, and DPI. |
 | `vnc_upload_file` | Transfer a local file to the remote filesystem (max 10MB, base64 over TCP). |
 | `vnc_download_file` | Retrieve a file from the remote filesystem to local disk (max 10MB). |
