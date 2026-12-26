@@ -125,9 +125,12 @@ legacy serialized transport with no `id` fields.
   trailing partial frame.
 - Per-request timeout or cancellation retires only that pending id after a
   frame has been sent; other concurrent requests keep the shared socket. A
-  late reply for a retired id is discarded. The agent may still finish an
-  orphaned command because server-side command cancellation is not yet
-  implemented.
+  late reply for a retired id is discarded. When the agent advertises the
+  protocol 2 `cancel` feature, the server sends a best-effort one-way
+  `{"cancel":<id>}` frame after retiring the id (bounded writer wait; a
+  partial cancel write retires the stream to preserve framing); agents without
+  the feature receive no cancel frame and may still finish an orphaned command.
+  The server ignores any late response for the retired id.
 - On any terminal reader failure (missing/malformed id, malformed envelope,
   oversized line, read error/EOF) the socket is shut down immediately so the
   peer observes EOF, pending waiters are woken, and the final descriptor close
@@ -136,20 +139,19 @@ legacy serialized transport with no `id` fields.
   after an error); excess in-flight requests, out-of-memory, worker budget,
   and worker spawn failures return id-echoed errors.
 
-### Deferred protocol 2 work
+### Protocol 2 extension summary
 
-The following follow-ups are planned and intentionally not part of the
-current request-id/concurrency slice:
-
-- **Command cancellation:** add an agent-side cancel control referencing an
-  active request id (with cancellation points in long-running command
-  workers) and a client path that sends it when a tool call times out,
-  without shutting down the shared multiplexed stream. Until then timeout or
-  cancellation only stops waiting for a reply.
-- **Asynchronous notifications:** add a notification envelope that is not a
-  request reply (for example session/display change events) with a
-  connection/subscriber dispatch path that never consumes a pending request
-  id and remains ignored harmlessly by clients that do not opt in.
+- **Command cancellation:** advertised by the agent's `cancel` feature; the
+  server emits the one-way `{"cancel":<id>}` frame for retired timed-out or
+  cancelled multiplexed requests, and the agent applies cooperative
+  cancellation where implemented (see the WinMCP agent protocol for supported
+  commands and error shapes). Protocol 1 and featureless protocol 2 agents
+  receive no cancel frames.
+- **Asynchronous notifications:** agents that advertise `notifications` emit
+  connection-scoped `desktop.event.v1` lines for `subscribe_events`
+  subscriptions; two-way helper connections route these off the reader thread.
+  Runtime resource subscriptions are documented in the README and the desktop
+  resource model.
 
 ## Response Format
 

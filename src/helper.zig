@@ -790,6 +790,9 @@ pub const HelperConnection = struct {
                 const generation = existing.generation;
                 self.mux_mutex.unlock();
                 if (generation != expected_generation) return error.StaleHelperGeneration;
+                // supports_cancel is fixed for a mux session's stream
+                // generation; a live same-generation session keeps the value
+                // recorded when it was created.
                 return;
             }
             self.mux = null;
@@ -2684,7 +2687,7 @@ test "mux reader failure shuts down peer socket and fails pending requests" {
     try std.testing.expectEqual(@as(u32, 1), agent.accepted.load(.acquire));
 }
 
-test "mux timeout retires only the slow pending request" {
+test "mux timeout sends cancel frame and keeps stream usable" {
     const allocator = std.testing.allocator;
     const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
     var listener = try addr.listen(.{ .reuse_address = true });
@@ -2697,13 +2700,51 @@ test "mux timeout retires only the slow pending request" {
         accepted: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
         slow_received: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         cancel_received: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        lines: [4][512]u8 = .{ [_]u8{0} ** 512, [_]u8{0} ** 512, [_]u8{0} ** 512, [_]u8{0} ** 512 },
-        lens: [4]usize = .{ 0, 0, 0, 0 },
+        cancel_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        slow_id: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        cancel_line: [64]u8 = [_]u8{0} ** 64,
+        cancel_len: usize = 0,
 
         fn reply(stream: std.net.Stream, id: u64, payload: []const u8) void {
             var out: [256]u8 = undefined;
             const line = std.fmt.bufPrint(&out, "{{\"id\":{d},{s}\n", .{ id, payload[1..] }) catch return;
             stream.writeAll(line) catch {};
+        }
+
+        fn cancelId(line: []const u8) ?u64 {
+            const prefix = "{\"cancel\":";
+            if (!std.mem.startsWith(u8, line, prefix)) return null;
+            var i = prefix.len;
+            var id: u64 = 0;
+            var digits: usize = 0;
+            while (i < line.len and line[i] >= '0' and line[i] <= '9') : (i += 1) {
+                id = id * 10 + @as(u64, line[i] - '0');
+                digits += 1;
+            }
+            if (digits == 0 or i >= line.len or line[i] != '}' or i + 1 != line.len) return null;
+            return id;
+        }
+
+        fn handle(self: *@This(), stream: std.net.Stream, line: []const u8) void {
+            if (cancelId(line)) |id| {
+                const n = @min(line.len, self.cancel_line.len);
+                @memcpy(self.cancel_line[0..n], line[0..n]);
+                self.cancel_len = n;
+                _ = self.cancel_count.fetchAdd(1, .acq_rel);
+                self.cancel_received.store(true, .release);
+                // Late reply for the retired id must be ignored by the client.
+                reply(stream, id, "{\"status\":\"ok\",\"data\":{\"which\":\"stale\"}}");
+                return;
+            }
+            const id = testMuxLineId(line) orelse return;
+            if (std.mem.indexOf(u8, line, "\"command\":\"slow\"") != null) {
+                self.slow_id.store(id, .release);
+                self.slow_received.store(true, .release);
+            } else if (std.mem.indexOf(u8, line, "\"command\":\"fast\"") != null) {
+                reply(stream, id, "{\"status\":\"ok\",\"data\":{\"which\":\"fast\"}}");
+            } else if (std.mem.indexOf(u8, line, "\"command\":\"third\"") != null) {
+                reply(stream, id, "{\"status\":\"ok\",\"data\":{\"which\":\"third\"}}");
+            }
         }
 
         fn run(self: *@This()) void {
@@ -2725,8 +2766,7 @@ test "mux timeout retires only the slow pending request" {
             defer s.close();
             var buf: [2048]u8 = undefined;
             var plen: usize = 0;
-            var count: usize = 0;
-            while (!self.stop.load(.acquire) and count < 4) {
+            while (!self.stop.load(.acquire)) {
                 var pfd = [_]std.posix.pollfd{.{
                     .fd = s.handle,
                     .events = std.posix.POLL.IN,
@@ -2741,27 +2781,7 @@ test "mux timeout retires only the slow pending request" {
                 var i: usize = 0;
                 while (i < plen) : (i += 1) {
                     if (buf[i] != '\n') continue;
-                    const line = buf[start..i];
-                    if (count < 4 and line.len <= self.lines[0].len) {
-                        @memcpy(self.lines[count][0..line.len], line);
-                        self.lens[count] = line.len;
-                        count += 1;
-                        if (count == 1) self.slow_received.store(true, .release);
-                        if (count == 2) {
-                            const line2 = self.lines[1][0..self.lens[1]];
-                            if (testMuxLineId(line2)) |id2|
-                                reply(s, id2, "{\"status\":\"ok\",\"data\":{\"which\":\"fast\"}}");
-                        } else if (count == 3) {
-                            self.cancel_received.store(true, .release);
-                        } else if (count == 4) {
-                            const line1 = self.lines[0][0..self.lens[0]];
-                            const line4 = self.lines[3][0..self.lens[3]];
-                            if (testMuxLineId(line1)) |id1|
-                                reply(s, id1, "{\"status\":\"ok\",\"data\":{\"which\":\"stale\"}}");
-                            if (testMuxLineId(line4)) |id4|
-                                reply(s, id4, "{\"status\":\"ok\",\"data\":{\"which\":\"third\"}}");
-                        }
-                    }
+                    self.handle(s, buf[start..i]);
                     start = i + 1;
                 }
                 if (start > 0) {
@@ -2791,7 +2811,7 @@ test "mux timeout retires only the slow pending request" {
         err: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            const deadline = monotonic.nowNs() + 250 * std.time.ns_per_ms;
+            const deadline = monotonic.nowNs() + 500 * std.time.ns_per_ms;
             if (self.conn.callAbortWithDeadline("{\"command\":\"slow\"}", 5, null, null, deadline)) |resp| {
                 self.response = resp;
             } else |err| {
@@ -2836,12 +2856,17 @@ test "mux timeout retires only the slow pending request" {
     defer allocator.free(third);
     try std.testing.expectEqualStrings("{\"status\":\"ok\",\"data\":{\"which\":\"third\"}}", third);
     try std.testing.expectEqual(@as(u32, 1), agent.accepted.load(.acquire));
+
+    const cancel_wait = monotonic.nowNs() + 2 * std.time.ns_per_s;
+    while (!agent.cancel_received.load(.acquire) and monotonic.nowNs() < cancel_wait)
+        std.Thread.sleep(2 * std.time.ns_per_ms);
     try std.testing.expect(agent.cancel_received.load(.acquire));
-    const slow_id = testMuxLineId(agent.lines[0][0..agent.lens[0]]) orelse return error.TestUnexpectedResult;
-    const cancel_line = agent.lines[2][0..agent.lens[2]];
+    try std.testing.expectEqual(@as(u32, 1), agent.cancel_count.load(.acquire));
+    const slow_id = agent.slow_id.load(.acquire);
+    try std.testing.expect(slow_id > 0);
     var expected_cancel: [64]u8 = undefined;
     const expected = try std.fmt.bufPrint(&expected_cancel, "{{\"cancel\":{d}}}", .{slow_id});
-    try std.testing.expectEqualStrings(expected, cancel_line);
+    try std.testing.expectEqualStrings(expected, agent.cancel_line[0..agent.cancel_len]);
 }
 
 test "mux timeout omits cancel frame when the agent lacks cancel" {
@@ -2855,6 +2880,7 @@ test "mux timeout omits cancel frame when the agent lacks cancel" {
         listener: std.net.Server,
         stop: *std.atomic.Value(bool),
         received: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        cancel_frames: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
         fn run(self: *@This()) void {
             var stream: ?std.net.Stream = null;
@@ -2885,13 +2911,28 @@ test "mux timeout omits cancel frame when the agent lacks cancel" {
                 const n = s.read(buf[plen..]) catch break;
                 if (n == 0) break;
                 plen += n;
-                var lines: u32 = 0;
-                for (buf[0..plen]) |c| {
-                    if (c == '\n') lines += 1;
+                var start: usize = 0;
+                var i: usize = 0;
+                while (i < plen) : (i += 1) {
+                    if (buf[i] != '\n') continue;
+                    const line = buf[start..i];
+                    if (std.mem.startsWith(u8, line, "{\"cancel\":")) {
+                        _ = self.cancel_frames.fetchAdd(1, .acq_rel);
+                    } else {
+                        _ = self.received.fetchAdd(1, .acq_rel);
+                        if (std.mem.indexOf(u8, line, "\"command\":\"after\"") != null) {
+                            if (testMuxLineId(line)) |id| {
+                                var out: [128]u8 = undefined;
+                                const reply = std.fmt.bufPrint(&out, "{{\"id\":{d},\"status\":\"ok\",\"data\":{{\"which\":\"after\"}}}}\n", .{id}) catch continue;
+                                s.writeAll(reply) catch {};
+                            }
+                        }
+                    }
+                    start = i + 1;
                 }
-                if (lines > 0) {
-                    _ = self.received.fetchAdd(lines, .acq_rel);
-                    plen = 0;
+                if (start > 0) {
+                    std.mem.copyForwards(u8, buf[0 .. plen - start], buf[start..plen]);
+                    plen -= start;
                 }
             }
             while (!self.stop.load(.acquire)) std.Thread.sleep(5 * std.time.ns_per_ms);
@@ -2914,10 +2955,22 @@ test "mux timeout omits cancel frame when the agent lacks cancel" {
         5,
         null,
         null,
-        monotonic.nowNs() + 150 * std.time.ns_per_ms,
+        monotonic.nowNs() + 250 * std.time.ns_per_ms,
     ));
-    std.Thread.sleep(120 * std.time.ns_per_ms);
-    try std.testing.expectEqual(@as(u32, 1), agent.received.load(.acquire));
+    // Any cancel frame would have been written synchronously before the
+    // timeout returned; a following successful request synchronizes the
+    // final line count instead of relying on a fixed sleep.
+    const after = try conn.callAbortWithDeadline(
+        "{\"command\":\"after\"}",
+        5,
+        null,
+        null,
+        monotonic.nowNs() + 5 * std.time.ns_per_s,
+    );
+    defer allocator.free(after);
+    try std.testing.expectEqualStrings("{\"status\":\"ok\",\"data\":{\"which\":\"after\"}}", after);
+    try std.testing.expectEqual(@as(u32, 2), agent.received.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), agent.cancel_frames.load(.acquire));
 }
 
 test "effective read timeout always applies the default" {

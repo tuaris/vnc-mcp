@@ -11946,11 +11946,20 @@ test "protocol 2 cancellation retires only the cancelled pending request" {
     const seen_ids = [_]i64{ testRequestId(agent.recordedRequest(1)), testRequestId(agent.recordedRequest(2)), testRequestId(agent.recordedRequest(3)) };
     try std.testing.expect(seen_ids[0] > 0 and seen_ids[1] > 0 and seen_ids[2] > 0);
     try std.testing.expect(seen_ids[0] != seen_ids[1] and seen_ids[0] != seen_ids[2] and seen_ids[1] != seen_ids[2]);
+    var cancelled_id: i64 = 0;
+    for (1..4) |idx| {
+        const req = agent.recordedRequest(idx);
+        if (TestAgent.hasCommand(req, "cursor_position")) {
+            cancelled_id = testRequestId(req);
+            break;
+        }
+    }
+    try std.testing.expect(cancelled_id > 0);
     const cancel_deadline = monotonic.nowNs() + 2 * std.time.ns_per_s;
     while (agent.cancel_count.load(.acquire) == 0 and monotonic.nowNs() < cancel_deadline)
         std.Thread.sleep(2 * std.time.ns_per_ms);
     try std.testing.expectEqual(@as(u32, 1), agent.cancel_count.load(.acquire));
-    try std.testing.expectEqual(@as(u64, @intCast(seen_ids[0])), agent.cancel_ids[0]);
+    try std.testing.expectEqual(@as(u64, @intCast(cancelled_id)), agent.cancel_ids[0]);
 }
 
 test "legacy capability probe unsupported is cached and does not gate" {
