@@ -60,7 +60,7 @@
     "dpi": 96,
     "dpi_known": true
   },
-  "native": ["screenshot", "cursor_compose", "cursor_highlight", "raw_frame"],
+  "native": ["screenshot", "cursor_compose", "cursor_highlight", "raw_frame", "multi_monitor"],
   "commands": [
     "capabilities",
     "window_list",

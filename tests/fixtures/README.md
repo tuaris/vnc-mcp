@@ -54,8 +54,9 @@ Conformance contract (enforced by `src/conformance.zig` tests in VncMcp):
   `notifications`; `cancel` advertises one-way request cancellation frames and
   `binary_channel` advertises the dedicated binary raw-frame channel without
   changing resource flags; native `raw_frame` advertises the agent's raw RGB888
-  capture export used by the server's probe/grid/calibrate/burst backend), and
-  browser flags mirror advertised commands
+  capture export used by the server's probe/grid/calibrate/burst backend and
+  `multi_monitor` advertises indexed per-monitor capture for monitor screenshot
+  resources), and browser flags mirror advertised commands
   (`browser.marionette` from any `browser_*` command, `browser.devtools`
   from any `rdp_*` command). Every modern command appears in exactly one
   `command_families` entry. Legacy endpoints advertise no protocol 2
