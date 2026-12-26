@@ -116,8 +116,9 @@ Read-only MCP resources expose endpoint state and desktop views without a tool c
 | `desktop://{endpoint}/features` | Normalized `desktop.features.v1` capability map: endpoint protocols, transport/agent negotiation, session/integrity, monitors/DPI, native/commands/command families, server resource support flags (`ui.v1`, stable ids, UI snapshot, window capture, subscriptions) and resource limits; legacy protocol 1 and VNC-only endpoints return valid envelopes, unsupported capabilities are reported in `errors` |
 | `desktop://{endpoint}/screenshot` | JPEG desktop screenshot; same agent-first/RFB fallback as `vnc_screenshot`, with cursor highlight and metadata |
 | `desktop://{endpoint}/monitor/{n}/screenshot` | JPEG crop of zero-based monitor `n`; requires the WinMCP agent `screen_info`/`screenshot` commands |
-| `desktop://{endpoint}/windows` | JSON window list from the WinMCP agent |
-| `desktop://{endpoint}/ui-tree` | JSON UI Automation tree (depth 3) from the WinMCP agent |
+| `desktop://{endpoint}/windows` | JSON window list from the WinMCP agent: normalized `desktop.windows.v1` (`schema`, `revision`, `active_window_id`, per-window `window_id`/`states` when the agent advertises `window_identity_v1`), or a `desktop.windows.v0` wrapper around the legacy list (no stable ids) |
+| `desktop://{endpoint}/windows/{window_id}` | Single window detail from a `desktop.windows.v1` agent (title, class, bounds, pid, foreground, window_id, revision, states); legacy agents return Resource unavailable/unsupported, unknown ids return Resource not found |
+| `desktop://{endpoint}/ui-tree` | JSON UI Automation tree from the WinMCP agent. Accepts canonical `?depth=N` (1-10 for legacy agents; default 3); `limit`, `cursor` and `include` are validated and currently return unsupported until `ui_snapshot_v1` agents exist. Unknown, duplicate or malformed query parameters return Invalid argument |
 | `desktop://{endpoint}/clipboard` | Plain-text desktop clipboard; WinMCP agent with RFB fallback |
 
 `resources/list` is built from the configured endpoints and enabled protocols: WinMCP-only views
@@ -127,6 +128,10 @@ Endpoint IDs must be non-empty, NUL-free, and unique; IDs are percent-encoded in
 encoded with uppercase hex), so listed URIs round-trip exactly. Named reads accept only the
 canonical encoding (unreserved bytes literal, uppercase percent escapes for other bytes);
 equivalent noncanonical forms such as `%61` or lowercase hex are `Resource not found`.
+Resource query parameters use fixed ASCII names (`depth`, `limit`, `cursor`, `include`);
+duplicate or unknown names return Invalid argument. `/ui-tree` validates all four names now
+(`limit` 1-2048, `cursor` <= 2048 bytes, `include` comma list of `actions,states,hints,provenance`),
+while pagination/filtering requests remain unsupported until the endpoint advertises `ui_snapshot_v1`.
 Resources that require a WinMCP command absent from the endpoint's negotiated capabilities
 report `Resource unavailable: endpoint capabilities do not advertise the required WinMCP
 command`; the composite resource marks gated fields with `"error":"unsupported"`.
