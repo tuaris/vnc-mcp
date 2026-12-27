@@ -3800,9 +3800,10 @@ fn toolBatch(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
                 }
             },
             .call => |call| {
-                // Run each step in a child arena so transient capture buffers
-                // and omitted inner images are released before the next step.
-                var step_arena = std.heap.ArenaAllocator.init(allocator);
+                // Run each step in a page-backed child arena so transient
+                // capture buffers and omitted inner images are released before
+                // the next step, independent of parent arena allocations.
+                var step_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
                 defer step_arena.deinit();
                 const step_alloc = step_arena.allocator();
                 const inner = handleTool(step_alloc, call.tool, call.args) catch |err| blk: {
@@ -19174,6 +19175,26 @@ test "vnc_batch wait is interruptible by cancellation" {
     const steps = summary.object.get("steps").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), steps.len);
     try std.testing.expectEqualStrings("error", steps[0].object.get("status").?.string);
+}
+
+test "vnc_batch wait is interrupted by the shared deadline" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cancel = CallCancel{};
+    cancel.deadline_ns = nowNs() + 100 * std.time.ns_per_ms;
+    beginCallTracking(&cancel);
+    defer beginCallTracking(null);
+    const res = try handleTool(a, "vnc_batch", try testArgs(a, "{\"stop_on_error\":false,\"steps\":[{\"wait_ms\":5000},{\"wait_ms\":0}]}"));
+    try std.testing.expect(res.object.get("isError").?.bool);
+    const summary = try parseBatchSummary(a, res);
+    try std.testing.expectEqual(@as(i64, 1), summary.object.get("executed").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), summary.object.get("failed").?.integer);
+    try std.testing.expect(summary.object.get("stopped_early").?.bool);
+    try std.testing.expectEqualStrings("deadline_exceeded", summary.object.get("stop_reason").?.string);
+    const steps = summary.object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), steps.len);
+    try std.testing.expect(std.mem.indexOf(u8, steps[0].object.get("summary").?.string, "interrupted") != null);
 }
 
 test "vnc_batch runs click/wait/type/key/screenshot workflow and bounds images" {
