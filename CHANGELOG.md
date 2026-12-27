@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.17.0] - 2026-12-26
 
 ### Added
 - **Agent capture stream burst path**: `vnc_capture_burst` now uses a bounded WinMCP protocol 2 binary-channel capture stream when the agent advertises feature `stream` alongside `binary_channel` + native `raw_frame`. `HelperConnection.streamStart`/`streamGet`/`streamStop` manage the single process-wide latest-frame worker (`stream_start`/`stream_get`/`stream_stop` binary commands; stream frames use type 4 with a 24-byte width/height/format/sequence/timestamp header); the burst loop consumes latest frames at its tick schedule with the same region/scale/quality/payload-cap logic, stops the stream on every exit path, and falls back to per-tick `captureFrame` (or the existing RFB incremental path) when the feature is absent or stream start is rejected. Shared `desktop.features.v1` fixtures include feature `stream`; helper and tool tests cover stream start/get/stop framing, burst stream capture, and rejected-stream fallback.
