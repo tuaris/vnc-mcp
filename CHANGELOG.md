@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.18.0] - 2026-12-27
 
 ### Added
 - **Batch/macro tool (`vnc_batch`)**: executes up to 32 ordered steps of existing tools plus bounded `wait_ms` (0-10000 ms) steps in one call. Each step is `{tool|action, arguments?}` or `{wait_ms}`; all steps are validated before the first action runs, unknown fields/tools, nested `vnc_batch` and `vnc_calibrate` are rejected, `stop_on_error` defaults true, and a step may omit `endpoint` to inherit the top-level endpoint. Steps share one overall deadline and cancellation; waits are interruptible. The response is a JSON summary text item with per-step statuses and bounded summaries followed by at most 4 images (8 MiB total base64 cap) with omitted-image counts. Advertised tool count is now 44. Tests cover validation and bounds, 32-step boundary and UTF-8 summary truncation, click/wait/type/key/screenshot workflow, endpoint inheritance/override, malformed-later-step no side effects, stop/continue behavior, structured helper/clipboard/upload errors, image count and byte caps, cancellation/deadline waits and schema count.

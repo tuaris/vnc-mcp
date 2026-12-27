@@ -9,7 +9,7 @@ const registry_mod = @import("../registry.zig");
 const log = std.log.scoped(.mcp);
 
 pub const server_name = "vnc-mcp-server";
-pub const server_version = "0.17.0";
+pub const server_version = "0.18.0";
 pub const stateless_protocol_version = "2026-07-28";
 const subscription_setup_budget_ns: u64 = 10 * std.time.ns_per_s;
 const max_input_line_bytes: usize = 64 * 1024 * 1024;
