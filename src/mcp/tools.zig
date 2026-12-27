@@ -3481,8 +3481,444 @@ pub fn clearTestGlobals() void {
     global_registry = null;
 }
 
+const batch_max_steps: usize = 32;
+const batch_max_wait_ms: i64 = 10000;
+const batch_max_images: usize = 4;
+const batch_max_image_b64_bytes: usize = 8 * 1024 * 1024;
+const batch_max_summary_bytes: usize = 512;
+var test_batch_max_image_b64_bytes: ?usize = null;
+
+const BatchCall = struct {
+    tool: []const u8,
+    args: ?JsonValue,
+};
+
+const BatchStep = union(enum) {
+    wait_ms: u64,
+    call: BatchCall,
+};
+
+const batch_allowed_tools = [_][]const u8{
+    "vnc_screenshot",
+    "vnc_capture_burst",
+    "vnc_probe",
+    "vnc_grid",
+    "vnc_click",
+    "vnc_type_text",
+    "vnc_key_press",
+    "vnc_move_mouse",
+    "vnc_drag",
+    "vnc_scroll",
+    "vnc_clipboard_set",
+    "vnc_paste_text",
+    "vnc_list_endpoints",
+    "vnc_cursor_position",
+    "vnc_window_list",
+    "vnc_active_window",
+    "vnc_set_active_window",
+    "vnc_manage_window",
+    "vnc_run_command",
+    "vnc_shell",
+    "vnc_shell_state",
+    "vnc_browser_eval",
+    "vnc_browser",
+    "vnc_browser_devtools_eval",
+    "vnc_browser_devtools",
+    "vnc_screen_info",
+    "vnc_upload_file",
+    "vnc_download_file",
+    "vnc_ocr_region",
+    "vnc_clipboard_get",
+    "vnc_helper_clipboard_get",
+    "vnc_helper_clipboard_set",
+    "vnc_ui_tree",
+    "vnc_ui_element_text",
+    "vnc_ui_click_element",
+    "vnc_registry_read",
+    "vnc_registry_write",
+    "vnc_registry_list",
+    "vnc_list_processes",
+    "vnc_kill_process",
+    "vnc_list_services",
+    "vnc_service_control",
+    "vnc_browser_find",
+    "vnc_browser_text",
+    "vnc_browser_screenshot",
+    "vnc_browser_state",
+    "vnc_browser_console",
+    "vnc_browser_network",
+    "vnc_browser_dom",
+};
+
+fn batchToolAllowed(name: []const u8) bool {
+    for (batch_allowed_tools) |allowed| {
+        if (std.mem.eql(u8, name, allowed)) return true;
+    }
+    return false;
+}
+
+fn batchUnknownKey(obj: std.json.ObjectMap, allowed: []const []const u8) ?[]const u8 {
+    var it = obj.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        var found = false;
+        for (allowed) |want| {
+            if (std.mem.eql(u8, key, want)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return key;
+    }
+    return null;
+}
+
+fn batchAppendSummaryText(allocator: std.mem.Allocator, out: *std.ArrayList(u8), text: []const u8, max_len: usize) !bool {
+    if (out.items.len > 0) {
+        if (out.items.len >= max_len) return true;
+        try out.append(allocator, '\n');
+    }
+    if (out.items.len >= max_len) return true;
+    const remaining = max_len - out.items.len;
+    if (text.len <= remaining) {
+        try out.appendSlice(allocator, text);
+        return false;
+    }
+    var end: usize = 0;
+    while (end < text.len and end < remaining) {
+        const n = std.unicode.utf8ByteSequenceLength(text[end]) catch break;
+        if (end + n > remaining or end + n > text.len) break;
+        _ = std.unicode.utf8Decode(text[end..][0..n]) catch break;
+        end += n;
+    }
+    try out.appendSlice(allocator, text[0..end]);
+    return true;
+}
+
+fn batchStopReason(deadline_ns: u64) []const u8 {
+    if (deadlineExpired(deadline_ns)) return "deadline_exceeded";
+    if (tls_cancel) |c| {
+        if (c.deadline_ns != 0 and nowNs() >= c.deadline_ns) return "deadline_exceeded";
+    }
+    return "cancelled";
+}
+
+fn batchWait(ms: u64, deadline_ns: u64) bool {
+    var remaining_ns: u64 = ms * std.time.ns_per_ms;
+    while (remaining_ns > 0) {
+        if (callCancelled() or deadlineExpired(deadline_ns)) return false;
+        var step_ns = @min(remaining_ns, 50 * std.time.ns_per_ms);
+        if (deadline_ns != 0) {
+            const now = nowNs();
+            if (now >= deadline_ns) return false;
+            step_ns = @min(step_ns, deadline_ns - now);
+        }
+        if (step_ns == 0) return false;
+        std.Thread.sleep(step_ns);
+        remaining_ns -= @min(remaining_ns, step_ns);
+    }
+    return !callCancelled() and !deadlineExpired(deadline_ns);
+}
+
+/// vnc_batch - execute an ordered bounded sequence of existing tools and waits.
+///
+/// Steps are validated completely before the first action runs. Nested
+/// vnc_batch and vnc_calibrate steps are rejected. Images returned by steps are
+/// included only up to batch_max_images and an 8 MiB total base64 cap; every
+/// step still gets a bounded text summary.
+fn toolBatch(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
+    const args = if (arguments) |a| (if (a == .object) a.object else return errorTextContent(allocator, "ERROR: vnc_batch arguments must be an object")) else return errorTextContent(allocator, "ERROR: vnc_batch requires an arguments object");
+
+    if (batchUnknownKey(args, &.{ "endpoint", "stop_on_error", "steps" })) |bad| {
+        const msg = try std.fmt.allocPrint(allocator, "ERROR: unknown vnc_batch argument '{s}'", .{bad});
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
+    }
+
+    var stop_on_error = true;
+    if (args.get("stop_on_error")) |v| {
+        if (v != .bool) return errorTextContent(allocator, "ERROR: 'stop_on_error' must be a boolean");
+        stop_on_error = v.bool;
+    }
+
+    var batch_endpoint: ?[]const u8 = null;
+    if (args.get("endpoint")) |v| {
+        if (v != .string or v.string.len == 0) return errorTextContent(allocator, "ERROR: 'endpoint' must be a non-empty string");
+        batch_endpoint = v.string;
+    }
+
+    const steps_val = args.get("steps") orelse return errorTextContent(allocator, "ERROR: 'steps' is required");
+    if (steps_val != .array) return errorTextContent(allocator, "ERROR: 'steps' must be an array");
+    const steps = steps_val.array.items;
+    if (steps.len == 0) return errorTextContent(allocator, "ERROR: 'steps' must contain at least one step");
+    if (steps.len > batch_max_steps) {
+        const msg = try std.fmt.allocPrint(allocator, "ERROR: 'steps' exceeds the maximum of {d} steps", .{batch_max_steps});
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
+    }
+
+    var parsed_steps = std.ArrayList(BatchStep){};
+    defer parsed_steps.deinit(allocator);
+
+    for (steps, 0..) |step_val, idx| {
+        if (step_val != .object) {
+            const msg = try std.fmt.allocPrint(allocator, "ERROR: steps[{d}] must be an object", .{idx});
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        }
+        const obj = step_val.object;
+        if (batchUnknownKey(obj, &.{ "tool", "action", "arguments", "wait_ms" })) |bad| {
+            const msg = try std.fmt.allocPrint(allocator, "ERROR: steps[{d}] has unknown field '{s}'", .{ idx, bad });
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        }
+
+        const wait_v = obj.get("wait_ms");
+        const tool_v = obj.get("tool");
+        const action_v = obj.get("action");
+        const args_v = obj.get("arguments");
+
+        if (wait_v) |wv| {
+            if (tool_v != null or action_v != null or args_v != null) {
+                const msg = try std.fmt.allocPrint(allocator, "ERROR: steps[{d}] wait_ms cannot be combined with tool/action/arguments", .{idx});
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            }
+            if (wv != .integer or wv.integer < 0 or wv.integer > batch_max_wait_ms) {
+                const msg = try std.fmt.allocPrint(allocator, "ERROR: steps[{d}].wait_ms must be an integer from 0 to {d}", .{ idx, batch_max_wait_ms });
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            }
+            try parsed_steps.append(allocator, .{ .wait_ms = @intCast(wv.integer) });
+            continue;
+        }
+
+        if (tool_v == null and action_v == null) {
+            const msg = try std.fmt.allocPrint(allocator, "ERROR: steps[{d}] needs tool/action or wait_ms", .{idx});
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        }
+        if (tool_v != null and action_v != null) {
+            const msg = try std.fmt.allocPrint(allocator, "ERROR: steps[{d}] must specify only one of tool or action", .{idx});
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        }
+        const name_val = tool_v orelse action_v.?;
+        if (name_val != .string or name_val.string.len == 0) {
+            const msg = try std.fmt.allocPrint(allocator, "ERROR: steps[{d}] tool/action must be a non-empty string", .{idx});
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        }
+        const raw_name = name_val.string;
+        if (std.mem.eql(u8, raw_name, "wait") or std.mem.eql(u8, raw_name, "vnc_wait")) {
+            const msg = try std.fmt.allocPrint(allocator, "ERROR: steps[{d}] uses wait_ms for wait steps", .{idx});
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        }
+        const canonical = if (std.mem.startsWith(u8, raw_name, "vnc_"))
+            try allocator.dupe(u8, raw_name)
+        else
+            try std.fmt.allocPrint(allocator, "vnc_{s}", .{raw_name});
+        if (std.mem.eql(u8, canonical, "vnc_batch")) {
+            return errorTextContent(allocator, "ERROR: recursive vnc_batch steps are not allowed");
+        }
+        if (std.mem.eql(u8, canonical, "vnc_calibrate")) {
+            return errorTextContent(allocator, "ERROR: vnc_calibrate steps are not allowed inside vnc_batch");
+        }
+        if (!batchToolAllowed(canonical)) {
+            const msg = try std.fmt.allocPrint(allocator, "ERROR: steps[{d}] unknown tool '{s}'", .{ idx, raw_name });
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        }
+
+        var step_args: ?JsonValue = null;
+        if (args_v) |av| {
+            if (av != .object) {
+                const msg = try std.fmt.allocPrint(allocator, "ERROR: steps[{d}].arguments must be an object", .{idx});
+                defer allocator.free(msg);
+                return errorTextContent(allocator, msg);
+            }
+            var map = std.json.ObjectMap.init(allocator);
+            var it = av.object.iterator();
+            while (it.next()) |entry| {
+                try map.put(entry.key_ptr.*, entry.value_ptr.*);
+            }
+            if (batch_endpoint) |ep| {
+                if (!map.contains("endpoint")) try map.put("endpoint", .{ .string = ep });
+            }
+            step_args = .{ .object = map };
+        } else if (batch_endpoint) |ep| {
+            var map = std.json.ObjectMap.init(allocator);
+            try map.put("endpoint", .{ .string = ep });
+            step_args = .{ .object = map };
+        }
+        try parsed_steps.append(allocator, .{ .call = .{ .tool = canonical, .args = step_args } });
+    }
+
+    const deadline = toolDeadlineNs(multi_step_budget_ns);
+    const image_b64_cap = test_batch_max_image_b64_bytes orelse batch_max_image_b64_bytes;
+    const total_steps = parsed_steps.items.len;
+    var executed: usize = 0;
+    var succeeded: usize = 0;
+    var failed: usize = 0;
+    var images_included_total: usize = 0;
+    var images_omitted_total: usize = 0;
+    var images_bytes_total: usize = 0;
+    var stop_reason: ?[]const u8 = null;
+    var step_summaries = std.json.Array.init(allocator);
+    var included_images = std.json.Array.init(allocator);
+
+    for (parsed_steps.items, 0..) |step, idx| {
+        if (callCancelled() or deadlineExpired(deadline)) {
+            stop_reason = batchStopReason(deadline);
+            break;
+        }
+
+        switch (step) {
+            .wait_ms => |ms| {
+                if (batchWait(ms, deadline)) {
+                    executed += 1;
+                    succeeded += 1;
+                    var sobj = std.json.ObjectMap.init(allocator);
+                    try sobj.put("index", .{ .integer = @intCast(idx) });
+                    try sobj.put("wait_ms", .{ .integer = @intCast(ms) });
+                    try sobj.put("status", .{ .string = "ok" });
+                    const text = try std.fmt.allocPrint(allocator, "waited {d} ms", .{ms});
+                    try sobj.put("summary", .{ .string = text });
+                    try step_summaries.append(.{ .object = sobj });
+                } else {
+                    executed += 1;
+                    failed += 1;
+                    stop_reason = batchStopReason(deadline);
+                    var sobj = std.json.ObjectMap.init(allocator);
+                    try sobj.put("index", .{ .integer = @intCast(idx) });
+                    try sobj.put("wait_ms", .{ .integer = @intCast(ms) });
+                    try sobj.put("status", .{ .string = "error" });
+                    try sobj.put("summary", .{ .string = "ERROR: wait interrupted by batch deadline or cancellation" });
+                    try step_summaries.append(.{ .object = sobj });
+                    break;
+                }
+            },
+            .call => |call| {
+                // Run each step in a page-backed child arena so transient
+                // capture buffers and omitted inner images are released before
+                // the next step, independent of parent arena allocations.
+                var step_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer step_arena.deinit();
+                const step_alloc = step_arena.allocator();
+                const inner = handleTool(step_alloc, call.tool, call.args) catch |err| blk: {
+                    const msg = try std.fmt.allocPrint(step_alloc, "ERROR: tool failed: {s}", .{@errorName(err)});
+                    break :blk try errorTextContent(step_alloc, msg);
+                };
+                var text_buf = std.ArrayList(u8){};
+                var summary_truncated = false;
+                var is_error = inner != .object;
+                var step_images_total: usize = 0;
+                var step_images_included: usize = 0;
+
+                if (inner == .object) {
+                    if (inner.object.get("isError")) |e| {
+                        if (e == .bool and e.bool) is_error = true;
+                    }
+                    if (inner.object.get("content")) |content_v| {
+                        if (content_v == .array) {
+                            for (content_v.array.items) |item| {
+                                if (item != .object) continue;
+                                const typ = item.object.get("type") orelse continue;
+                                if (typ != .string) continue;
+                                if (std.mem.eql(u8, typ.string, "text")) {
+                                    const tv = item.object.get("text") orelse continue;
+                                    if (tv != .string) continue;
+                                    if (try batchAppendSummaryText(allocator, &text_buf, tv.string, batch_max_summary_bytes)) {
+                                        summary_truncated = true;
+                                    }
+                                } else if (std.mem.eql(u8, typ.string, "image")) {
+                                    step_images_total += 1;
+                                    const dv = item.object.get("data") orelse continue;
+                                    if (dv != .string) continue;
+                                    const mime = if (item.object.get("mimeType")) |m|
+                                        (if (m == .string) m.string else "image/jpeg")
+                                    else
+                                        "image/jpeg";
+                                    if (images_included_total < batch_max_images and
+                                        images_bytes_total + dv.string.len <= image_b64_cap)
+                                    {
+                                        const data_copy = try allocator.dupe(u8, dv.string);
+                                        const mime_copy = try allocator.dupe(u8, mime);
+                                        var img = std.json.ObjectMap.init(allocator);
+                                        try img.put("type", .{ .string = "image" });
+                                        try img.put("data", .{ .string = data_copy });
+                                        try img.put("mimeType", .{ .string = mime_copy });
+                                        try included_images.append(.{ .object = img });
+                                        images_included_total += 1;
+                                        images_bytes_total += dv.string.len;
+                                        step_images_included += 1;
+                                    } else {
+                                        images_omitted_total += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (text_buf.items.len == 0) {
+                    try text_buf.appendSlice(allocator, if (is_error) "ERROR: tool returned an error" else "ok");
+                }
+
+                executed += 1;
+                if (is_error) failed += 1 else succeeded += 1;
+
+                var sobj = std.json.ObjectMap.init(allocator);
+                try sobj.put("index", .{ .integer = @intCast(idx) });
+                try sobj.put("tool", .{ .string = call.tool });
+                try sobj.put("status", .{ .string = if (is_error) "error" else "ok" });
+                try sobj.put("summary", .{ .string = text_buf.items });
+                if (summary_truncated) try sobj.put("summary_truncated", .{ .bool = true });
+                try sobj.put("images_total", .{ .integer = @intCast(step_images_total) });
+                try sobj.put("images_included", .{ .integer = @intCast(step_images_included) });
+                try sobj.put("images_omitted", .{ .integer = @intCast(step_images_total - step_images_included) });
+                try step_summaries.append(.{ .object = sobj });
+
+                if (is_error and stop_on_error) {
+                    stop_reason = "error";
+                    break;
+                }
+            },
+        }
+    }
+
+    var summary = std.json.ObjectMap.init(allocator);
+    try summary.put("steps_total", .{ .integer = @intCast(total_steps) });
+    try summary.put("executed", .{ .integer = @intCast(executed) });
+    try summary.put("succeeded", .{ .integer = @intCast(succeeded) });
+    try summary.put("failed", .{ .integer = @intCast(failed) });
+    try summary.put("stopped_early", .{ .bool = executed < total_steps });
+    if (stop_reason) |reason| try summary.put("stop_reason", .{ .string = reason });
+    try summary.put("steps", .{ .array = step_summaries });
+    try summary.put("images_included", .{ .integer = @intCast(images_included_total) });
+    try summary.put("images_omitted", .{ .integer = @intCast(images_omitted_total) });
+
+    const summary_json = try std.fmt.allocPrint(allocator, "{f}", .{std.json.fmt(JsonValue{ .object = summary }, .{})});
+
+    var content_arr = std.json.Array.init(allocator);
+    var text_item = std.json.ObjectMap.init(allocator);
+    try text_item.put("type", .{ .string = "text" });
+    try text_item.put("text", .{ .string = summary_json });
+    try content_arr.append(.{ .object = text_item });
+    for (included_images.items) |img| try content_arr.append(img);
+
+    var result = std.json.ObjectMap.init(allocator);
+    try result.put("content", .{ .array = content_arr });
+    if (failed > 0 or executed < total_steps) {
+        try result.put("isError", .{ .bool = true });
+    }
+    return .{ .object = result };
+}
+
 pub fn handleTool(allocator: std.mem.Allocator, name: []const u8, arguments: ?JsonValue) anyerror!JsonValue {
-    if (std.mem.eql(u8, name, "vnc_screenshot")) {
+    if (std.mem.eql(u8, name, "vnc_batch")) {
+        return toolBatch(allocator, arguments);
+    } else if (std.mem.eql(u8, name, "vnc_screenshot")) {
         return toolScreenshot(allocator, arguments);
     } else if (std.mem.eql(u8, name, "vnc_capture_burst")) {
         return toolCaptureBurst(allocator, arguments);
@@ -4601,7 +5037,7 @@ fn toolProbe(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     _ = getBool(args, "used_grid");
 
     const resolved = try resolveCoords(allocator, args, arguments, x_in, y_in);
-    if (std.mem.startsWith(u8, resolved.note, "ERROR")) return textContent(allocator, resolved.note);
+    if (std.mem.startsWith(u8, resolved.note, "ERROR")) return errorTextContent(allocator, resolved.note);
     const x = resolved.x;
     const y = resolved.y;
 
@@ -4710,7 +5146,7 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const y_in: i64 = getInt(args, "y") orelse return error.InvalidArgument;
 
     const resolved = try resolveCoords(allocator, args, arguments, x_in, y_in);
-    if (std.mem.startsWith(u8, resolved.note, "ERROR")) return textContent(allocator, resolved.note);
+    if (std.mem.startsWith(u8, resolved.note, "ERROR")) return errorTextContent(allocator, resolved.note);
     const x: u16 = resolved.x;
     const y: u16 = resolved.y;
 
@@ -5022,11 +5458,9 @@ fn toolTypeText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
     if (unknown_err) |e| return helperErr(allocator, e);
     if (rejection) |r| {
         defer allocator.free(r);
-        return textContent(allocator, try std.fmt.allocPrint(
-            allocator,
-            "Helper rejected type_text: {s}",
-            .{r},
-        ));
+        const msg = try std.fmt.allocPrint(allocator, "Helper rejected type_text: {s}", .{r});
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
     }
 
     if (!agent_typed) {
@@ -5163,11 +5597,9 @@ fn toolKeyPress(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
     if (unknown_err) |e| return helperErr(allocator, e);
     if (rejection) |r| {
         defer allocator.free(r);
-        return textContent(allocator, try std.fmt.allocPrint(
-            allocator,
-            "Helper rejected key_press: {s}",
-            .{r},
-        ));
+        const msg = try std.fmt.allocPrint(allocator, "Helper rejected key_press: {s}", .{r});
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
     }
 
     if (!agent_pressed) {
@@ -5187,7 +5619,7 @@ fn toolKeyPress(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
             }
         }
 
-        if (part_count == 0) return textContent(allocator, "No key specified");
+        if (part_count == 0) return errorTextContent(allocator, "No key specified");
 
         for (parts[0 .. part_count - 1]) |part| {
             if (keysym.modifierKeysym(part)) |ks| {
@@ -5205,7 +5637,7 @@ fn toolKeyPress(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
             main_key = keysym.modifierKeysym(main_part);
         }
 
-        const mk = main_key orelse return textContent(allocator, "Unknown key");
+        const mk = main_key orelse return errorTextContent(allocator, "Unknown key");
 
         const deadline = toolDeadlineNs(multi_step_budget_ns);
         const client = getClient(arguments) catch |err| {
@@ -5331,7 +5763,7 @@ fn toolMoveMouse(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue
     const y_in: i64 = getInt(args, "y") orelse return error.InvalidArgument;
 
     const resolved = try resolveCoords(allocator, args, arguments, x_in, y_in);
-    if (std.mem.startsWith(u8, resolved.note, "ERROR")) return textContent(allocator, resolved.note);
+    if (std.mem.startsWith(u8, resolved.note, "ERROR")) return errorTextContent(allocator, resolved.note);
     const x: u16 = resolved.x;
     const y: u16 = resolved.y;
 
@@ -5366,11 +5798,9 @@ fn toolMoveMouse(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue
         // to RFB (that would commit the same unreachable coordinates) nor
         // touch the overlay estimate.
         defer allocator.free(r);
-        return textContent(allocator, try std.fmt.allocPrint(
-            allocator,
-            "Helper rejected mouse move: {s}",
-            .{r},
-        ));
+        const msg = try std.fmt.allocPrint(allocator, "Helper rejected mouse move: {s}", .{r});
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
     } else {
         // Helper unreachable before send: fall back to a VNC pointer event,
         // whose estimate commits only after the write succeeds.
@@ -5394,8 +5824,9 @@ fn toolDrag(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const y2_in: i64 = getInt(args, "y2") orelse return error.InvalidArgument;
 
     const from = try resolveCoords(allocator, args, arguments, x1_in, y1_in);
-    if (std.mem.startsWith(u8, from.note, "ERROR")) return textContent(allocator, from.note);
+    if (std.mem.startsWith(u8, from.note, "ERROR")) return errorTextContent(allocator, from.note);
     const to = try resolveCoords(allocator, args, arguments, x2_in, y2_in);
+    if (std.mem.startsWith(u8, to.note, "ERROR")) return errorTextContent(allocator, to.note);
     const x1: u16 = from.x;
     const y1: u16 = from.y;
     const x2: u16 = to.x;
@@ -5430,11 +5861,9 @@ fn toolDrag(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         // Explicit rejection: the pointer never moved, so neither fall back
         // to RFB nor touch the overlay estimate.
         defer allocator.free(r);
-        return textContent(allocator, try std.fmt.allocPrint(
-            allocator,
-            "Helper rejected drag: {s}",
-            .{r},
-        ));
+        const msg = try std.fmt.allocPrint(allocator, "Helper rejected drag: {s}", .{r});
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
     } else {
         // Helper unreachable before send: fall back to VNC pointer events
         const deadline = toolDeadlineNs(multi_step_budget_ns);
@@ -5593,7 +6022,7 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const amount = getInt(args, "amount") orelse return error.InvalidArgument;
 
     const resolved = try resolveCoords(allocator, args, arguments, x_in, y_in);
-    if (std.mem.startsWith(u8, resolved.note, "ERROR")) return textContent(allocator, resolved.note);
+    if (std.mem.startsWith(u8, resolved.note, "ERROR")) return errorTextContent(allocator, resolved.note);
     const x: u16 = resolved.x;
     const y: u16 = resolved.y;
 
@@ -6461,11 +6890,11 @@ fn readHelperPasswordDeadline(allocator: std.mem.Allocator, ep: *const registry_
 }
 
 fn helperNotConfigured(allocator: std.mem.Allocator) !JsonValue {
-    return textContent(allocator, "Helper agent not configured for this endpoint. Set protocols.winmcp.port when a protocols object is present, or helper_port on a legacy endpoint, and run winmcp.exe on the target machine.");
+    return errorTextContent(allocator, "Helper agent not configured for this endpoint. Set protocols.winmcp.port when a protocols object is present, or helper_port on a legacy endpoint, and run winmcp.exe on the target machine.");
 }
 
 fn helperNotAvailable(allocator: std.mem.Allocator) !JsonValue {
-    return textContent(allocator, "Helper agent not available. Ensure winmcp.exe is running on the target machine.");
+    return errorTextContent(allocator, "Helper agent not available. Ensure winmcp.exe is running on the target machine.");
 }
 
 /// True when a helper-call failure happened before the request was written
@@ -6556,6 +6985,24 @@ fn errorTextContent(allocator: std.mem.Allocator, text: []const u8) !JsonValue {
     return JsonValue{ .object = result };
 }
 
+/// Wrap a raw helper JSON response as tool content. A structured
+/// status:"error" reply sets isError so callers (including vnc_batch) can
+/// classify failures without guessing from arbitrary success text.
+fn helperResponseContent(allocator: std.mem.Allocator, response: []const u8) !JsonValue {
+    if (std.json.parseFromSlice(std.json.Value, allocator, response, .{ .ignore_unknown_fields = true })) |parsed_const| {
+        var parsed = parsed_const;
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            if (parsed.value.object.get("status")) |status| {
+                if (status == .string and std.mem.eql(u8, status.string, "error")) {
+                    return errorTextContent(allocator, response);
+                }
+            }
+        }
+    } else |_| {}
+    return textContent(allocator, response);
+}
+
 /// Map a helper-call failure to a user-facing result. An ambiguous failure
 /// (the request was delivered, the reply was lost) gets its own message:
 /// the command may have run, so a blind retry would run it twice.
@@ -6642,7 +7089,7 @@ fn toolCursorPosition(allocator: std.mem.Allocator, arguments: ?JsonValue) !Json
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolWindowList(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -6650,7 +7097,7 @@ fn toolWindowList(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, injectScreenDims(allocator, arguments, response));
+    return helperResponseContent(allocator, injectScreenDims(allocator, arguments, response));
 }
 
 fn toolActiveWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -6658,7 +7105,7 @@ fn toolActiveWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, injectScreenDims(allocator, arguments, response));
+    return helperResponseContent(allocator, injectScreenDims(allocator, arguments, response));
 }
 
 /// Inject screen dimensions into a helper JSON response's "data" object.
@@ -6705,7 +7152,7 @@ fn toolSetActiveWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !Jso
         part_count += 1;
     }
 
-    if (part_count == 0) return textContent(allocator, "Provide at least one of: title, class, pid");
+    if (part_count == 0) return errorTextContent(allocator, "Provide at least one of: title, class, pid");
 
     // Join parts with commas
     var extra = try allocator.alloc(u8, 0);
@@ -6723,10 +7170,10 @@ fn toolSetActiveWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !Jso
 
     const response = callHelper(allocator, arguments, "set_active_window", extra) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        if (err == error.ReadTimeout) return textContent(allocator, "No window found for the given criteria (helper timed out). The process may not have a visible top-level window.");
+        if (err == error.ReadTimeout) return errorTextContent(allocator, "No window found for the given criteria (helper timed out). The process may not have a visible top-level window.");
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolManageWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -6774,7 +7221,7 @@ fn toolManageWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolHelperClipboardGet(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -6782,7 +7229,7 @@ fn toolHelperClipboardGet(allocator: std.mem.Allocator, arguments: ?JsonValue) !
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolHelperClipboardSet(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -6799,7 +7246,7 @@ fn toolHelperClipboardSet(allocator: std.mem.Allocator, arguments: ?JsonValue) !
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolRunCommand(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -6833,11 +7280,11 @@ fn toolRunCommand(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
         if (err == error.ReadTimeout) {
             const msg = std.fmt.allocPrint(allocator, "Command timed out after {d}ms. The command may still be running on the remote machine.", .{timeout_ms}) catch
                 return helperNotAvailable(allocator);
-            return textContent(allocator, msg);
+            return errorTextContent(allocator, msg);
         }
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 /// vnc_shell — script execution on the target. shell="powershell" (default)
@@ -6858,7 +7305,7 @@ fn toolShell(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const shell = getString(args, "shell") orelse "powershell";
     const is_powershell = std.mem.eql(u8, shell, "powershell");
     if (!is_powershell and !std.mem.eql(u8, shell, "cmd")) {
-        return textContent(allocator, "Invalid shell — use \"powershell\" (persistent session) or \"cmd\" (stateless run_command)");
+        return errorTextContent(allocator, "Invalid shell: use \"powershell\" (persistent session) or \"cmd\" (stateless run_command)");
     }
 
     const timeout_ms: u32 = if (getInt(args, "timeout_ms")) |t|
@@ -6893,11 +7340,11 @@ fn toolShell(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         if (err == error.ReadTimeout) {
             const msg = std.fmt.allocPrint(allocator, "Shell call timed out after {d}ms at the transport level. The agent may be stuck on the script.", .{timeout_ms}) catch
                 return helperNotAvailable(allocator);
-            return textContent(allocator, msg);
+            return errorTextContent(allocator, msg);
         }
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 /// vnc_shell_state — report every persistent PowerShell session the agent
@@ -6907,10 +7354,10 @@ fn toolShell(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
 fn toolShellState(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const response = callHelperWithTimeout(allocator, arguments, "powershell_state", "{}", 15) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
-        if (err == error.ReadTimeout) return textContent(allocator, "powershell_state timed out — agent not responding.");
+        if (err == error.ReadTimeout) return errorTextContent(allocator, "powershell_state timed out: agent not responding.");
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 /// vnc_browser_eval — evaluate JavaScript in the target's browser via the
@@ -6924,7 +7371,7 @@ fn toolBrowserEval(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
 
     const context = getString(args, "context") orelse "content";
     if (!std.mem.eql(u8, context, "content") and !std.mem.eql(u8, context, "chrome")) {
-        return textContent(allocator, "Invalid context — use \"content\" (current tab) or \"chrome\" (browser-privileged)");
+        return errorTextContent(allocator, "Invalid context: use \"content\" (current tab) or \"chrome\" (browser-privileged)");
     }
 
     const timeout_ms: u32 = if (getInt(args, "timeout_ms")) |t|
@@ -6943,7 +7390,7 @@ fn toolBrowserEval(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 /// Clamped browser op timeout (ms), shared by all Marionette browser actions.
@@ -6959,12 +7406,12 @@ fn browserTimeoutMs(args: std.json.ObjectMap) u32 {
 fn toolBrowserAction(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
     const action = getString(args, "action") orelse
-        return textContent(allocator, "ERROR: 'action' is required: navigate | click | type | reset");
+        return errorTextContent(allocator, "ERROR: 'action' is required: navigate | click | type | reset");
     if (std.mem.eql(u8, action, "navigate")) return toolBrowserNavigate(allocator, arguments);
     if (std.mem.eql(u8, action, "click")) return toolBrowserElemOp(allocator, arguments, "browser_click");
     if (std.mem.eql(u8, action, "type")) return toolBrowserType(allocator, arguments);
     if (std.mem.eql(u8, action, "reset")) return toolBrowserSimple(allocator, arguments, "browser_reset");
-    return textContent(allocator, "ERROR: unknown action (use navigate | click | type | reset)");
+    return errorTextContent(allocator, "ERROR: unknown action (use navigate | click | type | reset)");
 }
 
 /// Navigate the browser's current tab to a URL. Shared long-lived
@@ -6986,7 +7433,7 @@ fn toolBrowserNavigate(allocator: std.mem.Allocator, arguments: ?JsonValue) !Jso
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 /// Find element(s) in the current page. Returns element handles that
@@ -6999,7 +7446,7 @@ fn toolBrowserFind(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
     if (!std.mem.eql(u8, using, "css") and !std.mem.eql(u8, using, "xpath") and
         !std.mem.eql(u8, using, "id") and !std.mem.eql(u8, using, "tag"))
     {
-        return textContent(allocator, "Invalid using — use \"css\", \"xpath\", \"id\" or \"tag\"");
+        return errorTextContent(allocator, "Invalid using: use \"css\", \"xpath\", \"id\" or \"tag\"");
     }
     const value = getString(args, "value") orelse return error.InvalidArgument;
     const all: u1 = if (getBool(args, "all")) 1 else 0;
@@ -7016,7 +7463,7 @@ fn toolBrowserFind(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 /// Click an element or read its text (agent browser_click / browser_text).
@@ -7036,7 +7483,7 @@ fn toolBrowserElemOp(allocator: std.mem.Allocator, arguments: ?JsonValue, comman
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 /// Type text into an element (focuses first). For special keys use
@@ -7060,7 +7507,7 @@ fn toolBrowserType(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 /// Screenshot the browser viewport (no element) or one element. Returns
@@ -7087,18 +7534,18 @@ fn toolBrowserScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !J
     };
 
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{ .ignore_unknown_fields = true }) catch {
-        return textContent(allocator, response);
+        return errorTextContent(allocator, response);
     };
     defer parsed.deinit();
 
-    const root = if (parsed.value == .object) parsed.value.object else return textContent(allocator, response);
+    const root = if (parsed.value == .object) parsed.value.object else return errorTextContent(allocator, response);
     const status = if (root.get("status")) |s| (if (s == .string) s.string else null) else null;
-    if (status == null or !std.mem.eql(u8, status.?, "ok")) return textContent(allocator, response);
+    if (status == null or !std.mem.eql(u8, status.?, "ok")) return errorTextContent(allocator, response);
 
     const data = if (root.get("data")) |d| (if (d == .object) d.object else null) else null;
-    if (data == null) return textContent(allocator, response);
+    if (data == null) return errorTextContent(allocator, response);
     const b64_ref = if (data.?.get("png_b64")) |c| (if (c == .string) c.string else null) else null;
-    if (b64_ref == null) return textContent(allocator, response);
+    if (b64_ref == null) return errorTextContent(allocator, response);
 
     // Copy out of the parse arena (freed by deferred parsed.deinit)
     const b64 = try allocator.dupe(u8, b64_ref.?);
@@ -7136,7 +7583,7 @@ fn toolBrowserSimple(allocator: std.mem.Allocator, arguments: ?JsonValue, comman
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 // --- Devtools protocol tools (agent rdp_* commands, WinMCP >= 0.9.0) ---
@@ -7240,12 +7687,13 @@ pub fn devtoolsTimeoutSecs(name: []const u8, arguments: ?JsonValue) ?u32 {
 /// planned MCP arguments unchanged.
 fn toolDevtools(allocator: std.mem.Allocator, name: []const u8, arguments: ?JsonValue) !JsonValue {
     const plan = rdpPlan(name, arguments) catch
-        return textContent(allocator, "Invalid action: use state, tabs, select_tab, navigate, back, forward, reload, clear, disconnect or enable_profile");
+        return errorTextContent(allocator, "Invalid action: use state, tabs, select_tab, navigate, back, forward, reload, clear, disconnect or enable_profile");
     const args: ?std.json.ObjectMap = if (arguments) |a| (if (a == .object) a.object else null) else null;
     if (plan.required) |r| {
         if (args == null or args.?.get(r) == null) {
             const msg = try std.fmt.allocPrint(allocator, "{s}: missing required argument '{s}'", .{ plan.command, r });
-            return textContent(allocator, msg);
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
         }
     }
 
@@ -7273,14 +7721,15 @@ fn toolDevtools(allocator: std.mem.Allocator, name: []const u8, arguments: ?Json
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         if (err == error.ReadTimeout) {
             const msg = std.fmt.allocPrint(allocator, "{s}: no answer from the agent within {d}s.", .{ plan.command, socket_timeout_secs }) catch return helperNotAvailable(allocator);
-            return textContent(allocator, msg);
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
         }
         if (err == error.ResponseTooLarge) {
-            return textContent(allocator, "Agent response exceeded 32 MB and was discarded; lower limit, body_max or html_max.");
+            return errorTextContent(allocator, "Agent response exceeded 32 MB and was discarded; lower limit, body_max or html_max.");
         }
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolScreenInfo(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -7288,7 +7737,7 @@ fn toolScreenInfo(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolUploadFile(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -7299,13 +7748,15 @@ fn toolUploadFile(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
     // Read local file
     const file = std.fs.openFileAbsolute(local_path, .{}) catch |err| {
         const msg = try std.fmt.allocPrint(allocator, "Failed to open local file: {s}: {}", .{ local_path, err });
-        return textContent(allocator, msg);
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
     };
     defer file.close();
 
     const file_data = file.readToEndAlloc(allocator, 10 * 1024 * 1024) catch |err| {
         const msg = try std.fmt.allocPrint(allocator, "Failed to read local file: {}", .{err});
-        return textContent(allocator, msg);
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
     };
     defer allocator.free(file_data);
 
@@ -7348,7 +7799,8 @@ fn toolUploadFile(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
                             };
                             if (reported >= 0 and reported != @as(i64, @intCast(file_data.len))) {
                                 const msg = try std.fmt.allocPrint(allocator, "ERROR: upload verification FAILED — agent wrote {d} bytes but the local file is {d} bytes. The remote file is corrupt. Response: {s}", .{ reported, file_data.len, response });
-                                return textContent(allocator, msg);
+                                defer allocator.free(msg);
+                                return errorTextContent(allocator, msg);
                             }
                         }
                     }
@@ -7358,9 +7810,10 @@ fn toolUploadFile(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
     } else |_| {
         // Unparseable response from the agent — surface it, don't claim success.
         const msg = try std.fmt.allocPrint(allocator, "ERROR: agent returned an unparseable upload response (possible truncation). Response: {s}", .{response});
-        return textContent(allocator, msg);
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
     }
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolDownloadFile(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -7384,33 +7837,33 @@ fn toolDownloadFile(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{
         .ignore_unknown_fields = true,
     }) catch {
-        return textContent(allocator, response);
+        return errorTextContent(allocator, response);
     };
     defer parsed.deinit();
 
-    const root = if (parsed.value == .object) parsed.value.object else return textContent(allocator, response);
+    const root = if (parsed.value == .object) parsed.value.object else return errorTextContent(allocator, response);
     const status = if (root.get("status")) |s| (if (s == .string) s.string else null) else null;
     if (status == null or !std.mem.eql(u8, status.?, "ok")) {
-        return textContent(allocator, response);
+        return errorTextContent(allocator, response);
     }
 
     const data = if (root.get("data")) |d| (if (d == .object) d.object else null) else null;
-    if (data == null) return textContent(allocator, response);
+    if (data == null) return errorTextContent(allocator, response);
 
     const content_b64 = if (data.?.get("content")) |c| (if (c == .string) c.string else null) else null;
-    if (content_b64 == null) return textContent(allocator, response);
+    if (content_b64 == null) return errorTextContent(allocator, response);
 
     // Decode base64
     const b64_decoder = std.base64.standard;
     const b64 = content_b64.?;
     const decoded_upper = b64_decoder.Decoder.calcSizeUpperBound(b64.len) catch {
-        return textContent(allocator, "Invalid base64 content from helper");
+        return errorTextContent(allocator, "Invalid base64 content from helper");
     };
     const decoded_buf = try allocator.alloc(u8, decoded_upper);
     defer allocator.free(decoded_buf);
 
     b64_decoder.Decoder.decode(decoded_buf, b64) catch {
-        return textContent(allocator, "Failed to decode base64 content from helper");
+        return errorTextContent(allocator, "Failed to decode base64 content from helper");
     };
 
     // Calculate exact decoded size from base64 padding (upper bound may be 1-2 bytes too large)
@@ -7421,12 +7874,14 @@ fn toolDownloadFile(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
     // Write to local file
     const out_file = std.fs.createFileAbsolute(local_path, .{}) catch |err| {
         const msg = try std.fmt.allocPrint(allocator, "Failed to create local file {s}: {}", .{ local_path, err });
-        return textContent(allocator, msg);
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
     };
     defer out_file.close();
     out_file.writeAll(decoded_buf[0..exact_len]) catch |err| {
         const msg = try std.fmt.allocPrint(allocator, "Failed to write local file: {}", .{err});
-        return textContent(allocator, msg);
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
     };
 
     const msg = try std.fmt.allocPrint(allocator, "Downloaded {d} bytes from {s} to {s}", .{ exact_len, remote_path, local_path });
@@ -7434,8 +7889,8 @@ fn toolDownloadFile(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
 }
 
 fn toolListEndpoints(allocator: std.mem.Allocator) !JsonValue {
-    const reg = global_registry orelse return textContent(allocator, "No registry configured");
-    const pool = connections orelse return textContent(allocator, "No connection pool");
+    const reg = global_registry orelse return errorTextContent(allocator, "No registry configured");
+    const pool = connections orelse return errorTextContent(allocator, "No connection pool");
 
     // Build result string using allocPrint
     var text: []u8 = try allocator.dupe(u8, "Endpoints:\n");
@@ -7543,7 +7998,7 @@ fn toolOcrRegion(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolUiTree(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -7569,7 +8024,7 @@ fn toolUiTree(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn buildUiaExtra(allocator: std.mem.Allocator, args: std.json.ObjectMap) !?[]u8 {
@@ -7643,7 +8098,7 @@ fn toolUiElementText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonV
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolUiClickElement(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -7661,7 +8116,7 @@ fn toolUiClickElement(allocator: std.mem.Allocator, arguments: ?JsonValue) !Json
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolRegistryRead(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -7685,7 +8140,7 @@ fn toolRegistryRead(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolRegistryWrite(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -7737,7 +8192,7 @@ fn toolRegistryWrite(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonV
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolRegistryList(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -7754,7 +8209,7 @@ fn toolRegistryList(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolListProcesses(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -7762,7 +8217,7 @@ fn toolListProcesses(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonV
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolKillProcess(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -7785,7 +8240,7 @@ fn toolKillProcess(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
         try parts.appendSlice(allocator, chunk);
     }
 
-    if (parts.items.len == 0) return textContent(allocator, "Provide 'pid' or 'name' to kill");
+    if (parts.items.len == 0) return errorTextContent(allocator, "Provide 'pid' or 'name' to kill");
 
     const extra = try allocator.dupe(u8, parts.items);
     defer allocator.free(extra);
@@ -7794,7 +8249,7 @@ fn toolKillProcess(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVal
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolListServices(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -7802,7 +8257,7 @@ fn toolListServices(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 fn toolServiceControl(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
@@ -7822,7 +8277,7 @@ fn toolServiceControl(allocator: std.mem.Allocator, arguments: ?JsonValue) !Json
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
-    return textContent(allocator, response);
+    return helperResponseContent(allocator, response);
 }
 
 // ===================================================================
@@ -18574,4 +19029,457 @@ test "agent burst falls back when stream start is rejected" {
     try std.testing.expectEqual(@as(u32, 0), agent.stream_get_requests.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), agent.stream_stop_requests.load(.acquire));
     try std.testing.expect(agent.findRequest("\"command\":\"capture_raw\"") != null);
+}
+
+fn expectBatchError(res: JsonValue) !void {
+    try std.testing.expect(res == .object);
+    const is_error = res.object.get("isError") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(is_error == .bool and is_error.bool);
+    try std.testing.expect(std.mem.startsWith(u8, resultText(res), "ERROR:"));
+}
+
+fn parseBatchSummary(allocator: std.mem.Allocator, res: JsonValue) !JsonValue {
+    return std.json.parseFromSliceLeaky(JsonValue, allocator, resultText(res), .{});
+}
+
+test "vnc_batch validates step schema, bounds and forbidden tools" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const invalid_cases = [_][]const u8{
+        "{}",
+        "{\"steps\":[]}",
+        "{\"steps\":\"x\"}",
+        "{\"steps\":[1]}",
+        "{\"steps\":[{\"wait_ms\":500,\"tool\":\"click\"}]}",
+        "{\"steps\":[{\"wait_ms\":-1}]}",
+        "{\"steps\":[{\"wait_ms\":10001}]}",
+        "{\"steps\":[{\"wait_ms\":1.5}]}",
+        "{\"steps\":[{\"tool\":\"click\",\"action\":\"type_text\"}]}",
+        "{\"steps\":[{\"action\":\"wait\"}]}",
+        "{\"steps\":[{\"tool\":\"vnc_batch\"}]}",
+        "{\"steps\":[{\"tool\":\"batch\"}]}",
+        "{\"steps\":[{\"tool\":\"vnc_calibrate\"}]}",
+        "{\"steps\":[{\"action\":\"calibrate\"}]}",
+        "{\"steps\":[{\"tool\":\"nope\"}]}",
+        "{\"steps\":[{\"tool\":\"click\",\"arguments\":[]}]}",
+        "{\"steps\":[{\"tool\":\"click\",\"bogus\":1}]}",
+        "{\"stop_on_error\":\"yes\",\"steps\":[{\"wait_ms\":0}]}",
+        "{\"endpoint\":1,\"steps\":[{\"wait_ms\":0}]}",
+        "{\"extra\":1,\"steps\":[{\"wait_ms\":0}]}",
+    };
+    for (invalid_cases) |body| {
+        const res = try handleTool(a, "vnc_batch", try testArgs(a, body));
+        try expectBatchError(res);
+    }
+
+    var too_many = std.ArrayList(u8){};
+    try too_many.appendSlice(a, "{\"steps\":[");
+    for (0..batch_max_steps + 1) |i| {
+        if (i > 0) try too_many.append(a, ',');
+        try too_many.appendSlice(a, "{\"wait_ms\":0}");
+    }
+    try too_many.appendSlice(a, "]}");
+    try expectBatchError(try handleTool(a, "vnc_batch", try testArgs(a, too_many.items)));
+
+    var max_steps = std.ArrayList(u8){};
+    try max_steps.appendSlice(a, "{\"steps\":[");
+    for (0..batch_max_steps) |i| {
+        if (i > 0) try max_steps.append(a, ',');
+        try max_steps.appendSlice(a, "{\"wait_ms\":0}");
+    }
+    try max_steps.appendSlice(a, "]}");
+    const max_res = try handleTool(a, "vnc_batch", try testArgs(a, max_steps.items));
+    try std.testing.expect(max_res.object.get("isError") == null);
+    const max_summary = try parseBatchSummary(a, max_res);
+    try std.testing.expectEqual(@as(i64, batch_max_steps), max_summary.object.get("executed").?.integer);
+    try std.testing.expectEqual(@as(i64, batch_max_steps), max_summary.object.get("succeeded").?.integer);
+
+    const wait_only = try handleTool(a, "vnc_batch", try testArgs(a, "{\"steps\":[{\"wait_ms\":0},{\"wait_ms\":1}]}"));
+    try std.testing.expect(wait_only.object.get("isError") == null);
+    const summary = try parseBatchSummary(a, wait_only);
+    try std.testing.expectEqual(@as(i64, 2), summary.object.get("executed").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), summary.object.get("succeeded").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), summary.object.get("failed").?.integer);
+    try std.testing.expect(!summary.object.get("stopped_early").?.bool);
+    const steps = summary.object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), steps.len);
+    try std.testing.expectEqualStrings("waited 0 ms", steps[0].object.get("summary").?.string);
+    try std.testing.expectEqualStrings("waited 1 ms", steps[1].object.get("summary").?.string);
+
+    var trunc_buf: [514]u8 = undefined;
+    @memset(trunc_buf[0..510], 'a');
+    trunc_buf[510] = 0xC3;
+    trunc_buf[511] = 0xA9;
+    trunc_buf[512] = 'b';
+    var summary_buf = std.ArrayList(u8){};
+    const truncated = try batchAppendSummaryText(a, &summary_buf, trunc_buf[0..513], batch_max_summary_bytes);
+    try std.testing.expect(truncated);
+    try std.testing.expectEqual(@as(usize, batch_max_summary_bytes), summary_buf.items.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(summary_buf.items));
+
+    var cancel = CallCancel{};
+    cancel.cancelled.store(true, .release);
+    beginCallTracking(&cancel);
+    defer beginCallTracking(null);
+    const cancelled = try handleTool(a, "vnc_batch", try testArgs(a, "{\"steps\":[{\"wait_ms\":1}]}"));
+    try std.testing.expect(cancelled.object.get("isError").?.bool);
+    const cancelled_summary = try parseBatchSummary(a, cancelled);
+    try std.testing.expectEqual(@as(i64, 0), cancelled_summary.object.get("executed").?.integer);
+    try std.testing.expect(cancelled_summary.object.get("stopped_early").?.bool);
+    try std.testing.expectEqualStrings("cancelled", cancelled_summary.object.get("stop_reason").?.string);
+    try std.testing.expectEqual(@as(usize, 0), cancelled_summary.object.get("steps").?.array.items.len);
+}
+
+test "vnc_batch stops before steps when the deadline expired" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cancel = CallCancel{};
+    cancel.deadline_ns = nowNs() - 1;
+    beginCallTracking(&cancel);
+    defer beginCallTracking(null);
+    const res = try handleTool(a, "vnc_batch", try testArgs(a, "{\"stop_on_error\":false,\"steps\":[{\"wait_ms\":0},{\"wait_ms\":0}]}"));
+    try std.testing.expect(res.object.get("isError").?.bool);
+    const summary = try parseBatchSummary(a, res);
+    try std.testing.expectEqual(@as(i64, 0), summary.object.get("executed").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), summary.object.get("failed").?.integer);
+    try std.testing.expect(summary.object.get("stopped_early").?.bool);
+    try std.testing.expectEqualStrings("deadline_exceeded", summary.object.get("stop_reason").?.string);
+    try std.testing.expectEqual(@as(usize, 0), summary.object.get("steps").?.array.items.len);
+}
+
+test "vnc_batch wait is interruptible by cancellation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cancel = CallCancel{};
+    beginCallTracking(&cancel);
+    defer beginCallTracking(null);
+    const Canceller = struct {
+        fn run(c: *CallCancel) void {
+            std.Thread.sleep(20 * std.time.ns_per_ms);
+            c.cancelled.store(true, .release);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Canceller.run, .{&cancel});
+    defer thread.join();
+    const res = try handleTool(a, "vnc_batch", try testArgs(a, "{\"stop_on_error\":false,\"steps\":[{\"wait_ms\":5000},{\"wait_ms\":0}]}"));
+    try std.testing.expect(res.object.get("isError").?.bool);
+    const summary = try parseBatchSummary(a, res);
+    try std.testing.expectEqual(@as(i64, 1), summary.object.get("executed").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), summary.object.get("failed").?.integer);
+    try std.testing.expect(summary.object.get("stopped_early").?.bool);
+    try std.testing.expectEqualStrings("cancelled", summary.object.get("stop_reason").?.string);
+    const steps = summary.object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), steps.len);
+    try std.testing.expectEqualStrings("error", steps[0].object.get("status").?.string);
+}
+
+test "vnc_batch wait is interrupted by the shared deadline" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cancel = CallCancel{};
+    cancel.deadline_ns = nowNs() + 100 * std.time.ns_per_ms;
+    beginCallTracking(&cancel);
+    defer beginCallTracking(null);
+    const res = try handleTool(a, "vnc_batch", try testArgs(a, "{\"stop_on_error\":false,\"steps\":[{\"wait_ms\":5000},{\"wait_ms\":0}]}"));
+    try std.testing.expect(res.object.get("isError").?.bool);
+    const summary = try parseBatchSummary(a, res);
+    try std.testing.expectEqual(@as(i64, 1), summary.object.get("executed").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), summary.object.get("failed").?.integer);
+    try std.testing.expect(summary.object.get("stopped_early").?.bool);
+    try std.testing.expectEqualStrings("deadline_exceeded", summary.object.get("stop_reason").?.string);
+    const steps = summary.object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), steps.len);
+    try std.testing.expect(std.mem.indexOf(u8, steps[0].object.get("summary").?.string, "interrupted") != null);
+}
+
+test "vnc_batch runs click/wait/type/key/screenshot workflow and bounds images" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const jpeg = try makeTestJpeg(allocator, 100, 50);
+    defer allocator.free(jpeg.response);
+    const large_b64 = try allocator.alloc(u8, 2000);
+    defer allocator.free(large_b64);
+    @memset(large_b64, 'A');
+    const browser_resp = try std.fmt.allocPrint(
+        allocator,
+        "{{\"status\":\"ok\",\"data\":{{\"png_b64\":\"{s}\",\"element\":false,\"session_established\":false,\"elapsed_ms\":1}}}}\n",
+        .{large_b64},
+    );
+    defer allocator.free(browser_resp);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .screenshot_resp = jpeg.response,
+        .browser_screenshot_resp = browser_resp,
+    };
+    defer agent.close();
+    try agent.start();
+
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"unused\",\"host\":\"127.0.0.1\",\"port\":1,\"default\":true}},{{\"id\":\"agent\",\"host\":\"127.0.0.1\",\"protocols\":{{\"winmcp\":{{\"port\":{d}}}}}}}]}}",
+        .{agent.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Validation finishes before the first action: a malformed later step
+    // must not perform the earlier click.
+    const malformed = try testArgs(
+        a,
+        "{\"endpoint\":\"agent\",\"steps\":[" ++
+            "{\"tool\":\"click\",\"arguments\":{\"x\":10,\"y\":20}}," ++
+            "{\"tool\":\"vnc_batch\"}" ++
+            "]}",
+    );
+    try expectBatchError(try handleTool(a, "vnc_batch", malformed));
+    try std.testing.expectEqual(@as(u32, 0), agent.mouse_click_calls.load(.acquire));
+
+    const workflow = try testArgs(
+        a,
+        "{\"endpoint\":\"agent\",\"steps\":[" ++
+            "{\"tool\":\"click\",\"arguments\":{\"x\":10,\"y\":20}}," ++
+            "{\"wait_ms\":5}," ++
+            "{\"action\":\"type_text\",\"arguments\":{\"text\":\"hello\"}}," ++
+            "{\"tool\":\"vnc_key_press\",\"arguments\":{\"keys\":\"Return\"}}," ++
+            "{\"tool\":\"screenshot\",\"arguments\":{\"quality\":85}}" ++
+            "]}",
+    );
+    const res = try handleTool(a, "vnc_batch", workflow);
+    try std.testing.expect(res.object.get("isError") == null);
+    const content = res.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 3), content.items.len);
+    try std.testing.expectEqualStrings("text", content.items[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("image", content.items[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("image", content.items[2].object.get("type").?.string);
+    try expectJpegBase64(content.items[1].object.get("data").?.string, jpeg.b64_len);
+    try expectJpegBase64(content.items[2].object.get("data").?.string, jpeg.b64_len);
+
+    const summary = try parseBatchSummary(a, res);
+    try std.testing.expectEqual(@as(i64, 5), summary.object.get("steps_total").?.integer);
+    try std.testing.expectEqual(@as(i64, 5), summary.object.get("executed").?.integer);
+    try std.testing.expectEqual(@as(i64, 5), summary.object.get("succeeded").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), summary.object.get("failed").?.integer);
+    try std.testing.expect(!summary.object.get("stopped_early").?.bool);
+    try std.testing.expectEqual(@as(i64, 2), summary.object.get("images_included").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), summary.object.get("images_omitted").?.integer);
+    const steps = summary.object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 5), steps.len);
+    try std.testing.expectEqualStrings("vnc_click", steps[0].object.get("tool").?.string);
+    try std.testing.expectEqualStrings("ok", steps[0].object.get("status").?.string);
+    try std.testing.expectEqual(@as(i64, 1), steps[0].object.get("images_included").?.integer);
+    try std.testing.expectEqual(@as(i64, 5), steps[1].object.get("wait_ms").?.integer);
+    try std.testing.expectEqualStrings("waited 5 ms", steps[1].object.get("summary").?.string);
+    try std.testing.expectEqualStrings("vnc_type_text", steps[2].object.get("tool").?.string);
+    try std.testing.expectEqualStrings("vnc_key_press", steps[3].object.get("tool").?.string);
+    try std.testing.expectEqualStrings("vnc_screenshot", steps[4].object.get("tool").?.string);
+    try std.testing.expectEqual(@as(i64, 1), steps[4].object.get("images_included").?.integer);
+
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_click_calls.load(.acquire));
+    try std.testing.expect(agent.findRequest("\"command\":\"type_text\"") != null);
+    try std.testing.expect(agent.findRequest("\"command\":\"key_press\"") != null);
+    try std.testing.expect(agent.screenshot_calls.load(.acquire) >= 2);
+
+    const image_batch = try testArgs(
+        a,
+        "{\"endpoint\":\"agent\",\"steps\":[" ++
+            "{\"tool\":\"screenshot\"},{\"tool\":\"screenshot\"},{\"tool\":\"screenshot\"}," ++
+            "{\"tool\":\"screenshot\"},{\"tool\":\"screenshot\"}]}",
+    );
+    const capped = try handleTool(a, "vnc_batch", image_batch);
+    const capped_content = capped.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 5), capped_content.items.len);
+    const capped_summary = try parseBatchSummary(a, capped);
+    try std.testing.expectEqual(@as(i64, 4), capped_summary.object.get("images_included").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), capped_summary.object.get("images_omitted").?.integer);
+    const capped_steps = capped_summary.object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(i64, 1), capped_steps[0].object.get("images_included").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), capped_steps[4].object.get("images_included").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), capped_steps[4].object.get("images_omitted").?.integer);
+
+    // Step-level endpoint overrides the batch default (unused).
+    const override_batch = try testArgs(
+        a,
+        "{\"endpoint\":\"unused\",\"steps\":[{\"tool\":\"click\",\"arguments\":{\"endpoint\":\"agent\",\"x\":10,\"y\":20}}]}",
+    );
+    const override_res = try handleTool(a, "vnc_batch", override_batch);
+    try std.testing.expect(override_res.object.get("isError") == null);
+    const override_summary = try parseBatchSummary(a, override_res);
+    try std.testing.expectEqual(@as(i64, 1), override_summary.object.get("succeeded").?.integer);
+    try std.testing.expectEqual(@as(u32, 2), agent.mouse_click_calls.load(.acquire));
+
+    // Byte cap: an oversized image is omitted and a later small image is
+    // still included within the remaining budget.
+    test_batch_max_image_b64_bytes = 1024;
+    defer test_batch_max_image_b64_bytes = null;
+    const byte_cap = try handleTool(
+        a,
+        "vnc_batch",
+        try testArgs(a, "{\"endpoint\":\"agent\",\"steps\":[{\"tool\":\"browser_screenshot\"},{\"tool\":\"screenshot\"}]}"),
+    );
+    const byte_cap_content = byte_cap.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 2), byte_cap_content.items.len);
+    try expectJpegBase64(byte_cap_content.items[1].object.get("data").?.string, jpeg.b64_len);
+    const byte_cap_summary = try parseBatchSummary(a, byte_cap);
+    try std.testing.expectEqual(@as(i64, 1), byte_cap_summary.object.get("images_included").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), byte_cap_summary.object.get("images_omitted").?.integer);
+    const byte_cap_steps = byte_cap_summary.object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(i64, 1), byte_cap_steps[0].object.get("images_omitted").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), byte_cap_steps[1].object.get("images_included").?.integer);
+}
+
+test "vnc_batch stops on error by default and continues when requested" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const jpeg = try makeTestJpeg(allocator, 100, 50);
+    defer allocator.free(jpeg.response);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .screenshot_resp = jpeg.response,
+    };
+    agent.window_list_resp = "{\"status\":\"error\",\"message\":\"window list failed\"}\n";
+    agent.clipboard_responses[0] = "{\"status\":\"ok\",\"data\":{\"text\":\"ERROR: clipboard begins with error-like prefix\"}}\n";
+    defer agent.close();
+    try agent.start();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const stop_batch = try testArgs(
+        a,
+        "{\"steps\":[" ++
+            "{\"tool\":\"click\",\"arguments\":{\"x\":1,\"y\":2}}," ++
+            "{\"tool\":\"vnc_clipboard_set\",\"arguments\":{}}," ++
+            "{\"tool\":\"click\",\"arguments\":{\"x\":3,\"y\":4}}" ++
+            "]}",
+    );
+    const stopped = try handleTool(a, "vnc_batch", stop_batch);
+    try std.testing.expect(stopped.object.get("isError").?.bool);
+    const stopped_summary = try parseBatchSummary(a, stopped);
+    try std.testing.expectEqual(@as(i64, 2), stopped_summary.object.get("executed").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), stopped_summary.object.get("succeeded").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), stopped_summary.object.get("failed").?.integer);
+    try std.testing.expect(stopped_summary.object.get("stopped_early").?.bool);
+    try std.testing.expectEqualStrings("error", stopped_summary.object.get("stop_reason").?.string);
+    const stopped_steps = stopped_summary.object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), stopped_steps.len);
+    try std.testing.expectEqualStrings("error", stopped_steps[1].object.get("status").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, stopped_steps[1].object.get("summary").?.string, "ERROR: tool failed: InvalidArgument") != null);
+    try std.testing.expectEqual(@as(u32, 1), agent.mouse_click_calls.load(.acquire));
+
+    const continue_batch = try testArgs(
+        a,
+        "{\"stop_on_error\":false,\"steps\":[" ++
+            "{\"tool\":\"click\",\"arguments\":{\"x\":1,\"y\":2}}," ++
+            "{\"tool\":\"vnc_clipboard_set\",\"arguments\":{}}," ++
+            "{\"tool\":\"click\",\"arguments\":{\"x\":3,\"y\":4}}" ++
+            "]}",
+    );
+    const continued = try handleTool(a, "vnc_batch", continue_batch);
+    try std.testing.expect(continued.object.get("isError").?.bool);
+    const continued_summary = try parseBatchSummary(a, continued);
+    try std.testing.expectEqual(@as(i64, 3), continued_summary.object.get("executed").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), continued_summary.object.get("succeeded").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), continued_summary.object.get("failed").?.integer);
+    try std.testing.expect(!continued_summary.object.get("stopped_early").?.bool);
+    try std.testing.expect(continued_summary.object.get("stop_reason") == null);
+    const continued_steps = continued_summary.object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), continued_steps.len);
+    try std.testing.expectEqualStrings("ok", continued_steps[0].object.get("status").?.string);
+    try std.testing.expectEqualStrings("error", continued_steps[1].object.get("status").?.string);
+    try std.testing.expectEqualStrings("ok", continued_steps[2].object.get("status").?.string);
+    try std.testing.expectEqual(@as(u32, 3), agent.mouse_click_calls.load(.acquire));
+
+    // Structured helper error JSON is an error even with stop_on_error false;
+    // successful clipboard text beginning with ERROR: remains a success.
+    const structured = try handleTool(
+        a,
+        "vnc_batch",
+        try testArgs(a, "{\"stop_on_error\":false,\"steps\":[{\"tool\":\"window_list\"},{\"tool\":\"clipboard_get\"}]}"),
+    );
+    try std.testing.expect(structured.object.get("isError").?.bool);
+    const structured_summary = try parseBatchSummary(a, structured);
+    try std.testing.expectEqual(@as(i64, 2), structured_summary.object.get("executed").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), structured_summary.object.get("succeeded").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), structured_summary.object.get("failed").?.integer);
+    try std.testing.expect(!structured_summary.object.get("stopped_early").?.bool);
+    const structured_steps = structured_summary.object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), structured_steps.len);
+    try std.testing.expectEqualStrings("error", structured_steps[0].object.get("status").?.string);
+    try std.testing.expectEqualStrings("ok", structured_steps[1].object.get("status").?.string);
+    try std.testing.expect(std.mem.startsWith(u8, structured_steps[1].object.get("summary").?.string, "ERROR: clipboard begins with error-like prefix"));
+
+    // A missing local upload file is a structured failure and stops the
+    // following wait step by default.
+    const tmp_abs = try tmp.dir.realpathAlloc(allocator, ".");
+    defer allocator.free(tmp_abs);
+    const missing = try std.fmt.allocPrint(allocator, "{s}/missing-local-file", .{tmp_abs});
+    defer allocator.free(missing);
+    const upload_json = try std.fmt.allocPrint(
+        a,
+        "{{\"steps\":[{{\"tool\":\"upload_file\",\"arguments\":{{\"local_path\":\"{s}\",\"remote_path\":\"remote\"}}}},{{\"wait_ms\":0}}]}}",
+        .{missing},
+    );
+    const upload_res = try handleTool(a, "vnc_batch", try testArgs(a, upload_json));
+    try std.testing.expect(upload_res.object.get("isError").?.bool);
+    const upload_summary = try parseBatchSummary(a, upload_res);
+    try std.testing.expectEqual(@as(i64, 1), upload_summary.object.get("executed").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), upload_summary.object.get("succeeded").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), upload_summary.object.get("failed").?.integer);
+    try std.testing.expect(upload_summary.object.get("stopped_early").?.bool);
+    try std.testing.expectEqualStrings("error", upload_summary.object.get("stop_reason").?.string);
+    const upload_steps = upload_summary.object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), upload_steps.len);
+    try std.testing.expectEqualStrings("error", upload_steps[0].object.get("status").?.string);
+    try std.testing.expect(std.mem.startsWith(u8, upload_steps[0].object.get("summary").?.string, "Failed to open local file"));
+    try std.testing.expectEqual(@as(u32, 3), agent.mouse_click_calls.load(.acquire));
 }

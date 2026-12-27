@@ -1184,7 +1184,8 @@ pub const McpServer = struct {
             "9. vnc_ui_click_element / vnc_ui_element_text match names EXACTLY by default (pass match=\"substring\" for case-insensitive partial match). " ++
             "If multiple elements match, the tools act on nothing and return the match count plus candidate bounding rects — retry with index (0-based) or click a candidate rect's center via vnc_click.\n" ++
             "10. Helper tools (vnc_run_command, vnc_window_list, vnc_active_window, vnc_screen_info, vnc_ocr_region, vnc_list_processes, vnc_list_services, vnc_registry_read) provide authoritative system state — prefer them over visual guessing.\n" ++
-            "11. Read-only browser views are desktop://{endpoint}/browser/... MCP resources (use resources/list and resources/templates/list). Former read-only tool names map as follows: vnc_browser_state -> /browser/marionette; vnc_browser_screenshot -> /browser/marionette/screenshot or /browser/elements/{handle}/screenshot; vnc_browser_find -> /browser/elements?value=...; vnc_browser_text -> /browser/elements/{handle}/text; vnc_browser_console -> /browser/console; vnc_browser_network -> /browser/network, /browser/network/{seq} or /browser/network/resource/{resource_id}; vnc_browser_dom -> /browser/dom?selector=... . Prefix each path with desktop://{endpoint}. Browser action tools remain tools: vnc_browser (action navigate/click/type/reset), vnc_browser_eval, vnc_browser_devtools_eval and vnc_browser_devtools; tools/call still accepts the legacy read-only tool names.";
+            "11. Read-only browser views are desktop://{endpoint}/browser/... MCP resources (use resources/list and resources/templates/list). Former read-only tool names map as follows: vnc_browser_state -> /browser/marionette; vnc_browser_screenshot -> /browser/marionette/screenshot or /browser/elements/{handle}/screenshot; vnc_browser_find -> /browser/elements?value=...; vnc_browser_text -> /browser/elements/{handle}/text; vnc_browser_console -> /browser/console; vnc_browser_network -> /browser/network, /browser/network/{seq} or /browser/network/resource/{resource_id}; vnc_browser_dom -> /browser/dom?selector=... . Prefix each path with desktop://{endpoint}. Browser action tools remain tools: vnc_browser (action navigate/click/type/reset), vnc_browser_eval, vnc_browser_devtools_eval and vnc_browser_devtools; tools/call still accepts the legacy read-only tool names.\n" ++
+            "12. Use vnc_batch for ordered multi-step tool sequences (up to 32 steps, optional wait_ms, stop_on_error default true, max 4 returned images); nested vnc_batch and vnc_calibrate are rejected.";
 
         const instructions_uncalibrated =
             "VNC remote desktop control server. Use vnc_list_endpoints to see available machines. " ++
@@ -3288,7 +3289,7 @@ test "tools schema advertises browser action tools only" {
     defer parsed.deinit();
     try std.testing.expect(parsed.value == .array);
     const tools = parsed.value.array.items;
-    try std.testing.expectEqual(@as(usize, 43), tools.len);
+    try std.testing.expectEqual(@as(usize, 44), tools.len);
     const removed = [_][]const u8{
         "vnc_browser_find",
         "vnc_browser_text",
@@ -3309,10 +3310,12 @@ test "tools schema advertises browser action tools only" {
         "vnc_browser_devtools",
     };
     var seen = [_]bool{false} ** expected.len;
+    var saw_batch = false;
     for (tools) |tool_val| {
         if (tool_val != .object) return error.TestUnexpectedResult;
         const name_val = tool_val.object.get("name") orelse return error.TestUnexpectedResult;
         if (name_val != .string) return error.TestUnexpectedResult;
+        if (std.mem.eql(u8, name_val.string, "vnc_batch")) saw_batch = true;
         for (removed) |needle| {
             try std.testing.expect(!std.mem.eql(u8, name_val.string, needle));
         }
@@ -3321,4 +3324,5 @@ test "tools schema advertises browser action tools only" {
         }
     }
     for (seen) |present| try std.testing.expect(present);
+    try std.testing.expect(saw_batch);
 }
