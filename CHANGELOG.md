@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- **Cursor highlight pointer beacon**: default screenshots now draw an oversized cyan pointer arrow over the composited or RFB pointer with the arrow tip on the hotspot. The beacon has a black outline, white outer rim, soft drop shadow and soft radial cyan glow behind it, replacing the cyan ring/ticks locator that read like the yellow click marker ring. The WinMCP agent and RFB backends share the same arrow geometry, thresholds and glow falloff. Added `doc/cursor-gallery/gallery.html` with a sanitized demo desktop background and interactive scale/shadow previews of the pointer options, with the selected Cyan Beacon design marked. Cursor-highlight tests cover arrow fill, outline, rim, glow, visible-shape draw order, live framebuffer purity, hidden-shape suppression and byte-exact preservation of untouched low-depth RGB565/RGB332 pixels.
+
 ## [0.17.0] - 2026-12-26
 
 ### Added

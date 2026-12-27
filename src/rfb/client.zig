@@ -252,31 +252,84 @@ pub const CursorSnapshot = struct {
     shape: []const u8 = "unknown",
 };
 
-const cursor_highlight_ring_inner: i32 = 18;
-const cursor_highlight_ring_outer: i32 = 22;
-const cursor_highlight_tick_inner: i32 = 25;
-const cursor_highlight_tick_outer: i32 = 32;
-const cursor_highlight_outline: i32 = 2;
+const cursor_beacon_points = [_][2]i32{
+    .{ 0, 0 },   .{ 0, 40 },  .{ 10, 31 }, .{ 17, 47 },
+    .{ 24, 44 }, .{ 16, 28 }, .{ 28, 28 },
+};
+const cursor_beacon_glow_r2: i64 = 4096;
+const cursor_beacon_glow_max_alpha: i64 = 148;
+const cursor_beacon_outline_r2: i64 = 10;
+const cursor_beacon_halo_r2: i64 = 33;
+const cursor_beacon_shadow_dx: i32 = 1;
+const cursor_beacon_shadow_dy: i32 = 2;
+const cursor_beacon_shadow_keep: i32 = 168;
 
-fn cursorHighlightMarker(dx: i32, dy: i32) bool {
-    const d2 = dx * dx + dy * dy;
-    if (d2 >= cursor_highlight_ring_inner * cursor_highlight_ring_inner and
-        d2 <= cursor_highlight_ring_outer * cursor_highlight_ring_outer) return true;
-    const ax = if (dx < 0) -dx else dx;
-    const ay = if (dy < 0) -dy else dy;
-    if (ax <= 1 and ay >= cursor_highlight_tick_inner and ay <= cursor_highlight_tick_outer) return true;
-    if (ay <= 1 and ax >= cursor_highlight_tick_inner and ax <= cursor_highlight_tick_outer) return true;
+fn cursorBeaconInside(px: i32, py: i32) bool {
+    const pxi: i64 = px;
+    const pyi: i64 = py;
+    var wn: i32 = 0;
+    var i: usize = 0;
+    while (i < cursor_beacon_points.len) : (i += 1) {
+        const j = (i + 1) % cursor_beacon_points.len;
+        const x0: i64 = cursor_beacon_points[i][0];
+        const y0: i64 = cursor_beacon_points[i][1];
+        const x1: i64 = cursor_beacon_points[j][0];
+        const y1: i64 = cursor_beacon_points[j][1];
+        const is_left = (x1 - x0) * (pyi - y0) - (pxi - x0) * (y1 - y0);
+        if (y0 <= pyi) {
+            if (y1 > pyi and is_left > 0) wn += 1;
+        } else {
+            if (y1 <= pyi and is_left < 0) wn -= 1;
+        }
+    }
+    return wn != 0;
+}
+
+fn cursorBeaconWithin(px: i32, py: i32, r2: i64) bool {
+    const pxi: i64 = px;
+    const pyi: i64 = py;
+    var i: usize = 0;
+    while (i < cursor_beacon_points.len) : (i += 1) {
+        const j = (i + 1) % cursor_beacon_points.len;
+        const x0: i64 = cursor_beacon_points[i][0];
+        const y0: i64 = cursor_beacon_points[i][1];
+        const x1: i64 = cursor_beacon_points[j][0];
+        const y1: i64 = cursor_beacon_points[j][1];
+        const ex = x1 - x0;
+        const ey = y1 - y0;
+        const vx = pxi - x0;
+        const vy = pyi - y0;
+        const l2 = ex * ex + ey * ey;
+        const dot = vx * ex + vy * ey;
+        if (dot <= 0) {
+            if (vx * vx + vy * vy <= r2) return true;
+        } else if (dot >= l2) {
+            const wx = pxi - x1;
+            const wy = pyi - y1;
+            if (wx * wx + wy * wy <= r2) return true;
+        } else {
+            const cross = vx * ey - vy * ex;
+            if (cross * cross <= r2 * l2) return true;
+        }
+    }
     return false;
 }
 
+fn blendCursorBeacon(base: u8, src: u8, alpha: i32) u8 {
+    const inv = 255 - alpha;
+    return @intCast(@divTrunc(@as(i32, base) * inv + @as(i32, src) * alpha + 127, 255));
+}
+
+/// Draw an oversized cyan pointer beacon with the arrow tip on the hotspot:
+/// black outline, white outer rim, soft drop shadow and soft radial cyan glow.
 fn drawCursorHighlight(fb: *Framebuffer, cx: i32, cy: i32) bool {
     const w: i32 = @intCast(fb.width);
     const h: i32 = @intCast(fb.height);
-    const reach = cursor_highlight_tick_outer + cursor_highlight_outline;
-    const x0 = @max(cx - reach, 0);
-    const y0 = @max(cy - reach, 0);
-    const x1 = @min(cx + reach, w - 1);
-    const y1 = @min(cy + reach, h - 1);
+    if (cx + 35 < 0 or cx - 6 >= w or cy + 55 < 0 or cy - 6 >= h) return false;
+    const x0 = @max(cx - 50, 0);
+    const y0 = @max(cy - 40, 0);
+    const x1 = @min(cx + 78, w - 1);
+    const y1 = @min(cy + 88, h - 1);
     if (x1 < x0 or y1 < y0) return false;
     var drawn = false;
     var py = y0;
@@ -285,29 +338,51 @@ fn drawCursorHighlight(fb: *Framebuffer, cx: i32, cy: i32) bool {
         while (px <= x1) : (px += 1) {
             const dx = px - cx;
             const dy = py - cy;
-            if (cursorHighlightMarker(dx, dy)) {
-                fb.setPixelRgb(@intCast(px), @intCast(py), .{ 0, 230, 255 });
-                drawn = true;
-                continue;
-            }
-            var outline = false;
-            var oy: i32 = -cursor_highlight_outline;
-            while (oy <= cursor_highlight_outline and !outline) : (oy += 1) {
-                var ox: i32 = -cursor_highlight_outline;
-                while (ox <= cursor_highlight_outline) : (ox += 1) {
-                    if (cursorHighlightMarker(dx + ox, dy + oy)) {
-                        outline = true;
-                        break;
-                    }
+            const p = fb.getPixelRgb(@intCast(px), @intCast(py));
+            var r: u8 = p[0];
+            var g: u8 = p[1];
+            var b: u8 = p[2];
+            var modified = false;
+            const gx: i64 = @as(i64, dx) - 14;
+            const gy: i64 = @as(i64, dy) - 24;
+            const gd2 = gx * gx + gy * gy;
+            if (gd2 < cursor_beacon_glow_r2) {
+                const t = cursor_beacon_glow_r2 - gd2;
+                const alpha: i32 = @intCast(@divTrunc(
+                    cursor_beacon_glow_max_alpha * t * t,
+                    cursor_beacon_glow_r2 * cursor_beacon_glow_r2,
+                ));
+                if (alpha > 0) {
+                    r = blendCursorBeacon(r, 0, alpha);
+                    g = blendCursorBeacon(g, 230, alpha);
+                    b = blendCursorBeacon(b, 255, alpha);
+                    modified = true;
+                    drawn = true;
                 }
             }
-            if (outline) {
-                const p = fb.getPixelRgb(@intCast(px), @intCast(py));
-                fb.setPixelRgb(@intCast(px), @intCast(py), .{
-                    p[0] / 4,
-                    p[1] / 4,
-                    p[2] / 4,
-                });
+            const sdx = dx - cursor_beacon_shadow_dx;
+            const sdy = dy - cursor_beacon_shadow_dy;
+            if (cursorBeaconInside(sdx, sdy) or
+                cursorBeaconWithin(sdx, sdy, cursor_beacon_halo_r2))
+            {
+                r = @intCast(@divTrunc(@as(i32, r) * cursor_beacon_shadow_keep + 127, 255));
+                g = @intCast(@divTrunc(@as(i32, g) * cursor_beacon_shadow_keep + 127, 255));
+                b = @intCast(@divTrunc(@as(i32, b) * cursor_beacon_shadow_keep + 127, 255));
+                modified = true;
+                drawn = true;
+            }
+            if (cursorBeaconInside(dx, dy)) {
+                fb.setPixelRgb(@intCast(px), @intCast(py), .{ 0, 230, 255 });
+                drawn = true;
+            } else if (cursorBeaconWithin(dx, dy, cursor_beacon_outline_r2)) {
+                fb.setPixelRgb(@intCast(px), @intCast(py), .{ 0, 0, 0 });
+                drawn = true;
+            } else if (cursorBeaconWithin(dx, dy, cursor_beacon_halo_r2)) {
+                fb.setPixelRgb(@intCast(px), @intCast(py), .{ 255, 255, 255 });
+                drawn = true;
+            } else if (modified) {
+                // Preserve exact raw pixels for untouched low-depth formats.
+                fb.setPixelRgb(@intCast(px), @intCast(py), .{ r, g, b });
             }
         }
     }
@@ -1392,9 +1467,9 @@ pub const Client = struct {
         return self.compositedFramebufferWithHighlight(allocator, false);
     }
 
-    /// compositedFramebuffer with an optional high-contrast locator ring/ticks
-    /// drawn beneath the cursor shape. When the server does not send a cursor
-    /// shape, the highlight is drawn at the pointer estimate on top of the
+    /// compositedFramebuffer with an optional oversized cyan pointer beacon
+    /// drawn over the composited cursor shape. When the server does not send a
+    /// cursor shape, the beacon is drawn at the pointer estimate on top of the
     /// server-rendered pointer. A shape the server explicitly hides is never
     /// highlighted.
     pub fn compositedFramebufferWithHighlight(self: *Client, allocator: std.mem.Allocator, highlight: bool) ClientError!Framebuffer {
@@ -1409,8 +1484,8 @@ pub const Client = struct {
         if (self.cursor) |*c| {
             if (c.visible) {
                 if (self.pointerEstimate()) |lp| {
-                    if (highlight) _ = drawCursorHighlight(&out, lp[0], lp[1]);
                     c.stampInto(&out, lp[0], lp[1]);
+                    if (highlight) _ = drawCursorHighlight(&out, lp[0], lp[1]);
                 }
             }
         } else if (highlight) {
@@ -2472,7 +2547,7 @@ test "SetEncodings entry expiry retires the desynchronized stream" {
     try std.testing.expectEqualSlices(u8, &[_]u8{ 2, 0, 0, 2, 0, 0, 0, 0 }, wire[0..n]);
 }
 
-test "cursor highlight draws locator and metadata follows pointer estimate" {
+test "cursor highlight draws pointer beacon and metadata follows pointer estimate" {
     const allocator = std.testing.allocator;
     var conn = try testConnect(allocator, 80, 80);
     defer conn.deinit();
@@ -2484,32 +2559,97 @@ test "cursor highlight draws locator and metadata follows pointer estimate" {
     try std.testing.expectEqual(@as(u16, 40), snap.pointer_y);
     try std.testing.expect(!snap.shape_known);
 
+    conn.client.framebuffer.?.setPixelRgb(38, 50, .{ 200, 100, 50 });
     var plain = try conn.client.compositedFramebuffer(allocator);
     defer plain.deinit();
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, &plain.getPixelRgb(58, 40));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, &plain.getPixelRgb(42, 50));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 200, 100, 50 }, &plain.getPixelRgb(38, 50));
 
     var highlighted = try conn.client.compositedFramebufferWithHighlight(allocator, true);
     defer highlighted.deinit();
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 230, 255 }, &highlighted.getPixelRgb(58, 40));
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, &highlighted.getPixelRgb(40, 40));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 230, 255 }, &highlighted.getPixelRgb(42, 50));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, &highlighted.getPixelRgb(38, 50));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &highlighted.getPixelRgb(36, 50));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 93, 103 }, &highlighted.getPixelRgb(28, 64));
     // The live framebuffer stays pure server state.
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, &conn.client.framebuffer.?.getPixelRgb(58, 40));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, &conn.client.framebuffer.?.getPixelRgb(42, 50));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 200, 100, 50 }, &conn.client.framebuffer.?.getPixelRgb(38, 50));
 
-    // A visible shape is reported, then a zero-sized shape hides it and
-    // suppresses the highlight without clearing the shape metadata.
-    const white1 = [_]u8{ 0xFF, 0xFF, 0xFF, 0x00 };
-    try writeCursorMsg(conn.server, 0, 0, 1, 1, &white1);
+    // A visible shape is stamped first and the beacon is drawn over it; a
+    // zero-sized shape hides the pointer and suppresses the highlight without
+    // clearing the shape metadata.
+    const white20 = [_]u8{ 0xFF, 0xFF, 0xFF, 0x00 } ** (20 * 20);
+    try writeCursorMsg(conn.server, 0, 0, 20, 20, &white20);
     _ = try conn.client.receiveUpdate();
     const visible_snap = conn.client.cursorSnapshot();
     try std.testing.expect(visible_snap.shape_known);
     try std.testing.expect(visible_snap.shape_visible);
+    var stamped = try conn.client.compositedFramebuffer(allocator);
+    defer stamped.deinit();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &stamped.getPixelRgb(42, 50));
+    var stamped_highlighted = try conn.client.compositedFramebufferWithHighlight(allocator, true);
+    defer stamped_highlighted.deinit();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 230, 255 }, &stamped_highlighted.getPixelRgb(42, 50));
     try writeCursorMsg(conn.server, 0, 0, 0, 0, "");
     _ = try conn.client.receiveUpdate();
     try std.testing.expect(conn.client.cursorSnapshot().shape_known);
     try std.testing.expect(!conn.client.cursorSnapshot().shape_visible);
     var hidden = try conn.client.compositedFramebufferWithHighlight(allocator, true);
     defer hidden.deinit();
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, &hidden.getPixelRgb(58, 40));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, &hidden.getPixelRgb(42, 50));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0 }, &hidden.getPixelRgb(28, 64));
+}
+
+test "cursor highlight preserves untouched low-depth pixels" {
+    const allocator = std.testing.allocator;
+    const pf565 = protocol.PixelFormat{
+        .bits_per_pixel = 16,
+        .depth = 16,
+        .big_endian = false,
+        .true_colour = true,
+        .red_max = 31,
+        .green_max = 63,
+        .blue_max = 31,
+        .red_shift = 11,
+        .green_shift = 5,
+        .blue_shift = 0,
+    };
+    var conn565 = try testConnectPf(allocator, 80, 80, pf565);
+    defer conn565.deinit();
+    const off565 = (20 * 80 + 10) * 2;
+    conn565.client.framebuffer.?.data[off565] = 0x00;
+    conn565.client.framebuffer.?.data[off565 + 1] = 0x08;
+    conn565.client.setPointerEstimate(60, 60);
+    var plain565 = try conn565.client.compositedFramebuffer(allocator);
+    defer plain565.deinit();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x08 }, plain565.data[off565 .. off565 + 2]);
+    var hl565 = try conn565.client.compositedFramebufferWithHighlight(allocator, true);
+    defer hl565.deinit();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x08 }, hl565.data[off565 .. off565 + 2]);
+
+    const pf332 = protocol.PixelFormat{
+        .bits_per_pixel = 8,
+        .depth = 8,
+        .big_endian = false,
+        .true_colour = true,
+        .red_max = 7,
+        .green_max = 7,
+        .blue_max = 3,
+        .red_shift = 5,
+        .green_shift = 2,
+        .blue_shift = 0,
+    };
+    var conn332 = try testConnectPf(allocator, 80, 80, pf332);
+    defer conn332.deinit();
+    const off332 = 20 * 80 + 10;
+    conn332.client.framebuffer.?.data[off332] = 0x6D;
+    conn332.client.setPointerEstimate(60, 60);
+    var plain332 = try conn332.client.compositedFramebuffer(allocator);
+    defer plain332.deinit();
+    try std.testing.expectEqualSlices(u8, &[_]u8{0x6D}, plain332.data[off332 .. off332 + 1]);
+    var hl332 = try conn332.client.compositedFramebufferWithHighlight(allocator, true);
+    defer hl332.deinit();
+    try std.testing.expectEqualSlices(u8, &[_]u8{0x6D}, hl332.data[off332 .. off332 + 1]);
 }
 
 test "setPixelRgb encodes RGB565 pixels" {
