@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1918" height="968" viewBox="0 0 1918 968">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#e8f4ff"/>
+      <stop offset="0.38" stop-color="#9fc9ee"/>
+      <stop offset="0.72" stop-color="#3d82cc"/>
+      <stop offset="1" stop-color="#0a3a8f"/>
+    </linearGradient>
+    <radialGradient id="light" cx="0.5" cy="0.5" r="0.72">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.55" stop-color="#d9ecfb"/>
+      <stop offset="1" stop-color="#a8cde9" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ribbon" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#56a8ff" stop-opacity="0.8"/>
+      <stop offset="0.5" stop-color="#0f62d6" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#052763" stop-opacity="0.92"/>
+    </linearGradient>
+    <linearGradient id="ribbon2" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8bd1ff" stop-opacity="0.75"/>
+      <stop offset="0.5" stop-color="#176fd7" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#062b70" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="window" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#111722"/>
+      <stop offset="1" stop-color="#0b1018"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1918" height="968" fill="url(#sky)"/>
+  <rect x="1320" y="0" width="598" height="420" fill="url(#light)"/>
+
+  <g>
+    <path d="M 960 430 C 1120 120 1420 40 1650 130 C 1500 270 1400 430 1450 610 C 1590 760 1710 810 1918 820 L 1918 968 L 1120 968 C 1000 760 940 620 960 430 Z" fill="url(#ribbon)"/>
+    <path d="M 1240 560 C 1360 430 1550 400 1760 470 C 1600 540 1530 650 1580 760 C 1690 850 1800 880 1918 880 L 1918 968 L 1360 968 C 1230 840 1170 700 1240 560 Z" fill="url(#ribbon2)"/>
+    <path d="M 1390 560 C 1460 500 1600 520 1700 600 C 1580 610 1510 680 1530 750 C 1620 800 1710 810 1800 790 C 1680 850 1540 860 1440 800 C 1350 730 1320 630 1390 560 Z" fill="#7ec8ff" opacity="0.32"/>
+    <path d="M 980 150 C 1180 60 1460 80 1610 230 C 1450 200 1270 240 1130 340 C 1050 290 990 220 980 150 Z" fill="#e6f4ff" opacity="0.28"/>
+  </g>
+
+  <rect x="0" y="916" width="1918" height="52" fill="#0a1320" opacity="0.9"/>
+  <g fill="#d6e5f4" opacity="0.9">
+    <rect x="22" y="932" width="16" height="16" rx="3"/>
+    <rect x="62" y="932" width="16" height="16" rx="3" opacity="0.75"/>
+    <rect x="102" y="932" width="16" height="16" rx="3" opacity="0.55"/>
+  </g>
+
+  <g>
+    <rect x="170" y="144" width="992" height="584" rx="10" fill="url(#window)" stroke="#394a62" stroke-width="2"/>
+    <rect x="170" y="144" width="992" height="36" rx="10" fill="#1c2635"/>
+    <circle cx="198" cy="162" r="5" fill="#ff6b6b"/>
+    <circle cx="216" cy="162" r="5" fill="#ffd166"/>
+    <circle cx="234" cy="162" r="5" fill="#62d26f"/>
+    <text x="270" y="167" fill="#dbe7f5" font-family="ui-monospace, Menlo, Consolas, monospace" font-size="14">Terminal - preview</text>
+    <g font-family="ui-monospace, Menlo, Consolas, monospace" font-size="15" fill="#c6d4e4">
+      <text x="206" y="220" fill="#7fd7ff">$ preview --pointer-style cyan-beacon</text>
+      <text x="206" y="252" fill="#9fb0c4">loading cached preview surface...</text>
+      <text x="206" y="284">frame 001  capture ok  1918x968  cursor=compose</text>
+      <text x="206" y="316">frame 002  highlight on  overlay=beacon</text>
+      <text x="206" y="348" fill="#8ce99a">status: pointer beacon rendered</text>
+      <text x="206" y="380" fill="#c6d4e4">render pipeline: preview -&gt; resize -&gt; encode</text>
+      <text x="206" y="412">sample window: editor, browser, terminal</text>
+      <text x="206" y="444">contrast check  background=dark  rim=white  outline=black</text>
+      <text x="206" y="476">contrast check  background=light  glow=cyan  fill=cyan</text>
+      <text x="206" y="508">frame 003  cursor metadata: visible=true shape=arrow</text>
+      <text x="206" y="540" fill="#9fb0c4">capture buffer released after response</text>
+      <text x="206" y="572" fill="#7fd7ff">$ preview --pointer-options</text>
+      <text x="206" y="604">1. Cyan Beacon + Glow    selected</text>
+      <text x="206" y="636">2. White + Cyan Rim      classic</text>
+      <text x="206" y="668">3. Acid Lime             high visibility</text>
+      <text x="206" y="700" fill="#9fb0c4">ready.</text>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pointer prominence gallery</title>
+<style>
+  :root {
+    --bg: #0d131c;
+    --panel: #151e2a;
+    --panel2: #1b2635;
+    --line: #2a3a4f;
+    --text: #e7eef7;
+    --muted: #9fb0c4;
+    --cyan: #00e5ff;
+    --yellow: #ffe14d;
+    --magenta: #ff3d9a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.45;
+  }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 28px 22px 64px; }
+  header h1 { margin: 0 0 8px; font-size: 28px; letter-spacing: -0.02em; }
+  header p { margin: 0; color: var(--muted); max-width: 980px; }
+  .controls {
+    margin: 20px 0 26px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px 24px;
+    align-items: center;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 12px 16px;
+  }
+  .controls label { display: inline-flex; gap: 10px; align-items: center; color: var(--muted); font-size: 13px; }
+  .controls input[type="range"] { width: 190px; accent-color: var(--cyan); }
+  .controls input[type="checkbox"] { accent-color: var(--cyan); }
+  .controls b { color: var(--text); font-variant-numeric: tabular-nums; min-width: 38px; }
+  h2 { margin: 30px 0 12px; font-size: 19px; }
+  h2 .hint { color: var(--muted); font-weight: 400; font-size: 13px; margin-left: 10px; }
+  .compare-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 16px;
+  }
+  .compare-card, .option {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 16px;
+  }
+  .compare-card { display: flex; flex-direction: column; gap: 12px; }
+  .compare-card h3 { margin: 0; font-size: 16px; }
+  .compare-card p { margin: 0; color: var(--muted); font-size: 13px; }
+  .options {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(580px, 1fr));
+    gap: 18px;
+  }
+  .option-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }
+  .option-head h3 { margin: 0; font-size: 17px; }
+  .badge {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #061018;
+    background: var(--cyan);
+    border-radius: 999px;
+    padding: 2px 9px;
+  }
+  .badge.alt { background: #ffd166; }
+  .badge.quiet { background: #9fb0c4; }
+  .option .idea { margin: 2px 0 12px; color: var(--muted); font-size: 13px; }
+  .preview { display: flex; gap: 10px; align-items: flex-start; }
+  .side-col { display: flex; flex-direction: column; gap: 10px; }
+  .crop {
+    position: relative;
+    background-image: url("background-clean.svg");
+    background-repeat: no-repeat;
+    background-size: 1918px 968px;
+    border-radius: 9px;
+    overflow: hidden;
+    border: 1px solid #33465f;
+    box-shadow: 0 6px 18px rgba(0,0,0,0.25);
+    flex: 0 0 auto;
+  }
+  .crop svg { display: block; }
+  .crop-label {
+    position: absolute;
+    left: 6px;
+    top: 6px;
+    font-size: 10px;
+    color: rgba(255,255,255,0.86);
+    background: rgba(6,12,20,0.62);
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 4px;
+    padding: 1px 5px;
+    pointer-events: none;
+  }
+  .option .note { margin: 12px 0 0; font-size: 13px; color: var(--muted); }
+  .option .note b { color: var(--text); font-weight: 600; }
+  .notes {
+    margin-top: 26px;
+    background: var(--panel2);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 16px 18px;
+  }
+  .notes h2 { margin: 0 0 8px; }
+  .notes p { margin: 6px 0; color: var(--muted); font-size: 13px; }
+  .notes code { color: #bfefff; background: rgba(0,229,255,0.08); padding: 1px 5px; border-radius: 4px; }
+  .swatches { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .swatch { width: 28px; height: 28px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.35); box-shadow: inset 0 0 0 2px rgba(0,0,0,0.35); }
+  .swatch-label { font-size: 11px; color: var(--muted); align-self: center; margin-left: 4px; }
+  @media (max-width: 680px) {
+    .options { grid-template-columns: 1fr; }
+    .preview { flex-direction: column; }
+    .side-col { flex-direction: row; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Pointer prominence gallery</h1>
+    <p>The current locator uses a cyan ring plus four ticks, which has nearly the same silhouette as the click marker. These options replace that reticle with an oversized high-contrast pointer shape anchored at the same hotspot. Backgrounds use a sanitized demo desktop with dark terminal, light and busy blue regions for contrast checks.</p>
+  </header>
+
+  <div class="controls">
+    <label>Pointer scale
+      <input id="scale" type="range" min="1.8" max="3.6" step="0.2" value="2.4">
+      <b id="scaleVal">2.4x</b>
+    </label>
+    <label>
+      <input id="shadow" type="checkbox" checked>
+      Drop shadow
+    </label>
+    <span style="color:var(--muted);font-size:12px">Scale and shadow apply to the candidate pointer shapes below. The comparison row shows the fixed current styles.</span>
+  </div>
+
+  <h2>Current grammar: ring plus reticle <span class="hint">The same silhouette is used for pointer location and click feedback</span></h2>
+  <div class="compare-grid">
+    <div class="compare-card">
+      <h3>Current pointer locator</h3>
+      <div id="compareCurrent"></div>
+      <p>Cyan ring (radii 18 to 22 px) with four outward ticks at 25 to 32 px. Every screenshot defaults to this overlay.</p>
+    </div>
+    <div class="compare-card">
+      <h3>Click marker (click feedback)</h3>
+      <div id="compareClick"></div>
+      <p>Yellow ring (radius 20 px) with crosshair through the center and a 3 px magenta target dot. The ring is translucent; the center dot marks the exact click.</p>
+    </div>
+  </div>
+
+  <h2>Oversized pointer candidates <span class="hint">Arrow with color fill, black outline, white or cyan rim, optional shadow and glow</span></h2>
+  <div id="options" class="options"></div>
+
+  <div class="notes">
+    <h2>Recommendation</h2>
+    <p><b>Selected: 1. Cyan Beacon + Glow.</b> The current locator color moves onto an unmistakable oversized arrow silhouette with black outline, white rim, drop shadow and a soft cyan glow behind it. The arrow tip anchors to the pointer hotspot, the beacon is drawn over the composited pointer, and the yellow click ring remains separate. Implemented with shared integer polygon/outline/glow geometry in <code>WinMCP native/cursor_compose.h</code> and <code>VncMcp src/rfb/client.zig</code>.</p>
+    <p><b>If shape fidelity matters,</b> 8. Magnified Actual Cursor is the best long-term fit because I-beam, hand and resize cursors still look like their real shapes. It needs shape extraction from the actual cursor bitmap, which is straightforward on the WinMCP agent path and best-effort on the RFB path when the server advertises a cursor pseudo-encoding.</p>
+    <p><b>What stays separate:</b> pointer prominence is a persistent overlay when <code>cursor_highlight</code> is enabled; click feedback stays the temporary yellow ring plus magenta dot from <code>click_marker</code> or <code>drawMarker</code>. The shapes no longer share a ring silhouette, so both can appear in the same confirmation capture without being mistaken for each other.</p>
+    <div class="swatches">
+      <span class="swatch" style="background:#00e5ff"></span>
+      <span class="swatch" style="background:#ffffff"></span>
+      <span class="swatch" style="background:#000000"></span>
+      <span class="swatch" style="background:#b6ff00"></span>
+      <span class="swatch" style="background:#ff3d9a"></span>
+      <span class="swatch" style="background:#ff7a00"></span>
+      <span class="swatch" style="background:#ffe14d"></span>
+      <span class="swatch-label">Key palette: cyan, white, black, lime, magenta, orange, marker yellow</span>
+    </div>
+  </div>
+</div>
+
+<script>
+const BG_W = 1918, BG_H = 968;
+
+const CROPS = {
+  context: { w: 360, h: 240, x: 435, y: 255, label: "Dark terminal context (1:1)", tone: "dark" },
+  light:   { w: 200, h: 120, x: 1415, y: 95, label: "Light wallpaper", tone: "light" },
+  busy:    { w: 200, h: 120, x: 1455, y: 615, label: "Busy blue wallpaper", tone: "dark" }
+};
+
+const SHAPES = {
+  arrow: {
+    d: "M0 0 L0 16.5 L4.1 12.8 L7.1 19.5 L9.8 18.3 L6.8 11.7 L11.7 11.7 Z",
+    center: [6.0, 10.0]
+  },
+  ibeam: {
+    d: "M-4 -10 H4 V-8 H1 V8 H4 V10 H-4 V8 H-1 V-8 H-4 Z",
+    center: [0, 0]
+  }
+};
+
+const OPTIONS = [
+  {
+    id: "cyan",
+    name: "1. Cyan Beacon + Glow",
+    badge: "Selected",
+    idea: "Oversized cyan arrow, black outline, white rim, soft drop shadow and a soft cyan glow behind it.",
+    note: "<b>Chosen design:</b> keeps the cyan locator identity, replaces the reticle with an unmistakable pointer silhouette and adds a soft cyan glow for dark scenes. The arrow tip sits on the pointer hotspot and the beacon is drawn over the composited pointer. <b>Trade-off:</b> a generic arrow can cover a small amount of UI near the hotspot and does not match I-beam or hand cursors.",
+    shape: "arrow",
+    glow: true,
+    style: { fill: "#00e5ff", outline: "#000000", halo: "#ffffff" }
+  },
+  {
+    id: "white",
+    name: "2. White + Cyan Rim",
+    badge: "Classic",
+    badgeClass: "alt",
+    idea: "Classic white cursor silhouette with a heavy black keyline and cyan outer rim.",
+    note: "<b>Why it works:</b> the most conventional and readable option on busy desktops; the black outline works on light content and the white fill works on dark content. The cyan rim keeps the locator color. <b>Trade-off:</b> less saturated than the neon options, so slightly slower to spot in very bright content.",
+    shape: "arrow",
+    style: { fill: "#ffffff", outline: "#000000", halo: "#00e5ff" }
+  },
+  {
+    id: "lime",
+    name: "3. Acid Lime",
+    idea: "Neon lime fill, black outline, white rim, soft shadow.",
+    note: "<b>Why it works:</b> maximum pop on dark and light content without reusing the click-marker yellow. <b>Trade-off:</b> loud color, and lime can look close to yellow for some color-vision deficiencies; the arrow silhouette still carries the distinction.",
+    shape: "arrow",
+    style: { fill: "#b6ff00", outline: "#000000", halo: "#ffffff" }
+  },
+  {
+    id: "magenta",
+    name: "4. Hot Magenta",
+    idea: "High-chroma magenta fill, black outline, white rim, soft shadow.",
+    note: "<b>Why it works:</b> very distinct from the click ring and strong over blue and white Windows desktops. <b>Trade-off:</b> bold, brand-like color that feels less neutral than cyan or white.",
+    shape: "arrow",
+    style: { fill: "#ff3d9a", outline: "#000000", halo: "#ffffff" }
+  },
+  {
+    id: "orange",
+    name: "5. Safety Orange",
+    idea: "Safety orange fill, black outline, white rim, soft shadow.",
+    note: "<b>Why it works:</b> traditional high-visibility color with strong contrast over dark terminal content. <b>Trade-off:</b> closest hue to the yellow click marker; the silhouette separates them, but color separation is weaker than cyan or lime.",
+    shape: "arrow",
+    style: { fill: "#ff7a00", outline: "#000000", halo: "#ffffff" }
+  },
+  {
+    id: "spotlight",
+    name: "6. Spotlight Arrow",
+    idea: "White arrow, black outline, soft cyan glow behind it; no ring.",
+    note: "<b>Why it works:</b> keeps the pointer natural and adds a soft spotlight around it for dark scenes. <b>Trade-off:</b> the glow is subtle on light backgrounds; the outline does the work there.",
+    shape: "arrow",
+    glow: true,
+    style: { fill: "#ffffff", outline: "#000000", halo: "#00e5ff" }
+  },
+  {
+    id: "adaptive",
+    name: "7. Adaptive High-Contrast",
+    idea: "White fill on dark content; ink fill with white outline and cyan rim on light content.",
+    note: "<b>Why it works:</b> best contrast across mixed desktops without relying on one fill color. <b>Trade-off:</b> needs luminance sampling under the pointer; appearance can change while moving across busy edges.",
+    shape: "arrow",
+    adaptive: true
+  },
+  {
+    id: "magnified",
+    name: "8. Magnified Actual Cursor",
+    idea: "Scale the real cursor sprite 2.4x and add contrast outline and shadow. The context crop shows an I-beam over text; the wallpaper crops show an arrow.",
+    note: "<b>Why it works:</b> preserves arrow, I-beam, hand and resize semantics instead of stamping one generic arrow. <b>Trade-off:</b> more implementation work; shape sprites are always available on the WinMCP agent path and only when advertised on the RFB path.",
+    shape: "arrow",
+    shapes: { context: "ibeam", light: "arrow", busy: "arrow" },
+    style: { fill: "#00e5ff", outline: "#000000", halo: "#ffffff" }
+  }
+];
+
+let uid = 0;
+
+function getStyle(option, crop) {
+  if (option.adaptive) {
+    if (crop.tone === "light") {
+      return { fill: "#0b1220", outline: "#ffffff", halo: "#00e5ff" };
+    }
+    return { fill: "#ffffff", outline: "#000000", halo: "#00e5ff" };
+  }
+  return option.style;
+}
+
+function pointerMarkup(option, crop, shapeName, scale, shadow) {
+  const shape = SHAPES[shapeName];
+  const style = getStyle(option, crop);
+  const hx = crop.w / 2 - shape.center[0] * scale;
+  const hy = crop.h / 2 - shape.center[1] * scale;
+  let out = "";
+  if (option.glow) {
+    const id = "glow" + (uid++);
+    const cx = crop.w / 2;
+    const cy = crop.h / 2;
+    const r = Math.max(52, 28 * scale);
+    out += `<defs><radialGradient id="${id}">` +
+      `<stop offset="0" stop-color="#b8f8ff" stop-opacity="0.88"/>` +
+      `<stop offset="0.42" stop-color="#00e5ff" stop-opacity="0.42"/>` +
+      `<stop offset="1" stop-color="#00e5ff" stop-opacity="0"/>` +
+      `</radialGradient></defs>` +
+      `<circle cx="${cx}" cy="${cy}" r="${r}" fill="url(#${id})"/>`;
+  }
+  const d = shape.d;
+  const haloW = 4.6;
+  out += `<g transform="translate(${hx.toFixed(2)} ${hy.toFixed(2)}) scale(${scale})" stroke-linejoin="round" stroke-linecap="round">`;
+  if (shadow) {
+    out += `<path d="${d}" fill="none" stroke="rgba(0,0,0,0.34)" stroke-width="${haloW}" transform="translate(0.55 0.8)"/>`;
+  }
+  out += `<path d="${d}" fill="none" stroke="${style.halo}" stroke-width="${haloW}"/>`;
+  out += `<path d="${d}" fill="${style.fill}" stroke="${style.outline}" stroke-width="2.6"/>`;
+  out += `</g>`;
+  return out;
+}
+
+function svgForCrop(crop, inner) {
+  return `<svg viewBox="0 0 ${crop.w} ${crop.h}" width="${crop.w}" height="${crop.h}">${inner}</svg>`;
+}
+
+function cropHtml(crop, inner) {
+  return `<div class="crop" style="width:${crop.w}px;height:${crop.h}px;background-position:-${crop.x}px -${crop.y}px">` +
+    `<span class="crop-label">${crop.label}</span>` +
+    svgForCrop(crop, inner) +
+    `</div>`;
+}
+
+function renderComparison() {
+  const crop = CROPS.context;
+  const cx = crop.w / 2, cy = crop.h / 2;
+
+  const current = `
+    <g fill="none">
+      <g stroke="rgba(0,0,0,0.78)" stroke-width="7" stroke-linecap="butt">
+        <circle cx="${cx}" cy="${cy}" r="20"/>
+        <path d="M${cx} ${cy-32} V${cy-25} M${cx} ${cy+25} V${cy+32} M${cx-32} ${cy} H${cx-25} M${cx+25} ${cy} H${cx+32}"/>
+      </g>
+      <circle cx="${cx}" cy="${cy}" r="20" stroke="#00e6ff" stroke-width="4"/>
+      <g stroke="#00e6ff" stroke-width="3" stroke-linecap="butt">
+        <path d="M${cx} ${cy-32} V${cy-25} M${cx} ${cy+25} V${cy+32} M${cx-32} ${cy} H${cx-25} M${cx+25} ${cy} H${cx+32}"/>
+      </g>
+    </g>`;
+  document.getElementById("compareCurrent").innerHTML = cropHtml(crop, current);
+
+  const click = `
+    <g fill="none" stroke-linejoin="round">
+      <g stroke="rgba(0,0,0,0.28)" stroke-width="8">
+        <circle cx="${cx}" cy="${cy}" r="20"/>
+        <path d="M${cx-20} ${cy} H${cx+20} M${cx} ${cy-20} V${cy+20}"/>
+      </g>
+      <g stroke="rgba(255,245,60,0.82)" stroke-width="6">
+        <circle cx="${cx}" cy="${cy}" r="20"/>
+      </g>
+      <g stroke="rgba(255,245,60,0.82)" stroke-width="3">
+        <path d="M${cx-20} ${cy} H${cx+20} M${cx} ${cy-20} V${cy+20}"/>
+      </g>
+      <circle cx="${cx}" cy="${cy}" r="3" fill="#ff00ff" stroke="#ff00ff" stroke-width="1"/>
+    </g>`;
+  document.getElementById("compareClick").innerHTML = cropHtml(crop, click);
+}
+
+function renderOptions() {
+  const scale = Number(document.getElementById("scale").value);
+  const shadow = document.getElementById("shadow").checked;
+  document.getElementById("scaleVal").textContent = scale.toFixed(1) + "x";
+  const host = document.getElementById("options");
+  host.innerHTML = OPTIONS.map(option => {
+    const panels = [];
+    for (const key of ["context", "light", "busy"]) {
+      const crop = CROPS[key];
+      const shapeName = option.shapes ? option.shapes[key] : option.shape;
+      const overlay = pointerMarkup(option, crop, shapeName, scale, shadow);
+      panels.push({ key, html: cropHtml(crop, overlay) });
+    }
+    const badge = option.badge ? `<span class="badge ${option.badgeClass || ""}">${option.badge}</span>` : "";
+    return `<article class="option">` +
+      `<div class="option-head"><h3>${option.name}</h3>${badge}</div>` +
+      `<p class="idea">${option.idea}</p>` +
+      `<div class="preview">` +
+        `<div>${panels[0].html}</div>` +
+        `<div class="side-col">${panels[1].html}${panels[2].html}</div>` +
+      `</div>` +
+      `<p class="note">${option.note}</p>` +
+      `</article>`;
+  }).join("");
+}
+
+document.getElementById("scale").addEventListener("input", () => { uid = 0; renderOptions(); });
+document.getElementById("shadow").addEventListener("change", () => { uid = 0; renderOptions(); });
+renderComparison();
+renderOptions();
+</script>
+</body>
+</html>
