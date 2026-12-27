@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Added
+- **Batch/macro tool (`vnc_batch`)**: executes up to 32 ordered steps of existing tools plus bounded `wait_ms` (0-10000 ms) steps in one call. Each step is `{tool|action, arguments?}` or `{wait_ms}`; all steps are validated before the first action runs, unknown fields/tools, nested `vnc_batch` and `vnc_calibrate` are rejected, `stop_on_error` defaults true, and a step may omit `endpoint` to inherit the top-level endpoint. Steps share one overall deadline and cancellation; waits are interruptible. The response is a JSON summary text item with per-step statuses and bounded summaries followed by at most 4 images (8 MiB total base64 cap) with omitted-image counts. Advertised tool count is now 44. Tests cover validation and bounds, click/wait/type/key/screenshot workflow, stop/continue behavior, image capping, cancellation and schema count.
+
 ### Changed
 - **Cursor highlight pointer beacon**: default screenshots now draw an oversized cyan pointer arrow over the composited or RFB pointer with the arrow tip on the hotspot. The beacon has a black outline, white outer rim, soft drop shadow and soft radial cyan glow behind it, replacing the cyan ring/ticks locator that read like the yellow click marker ring. The WinMCP agent and RFB backends share the same arrow geometry, thresholds and glow falloff. Added `doc/cursor-gallery/gallery.html` with a sanitized demo desktop background and interactive scale/shadow previews of the pointer options, with the selected Cyan Beacon design marked. Cursor-highlight tests cover arrow fill, outline, rim, glow, visible-shape draw order, live framebuffer purity, hidden-shape suppression and byte-exact preservation of untouched low-depth RGB565/RGB332 pixels.
 

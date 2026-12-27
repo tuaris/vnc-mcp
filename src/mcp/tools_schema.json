@@ -31,6 +31,33 @@
     }
   },
   {
+    "name": "vnc_batch",
+    "description": "Execute an ordered bounded sequence of existing VNC tools and waits in one call. Each step is either {tool, arguments} (tool may be a vnc_* name or a short action name such as click/type_text/key_press/screenshot; action is accepted as an alias) or {wait_ms: N} (0-10000 ms). Up to 32 steps; steps run sequentially under one overall deadline. stop_on_error defaults true; when false, later steps continue after a failed step. vnc_batch and vnc_calibrate cannot be nested. Returns a JSON summary text item with per-step statuses and bounded summaries, followed by up to 4 images (8 MiB total base64 cap); omitted images are counted.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "endpoint": {"type": "string", "description": "Default endpoint for steps; a step arguments.endpoint overrides it"},
+        "stop_on_error": {"type": "boolean", "description": "Stop after the first failed step; default true"},
+        "steps": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "description": "Either {tool|action, arguments?} or {wait_ms}. Unknown fields, both tool and action, recursive vnc_batch and vnc_calibrate are rejected.",
+            "properties": {
+              "tool": {"type": "string", "description": "Tool name (vnc_*) or short action name without the vnc_ prefix"},
+              "action": {"type": "string", "description": "Alias for tool"},
+              "arguments": {"type": "object", "description": "Arguments passed to the tool; endpoint is inherited from the batch when omitted"},
+              "wait_ms": {"type": "integer", "description": "Wait this many milliseconds; mutually exclusive with tool/action/arguments", "minimum": 0, "maximum": 10000}
+            }
+          }
+        }
+      },
+      "required": ["steps"]
+    }
+  },
+  {
     "name": "vnc_probe",
     "description": "Draw a marker at (x, y) on a screenshot without touching the remote desktop (no mouse move, focus change, or click). Use it to verify coordinates before clicking. Returns the annotated image: the magenta center dot is the exact target point, plus a coordinate label, guide lines 30px out, and edge axis labels.",
     "inputSchema": {
