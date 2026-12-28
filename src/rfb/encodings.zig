@@ -145,42 +145,6 @@ fn blitRawPixels(fb: *Framebuffer, rect: protocol.RectHeader, raw: []const u8) v
     }
 }
 
-fn decodePixelRgb(data: []const u8, pf: protocol.PixelFormat) [3]u8 {
-    const bpp: usize = pf.bytesPerPixel();
-    var raw: u32 = 0;
-    if (bpp == 4) {
-        raw = if (pf.big_endian)
-            std.mem.readInt(u32, data[0..4], .big)
-        else
-            std.mem.readInt(u32, data[0..4], .little);
-    } else if (bpp == 2) {
-        raw = if (pf.big_endian)
-            std.mem.readInt(u16, data[0..2], .big)
-        else
-            std.mem.readInt(u16, data[0..2], .little);
-    } else if (bpp == 1) {
-        raw = data[0];
-    } else if (bpp == 3) {
-        raw = if (pf.big_endian)
-            (@as(u32, data[0]) << 16) | (@as(u32, data[1]) << 8) | data[2]
-        else
-            (@as(u32, data[2]) << 16) | (@as(u32, data[1]) << 8) | data[0];
-    }
-    const r: u8 = if (pf.red_max > 0)
-        @truncate(((raw >> @intCast(pf.red_shift)) & pf.red_max) * 255 / pf.red_max)
-    else
-        0;
-    const g: u8 = if (pf.green_max > 0)
-        @truncate(((raw >> @intCast(pf.green_shift)) & pf.green_max) * 255 / pf.green_max)
-    else
-        0;
-    const b: u8 = if (pf.blue_max > 0)
-        @truncate(((raw >> @intCast(pf.blue_shift)) & pf.blue_max) * 255 / pf.blue_max)
-    else
-        0;
-    return .{ r, g, b };
-}
-
 fn writeRawPixel(fb: *Framebuffer, x: usize, y: usize, raw_bytes: []const u8, bpp: usize) void {
     if (x >= fb.width or y >= fb.height or raw_bytes.len < bpp) return;
     const off = (y * @as(usize, fb.width) + x) * bpp;
@@ -602,10 +566,11 @@ fn tightReadPalette(
     count: usize,
     out: *[256][4]u8,
 ) ClientError!void {
+    const bpp: usize = pf.bytesPerPixel();
+    if (bpp < 1 or bpp > 4 or tpixel.len > 4) return error.ProtocolError;
     const total = count * tpixel.len;
     const bytes = try readExactAlloc(client, total);
     defer client.allocator.free(bytes);
-    const bpp: usize = pf.bytesPerPixel();
     for (0..count) |i| {
         const px = bytes[i * tpixel.len ..][0..tpixel.len];
         if (tpixel.pure_rgb) {
@@ -687,6 +652,7 @@ fn applyTightPalette(
     const w: usize = rect.width;
     const h: usize = rect.height;
     const bpp: usize = fb.pixel_format.bytesPerPixel();
+    if (bpp < 1 or bpp > 4) return error.ProtocolError;
     const bits: usize = if (palette_count == 2) 1 else 8;
     const row_bytes = (w * bits + 7) / 8;
     if (data.len < row_bytes * h) return error.ProtocolError;
@@ -954,6 +920,27 @@ test "CPIXEL layout selects 3-byte low/high forms and fallback" {
     layout = cpixelLayout(sixteen);
     try std.testing.expectEqual(@as(usize, 2), layout.len);
     try std.testing.expectEqual(CpixelMode.same, layout.mode);
+}
+
+test "Tight gradient reconstructs RGB565 pixels" {
+    const pf = protocol.PixelFormat{
+        .bits_per_pixel = 16,
+        .depth = 16,
+        .big_endian = false,
+        .true_colour = true,
+        .red_max = 31,
+        .green_max = 63,
+        .blue_max = 31,
+        .red_shift = 11,
+        .green_shift = 5,
+        .blue_shift = 0,
+    };
+    var fb = try Framebuffer.init(std.testing.allocator, 2, 1, pf);
+    defer fb.deinit();
+    const filtered = [_]u8{ 0x00, 0x08, 0x00, 0x00 };
+    try applyTightGradient(&fb, .{ .x = 0, .y = 0, .width = 2, .height = 1, .encoding = .tight }, &filtered, tpixelLayout(pf), pf);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x08 }, fb.data[0..2]);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x08 }, fb.data[2..4]);
 }
 
 test "Tight gradient rejects 8bpp pixel formats" {

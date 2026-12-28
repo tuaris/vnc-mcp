@@ -3272,13 +3272,13 @@ test "compressed encoding errors fail closed and retire the stream" {
         try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
         try std.testing.expect(conn.client.torn_down);
     }
-    {
+    for ([_]u8{ 0xA0, 0xE0 }) |ctl| {
         var conn = try testConnect(allocator, 4, 4);
         defer conn.deinit();
         // Tight WITHOUT zlib (0xA0/0xE0) is not advertised and rejected.
         try testUpdateStart(conn.server, 1);
         try testRectHeader(conn.server, 0, 0, 4, 4, 7);
-        try writeServer(conn.server, &[_]u8{0xA0});
+        try writeServer(conn.server, &[_]u8{ctl});
         try std.testing.expectError(error.UnsupportedEncoding, conn.client.receiveUpdate());
         try std.testing.expect(conn.client.torn_down);
     }
@@ -3320,4 +3320,53 @@ test "compressed encoding errors fail closed and retire the stream" {
         try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
         try std.testing.expect(conn.client.torn_down);
     }
+    for ([_]u8{ 17, 129, 128, 130 }) |mode| {
+        var conn = try testConnect(allocator, 2, 2);
+        defer conn.deinit();
+        var comp = TestDeflate{};
+        try comp.init();
+        defer comp.deinit();
+        var payload = std.ArrayList(u8).empty;
+        defer payload.deinit(allocator);
+        if (mode == 17 or mode == 129) {
+            try payload.append(allocator, mode);
+        } else if (mode == 128) {
+            // Plain RLE run of 6 pixels on a 1-pixel tile overruns.
+            try payload.appendSlice(allocator, &[_]u8{ 128, 1, 2, 3, 5 });
+        } else {
+            // Palette RLE run of 6 pixels on a 1-pixel tile overruns.
+            try payload.appendSlice(allocator, &[_]u8{ 130, 1, 2, 3, 4, 5, 6, 0x80, 5 });
+        }
+        const z = try comp.syncFlush(allocator, payload.items);
+        defer allocator.free(z);
+        try testUpdateStart(conn.server, 1);
+        try testRectHeader(conn.server, 0, 0, 1, 1, 16);
+        try testWriteU32(conn.server, @intCast(z.len));
+        try writeServer(conn.server, z);
+        try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
+        try std.testing.expect(conn.client.torn_down);
+    }
+    {
+        var conn = try testConnect(allocator, 4, 4);
+        defer conn.deinit();
+        // Out-of-bounds ZRLE rectangle fails before consuming payload.
+        try testUpdateStart(conn.server, 1);
+        try testRectHeader(conn.server, 3, 3, 2, 2, 16);
+        try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
+        try std.testing.expect(conn.client.torn_down);
+    }
+}
+
+test "Tight palette rejects unsupported bits-per-pixel without panicking" {
+    const allocator = std.testing.allocator;
+    var pf = protocol.PixelFormat.default_rgb888;
+    pf.bits_per_pixel = 40;
+    pf.depth = 30;
+    var conn = try testConnectPf(allocator, 2, 2, pf);
+    defer conn.deinit();
+    try testUpdateStart(conn.server, 1);
+    try testRectHeader(conn.server, 0, 0, 2, 2, 7);
+    try writeServer(conn.server, &[_]u8{ 0x40, 0x01, 0x01 });
+    try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
+    try std.testing.expect(conn.client.torn_down);
 }
