@@ -108,6 +108,11 @@ const CapabilityMemo = struct {
 };
 threadlocal var tls_capability_memo: ?*CapabilityMemo = null;
 
+/// Active vnc_batch shared deadline (0 outside a batch). Tools with bounded
+/// helper waits (such as vnc_wait_for_window) clamp their agent-side timeout
+/// against this so a batch step returns before the server's hard deadline.
+threadlocal var tls_batch_deadline_ns: u64 = 0;
+
 /// A negotiation outcome for one stream generation. entry is set for a
 /// validated or legacy-unsupported response (retained); generation is set for
 /// any response received, including an uncached invalid reply that allows
@@ -3759,6 +3764,9 @@ fn toolBatch(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     }
 
     const deadline = toolDeadlineNs(multi_step_budget_ns);
+    const previous_batch_deadline = tls_batch_deadline_ns;
+    tls_batch_deadline_ns = deadline;
+    defer tls_batch_deadline_ns = previous_batch_deadline;
     const image_b64_cap = test_batch_max_image_b64_bytes orelse batch_max_image_b64_bytes;
     const total_steps = parsed_steps.items.len;
     var executed: usize = 0;
@@ -7233,6 +7241,37 @@ fn toolManageWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
     return helperResponseContent(allocator, response);
 }
 
+fn validateWindowSelectorArgs(allocator: std.mem.Allocator, args: std.json.ObjectMap) !?JsonValue {
+    var has_window_id = false;
+    var has_other = false;
+    const string_fields = [_][]const u8{ "window_id", "title", "class" };
+    for (string_fields) |key| {
+        if (args.get(key)) |value| {
+            if (value != .string or value.string.len == 0) {
+                const msg = try std.fmt.allocPrint(allocator, "Invalid '{s}' (expected non-empty string)", .{key});
+                return try errorTextContent(allocator, msg);
+            }
+            if (std.mem.eql(u8, key, "window_id")) {
+                has_window_id = true;
+            } else {
+                has_other = true;
+            }
+        }
+    }
+    if (args.get("pid")) |_| {
+        const pid = getInt(args, "pid") orelse return try errorTextContent(allocator, "Invalid 'pid' (expected positive integer)");
+        if (pid <= 0) return try errorTextContent(allocator, "Invalid 'pid' (expected positive integer)");
+        has_other = true;
+    }
+    if (has_window_id and has_other) {
+        return try errorTextContent(allocator, "Invalid 'window_id' (cannot combine with title/class/pid)");
+    }
+    if (!has_window_id and !has_other) {
+        return try errorTextContent(allocator, "Provide window_id or at least one of: title, class, pid");
+    }
+    return null;
+}
+
 fn appendWindowSelectorFields(
     allocator: std.mem.Allocator,
     parts: *std.ArrayList(u8),
@@ -7279,15 +7318,15 @@ fn appendIntField(
 }
 
 fn toolMoveWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
-    const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
-    const x = getInt(args, "x") orelse return error.InvalidArgument;
-    const y = getInt(args, "y") orelse return error.InvalidArgument;
+    const args = if (arguments) |a| (if (a == .object) a.object else return errorTextContent(allocator, "vnc_move_window arguments must be an object")) else return errorTextContent(allocator, "vnc_move_window requires an arguments object");
+    if (try validateWindowSelectorArgs(allocator, args)) |err| return err;
+    const x = getInt(args, "x") orelse return errorTextContent(allocator, "Missing or invalid 'x' (expected integer)");
+    const y = getInt(args, "y") orelse return errorTextContent(allocator, "Missing or invalid 'y' (expected integer)");
 
     var parts = std.ArrayList(u8){};
     defer parts.deinit(allocator);
     var first = true;
-    const selectors = try appendWindowSelectorFields(allocator, &parts, args, &first);
-    if (selectors == 0) return errorTextContent(allocator, "Provide window_id or at least one of: title, class, pid");
+    _ = try appendWindowSelectorFields(allocator, &parts, args, &first);
     try appendIntField(allocator, &parts, &first, "x", x);
     try appendIntField(allocator, &parts, &first, "y", y);
 
@@ -7299,15 +7338,15 @@ fn toolMoveWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
 }
 
 fn toolResizeWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
-    const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
-    const w = getInt(args, "w") orelse return error.InvalidArgument;
-    const h = getInt(args, "h") orelse return error.InvalidArgument;
+    const args = if (arguments) |a| (if (a == .object) a.object else return errorTextContent(allocator, "vnc_resize_window arguments must be an object")) else return errorTextContent(allocator, "vnc_resize_window requires an arguments object");
+    if (try validateWindowSelectorArgs(allocator, args)) |err| return err;
+    const w = getInt(args, "w") orelse return errorTextContent(allocator, "Missing or invalid 'w' (expected integer)");
+    const h = getInt(args, "h") orelse return errorTextContent(allocator, "Missing or invalid 'h' (expected integer)");
 
     var parts = std.ArrayList(u8){};
     defer parts.deinit(allocator);
     var first = true;
-    const selectors = try appendWindowSelectorFields(allocator, &parts, args, &first);
-    if (selectors == 0) return errorTextContent(allocator, "Provide window_id or at least one of: title, class, pid");
+    _ = try appendWindowSelectorFields(allocator, &parts, args, &first);
     try appendIntField(allocator, &parts, &first, "w", w);
     try appendIntField(allocator, &parts, &first, "h", h);
 
@@ -7319,23 +7358,54 @@ fn toolResizeWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
 }
 
 fn toolWaitForWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
-    const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
+    const args = if (arguments) |a| (if (a == .object) a.object else return errorTextContent(allocator, "vnc_wait_for_window arguments must be an object")) else return errorTextContent(allocator, "vnc_wait_for_window requires an arguments object");
+    if (try validateWindowSelectorArgs(allocator, args)) |err| return err;
     var timeout_ms: i64 = 10000;
-    if (getInt(args, "timeout_ms")) |t| {
+    if (args.get("timeout_ms") != null) {
+        const t = getInt(args, "timeout_ms") orelse return errorTextContent(allocator, "Invalid timeout_ms (expected 1 to 60000)");
         if (t < 1 or t > 60000) return errorTextContent(allocator, "Invalid timeout_ms (expected 1 to 60000)");
         timeout_ms = t;
     }
 
+    const shared_deadline = blk: {
+        var d: u64 = 0;
+        if (tls_batch_deadline_ns != 0) d = tls_batch_deadline_ns;
+        if (tls_cancel) |c| {
+            if (c.deadline_ns != 0 and (d == 0 or c.deadline_ns < d)) d = c.deadline_ns;
+        }
+        if (d == 0) d = nowNs() + (@as(u64, @intCast(timeout_ms)) + 10) * std.time.ns_per_s;
+        break :blk d;
+    };
+    if (callCancelled() or deadlineExpired(shared_deadline)) {
+        return errorTextContent(allocator, "ERROR: window wait was not sent because the batch or tool deadline expired. No action was taken.");
+    }
+    const safety_ns: u64 = std.time.ns_per_s;
+    const remaining_ns = deadlineRemainingNs(shared_deadline);
+    if (remaining_ns <= safety_ns) {
+        return errorTextContent(allocator, "ERROR: window wait was not sent because less than 1 second remains before the batch or tool deadline. No action was taken.");
+    }
+    const requested_ns = @as(u64, @intCast(timeout_ms)) * std.time.ns_per_ms;
+    const available_ns = remaining_ns - safety_ns;
+    const effective_timeout_ms: i64 = if (requested_ns <= available_ns)
+        timeout_ms
+    else
+        @intCast(@max(@as(u64, 1), available_ns / std.time.ns_per_ms));
+
     var parts = std.ArrayList(u8){};
     defer parts.deinit(allocator);
     var first = true;
-    const selectors = try appendWindowSelectorFields(allocator, &parts, args, &first);
-    if (selectors == 0) return errorTextContent(allocator, "Provide window_id or at least one of: title, class, pid");
-    try appendIntField(allocator, &parts, &first, "timeout_ms", timeout_ms);
+    _ = try appendWindowSelectorFields(allocator, &parts, args, &first);
+    try appendIntField(allocator, &parts, &first, "timeout_ms", effective_timeout_ms);
 
-    const timeout_secs: u32 = @intCast(@min(@as(i64, 70), @divTrunc(timeout_ms + 999, 1000) + 5));
-    const response = callHelperWithTimeout(allocator, arguments, "wait_for_window", parts.items, timeout_secs) catch |err| {
+    const timeout_secs: u32 = @intCast(@min(@as(i64, 70), @divTrunc(effective_timeout_ms + 999, 1000) + 5));
+    const helper_deadline_ns = @min(
+        shared_deadline,
+        nowNs() + (@as(u64, @intCast(effective_timeout_ms)) + 3) * std.time.ns_per_s,
+    );
+    const response = callHelperWithDeadline(allocator, arguments, "wait_for_window", parts.items, timeout_secs, helper_deadline_ns) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
+        if (err == error.CallCancelled) return errorTextContent(allocator, "ERROR: window wait was cancelled or reached the batch/tool deadline before completion. No action was taken.");
+        if (err == error.ReadTimeout) return errorTextContent(allocator, "ERROR: window wait timed out without an agent reply (the wait is read-only and did not change the desktop).");
         return helperErr(allocator, err);
     };
     return helperResponseContent(allocator, response);
@@ -10377,6 +10447,7 @@ const TestAgent = struct {
     active_window_resp: ?[]const u8 = null,
     cursor_resp: ?[]const u8 = null,
     window_list_resp: ?[]const u8 = null,
+    window_ops_resp: ?[]const u8 = null,
     ui_tree_resp: ?[]const u8 = null,
     ui_snapshot_resp: ?[]const u8 = null,
     browser_state_resp: ?[]const u8 = null,
@@ -10597,6 +10668,8 @@ const TestAgent = struct {
                     resp = self.cursor_resp orelse "{\"status\":\"ok\",\"data\":{\"x\":0,\"y\":0}}\n";
                 } else if (hasCommand(req, "window_list")) {
                     resp = self.window_list_resp orelse "{\"status\":\"ok\",\"data\":{\"windows\":[]}}\n";
+                } else if (hasCommand(req, "move_window") or hasCommand(req, "resize_window") or hasCommand(req, "wait_for_window")) {
+                    resp = self.window_ops_resp orelse "{\"status\":\"ok\"}\n";
                 } else if (hasCommand(req, "ui_tree")) {
                     resp = self.ui_tree_resp orelse "{\"status\":\"ok\",\"data\":{\"name\":\"Root\",\"controlType\":\"Window\",\"automationId\":\"\",\"className\":\"Notepad\",\"isEnabled\":true,\"x\":0,\"y\":0,\"w\":100,\"h\":100,\"children\":[]}}\n";
                 } else if (hasCommand(req, "ui_snapshot")) {
@@ -19660,14 +19733,108 @@ test "window move, resize and wait tools build agent requests" {
     const wait_req = agent.findRequest("\"command\":\"wait_for_window\"") orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOf(u8, wait_req, "\"class\":\"Notepad\",\"timeout_ms\":250") != null);
 
+    var before = agent.requestCount();
     const no_selector = try handleTool(a, "vnc_move_window", try testArgs(a, "{\"x\":1,\"y\":2}"));
     try std.testing.expect(no_selector.object.get("isError").?.bool);
     try std.testing.expect(std.mem.indexOf(u8, resultText(no_selector), "Provide window_id") != null);
+    try std.testing.expectEqual(before, agent.requestCount());
 
     const bad_timeout = try handleTool(a, "vnc_wait_for_window", try testArgs(a, "{\"title\":\"Notepad\",\"timeout_ms\":60001}"));
     try std.testing.expect(bad_timeout.object.get("isError").?.bool);
     try std.testing.expect(std.mem.indexOf(u8, resultText(bad_timeout), "Invalid timeout_ms") != null);
-    try std.testing.expect(agent.findRequest("\"command\":\"wait_for_window\"").?.len > 0);
+    try std.testing.expectEqual(before, agent.requestCount());
+
+    const wrong_timeout_type = try handleTool(a, "vnc_wait_for_window", try testArgs(a, "{\"title\":\"Notepad\",\"timeout_ms\":\"500\"}"));
+    try std.testing.expect(wrong_timeout_type.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(wrong_timeout_type), "Invalid timeout_ms") != null);
+    try std.testing.expectEqual(before, agent.requestCount());
+
+    const combined_selector = try handleTool(a, "vnc_move_window", try testArgs(a, "{\"window_id\":\"w-0123456789abcdef\",\"title\":\"Notepad\",\"x\":1,\"y\":2}"));
+    try std.testing.expect(combined_selector.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(combined_selector), "cannot combine") != null);
+    try std.testing.expectEqual(before, agent.requestCount());
+
+    const empty_title = try handleTool(a, "vnc_resize_window", try testArgs(a, "{\"title\":\"\",\"w\":300,\"h\":200}"));
+    try std.testing.expect(empty_title.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(empty_title), "Invalid 'title'") != null);
+    try std.testing.expectEqual(before, agent.requestCount());
+
+    const missing_x = try handleTool(a, "vnc_move_window", try testArgs(a, "{\"title\":\"Notepad\",\"y\":2}"));
+    try std.testing.expect(missing_x.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(missing_x), "Missing or invalid 'x'") != null);
+    try std.testing.expectEqual(before, agent.requestCount());
+
+    // Default wait timeout is sent explicitly so the agent default cannot
+    // drift from the MCP schema.
+    const default_wait = try handleTool(a, "vnc_wait_for_window", try testArgs(a, "{\"title\":\"Notepad\"}"));
+    try std.testing.expect(default_wait.object.get("isError") == null);
+    try std.testing.expectEqual(before + 1, agent.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, agent.recordedRequest(before), "\"title\":\"Notepad\",\"timeout_ms\":10000") != null);
+    before = agent.requestCount();
+
+    // Structured agent errors propagate through the new handlers.
+    agent.window_ops_resp = "{\"status\":\"error\",\"message\":\"Timed out waiting for matching window after 100 ms\"}\n";
+    const timed = try handleTool(a, "vnc_wait_for_window", try testArgs(a, "{\"title\":\"Notepad\",\"timeout_ms\":100}"));
+    try std.testing.expect(timed.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(timed), "Timed out waiting") != null);
+    agent.window_ops_resp = null;
+    before = agent.requestCount();
+
+    // New tools are valid vnc_batch steps.
+    const batch_res = try handleTool(a, "vnc_batch", try testArgs(
+        a,
+        "{\"steps\":[" ++
+            "{\"tool\":\"move_window\",\"arguments\":{\"window_id\":\"w-0123456789abcdef\",\"x\":1,\"y\":2}}," ++
+            "{\"tool\":\"resize_window\",\"arguments\":{\"title\":\"Notepad\",\"w\":300,\"h\":200}}," ++
+            "{\"tool\":\"wait_for_window\",\"arguments\":{\"class\":\"Notepad\",\"timeout_ms\":250}}" ++
+            "]}",
+    ));
+    try std.testing.expect(batch_res.object.get("isError") == null);
+    const batch_summary = try parseBatchSummary(a, batch_res);
+    try std.testing.expectEqual(@as(i64, 3), batch_summary.object.get("executed").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), batch_summary.object.get("succeeded").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), batch_summary.object.get("failed").?.integer);
+    before = agent.requestCount();
+
+    // A batch wait is clamped to the remaining shared deadline (one second
+    // safety margin) and a wait with too little budget is rejected before
+    // sending instead of racing the server's hard timeout.
+    var cancel = CallCancel{};
+    defer cancel.deinit();
+    cancel.deadline_ns = nowNs() + 3 * std.time.ns_per_s;
+    beginCallTracking(&cancel);
+    defer beginCallTracking(null);
+
+    const clamped_res = try handleTool(a, "vnc_batch", try testArgs(
+        a,
+        "{\"steps\":[{\"tool\":\"wait_for_window\",\"arguments\":{\"title\":\"Notepad\",\"timeout_ms\":60000}}]}",
+    ));
+    try std.testing.expect(clamped_res.object.get("isError") == null);
+    try std.testing.expectEqual(before + 1, agent.requestCount());
+    const clamped_req = agent.recordedRequest(before);
+    const timeout_marker = "\"timeout_ms\":";
+    const tpos = std.mem.indexOf(u8, clamped_req, timeout_marker) orelse return error.TestUnexpectedResult;
+    var tend = tpos + timeout_marker.len;
+    while (tend < clamped_req.len and clamped_req[tend] >= '0' and clamped_req[tend] <= '9') : (tend += 1) {}
+    const sent_timeout = try std.fmt.parseInt(i64, clamped_req[tpos + timeout_marker.len .. tend], 10);
+    try std.testing.expect(sent_timeout > 1000 and sent_timeout < 3000);
+    before = agent.requestCount();
+
+    cancel.deadline_ns = nowNs() + 500 * std.time.ns_per_ms;
+    const too_late = try handleTool(a, "vnc_batch", try testArgs(
+        a,
+        "{\"steps\":[{\"tool\":\"wait_for_window\",\"arguments\":{\"title\":\"Notepad\",\"timeout_ms\":10000}},{\"wait_ms\":0}]}",
+    ));
+    try std.testing.expect(too_late.object.get("isError").?.bool);
+    const too_late_summary = try parseBatchSummary(a, too_late);
+    const too_late_steps = too_late_summary.object.get("steps").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), too_late_steps.len);
+    try std.testing.expectEqualStrings("error", too_late_steps[0].object.get("status").?.string);
+    const too_late_text = too_late_steps[0].object.get("summary").?.string;
+    try std.testing.expect(std.mem.indexOf(u8, too_late_text, "batch or tool deadline") != null);
+    try std.testing.expect(std.mem.indexOf(u8, too_late_text, "lost") == null);
+    try std.testing.expect(std.mem.indexOf(u8, too_late_text, "verify its effect") == null);
+    try std.testing.expectEqual(before, agent.requestCount());
 }
 
 test "window operation tools are capability gated" {
@@ -19719,7 +19886,13 @@ test "window operation tools are capability gated" {
     try std.testing.expect(std.mem.indexOf(u8, resultText(moved), "does not advertise this command") != null);
     try std.testing.expect(agent.findRequest("\"command\":\"move_window\"") == null);
 
+    const resized = try handleTool(a, "vnc_resize_window", try testArgs(a, "{\"title\":\"Notepad\",\"w\":300,\"h\":200}"));
+    try std.testing.expect(resized.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(resized), "does not advertise this command") != null);
+    try std.testing.expect(agent.findRequest("\"command\":\"resize_window\"") == null);
+
     const waited = try handleTool(a, "vnc_wait_for_window", try testArgs(a, "{\"class\":\"Notepad\",\"timeout_ms\":50}"));
     try std.testing.expect(waited.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(waited), "does not advertise this command") != null);
     try std.testing.expect(agent.findRequest("\"command\":\"wait_for_window\"") == null);
 }

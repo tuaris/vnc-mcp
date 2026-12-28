@@ -273,8 +273,8 @@
         "title": {"type": "string", "description": "substring match"},
         "class": {"type": "string", "description": "exact match"},
         "pid": {"type": "integer"},
-        "x": {"type": "integer", "description": "target left edge"},
-        "y": {"type": "integer", "description": "target top edge"},
+        "x": {"type": "integer", "description": "target left edge", "minimum": -1000000, "maximum": 1000000},
+        "y": {"type": "integer", "description": "target top edge", "minimum": -1000000, "maximum": 1000000},
         "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
       },
       "required": ["x", "y"]
@@ -290,8 +290,8 @@
         "title": {"type": "string", "description": "substring match"},
         "class": {"type": "string", "description": "exact match"},
         "pid": {"type": "integer"},
-        "w": {"type": "integer", "description": "target width"},
-        "h": {"type": "integer", "description": "target height"},
+        "w": {"type": "integer", "description": "target width", "minimum": 1, "maximum": 1000000},
+        "h": {"type": "integer", "description": "target height", "minimum": 1, "maximum": 1000000},
         "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
       },
       "required": ["w", "h"]
