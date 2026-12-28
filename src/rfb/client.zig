@@ -13,6 +13,9 @@ pub const TestSendPhase = enum { admitted, submitted };
 /// released on success.
 pub var test_send_hook: ?*const fn (phase: TestSendPhase, data: []const u8) void = null;
 
+const initial_encodings = [_]protocol.EncodingType{ .tight, .zrle, .zlib, .raw };
+const cursor_encodings = [_]protocol.EncodingType{ .tight, .zrle, .zlib, .raw, .cursor };
+
 pub const ClientError = error{
     ConnectionFailed,
     VersionMismatch,
@@ -483,6 +486,9 @@ pub const Client = struct {
     /// Absolute monotonic I/O deadline for bounded acquisition/capture
     /// phases (0 = no deadline, preserve the socket's default timeout).
     read_deadline_ns: u64 = 0,
+    /// Persistent RFB compression stream state (Zlib/ZRLE/Tight), lazily
+    /// allocated on the first compressed rectangle and freed on disconnect.
+    compressed: ?*encodings.Decoder = null,
 
     pub fn setReadDeadline(self: *Client, deadline_ns: u64) void {
         self.read_deadline_ns = deadline_ns;
@@ -674,6 +680,11 @@ pub const Client = struct {
         if (self.cursor) |*c| {
             c.deinit();
             self.cursor = null;
+        }
+        if (self.compressed) |decoder| {
+            decoder.deinit();
+            self.allocator.destroy(decoder);
+            self.compressed = null;
         }
         self.pending_updates.deinit(self.allocator);
         self.connected.store(false, .release);
@@ -1038,13 +1049,14 @@ pub const Client = struct {
         // SetPixelFormat to confirm (TightVNC requires explicit confirmation)
         try self.setPixelFormat(server_pf);
 
-        // Raw for screen content. The cursor pseudo-encoding is enabled
-        // lazily by enableCursorEncoding: servers such as LibVNCServer stop
-        // drawing the cursor into Raw pixels once they see -239, so
-        // requesting it before any position estimate exists would lose the
-        // server-rendered pointer from captures (read-only sessions and the
-        // first frames after a connect or reconnect).
-        try self.setEncodings(&[_]protocol.EncodingType{.raw});
+        // Prefer compressed encodings when the server supports them, keeping
+        // Raw as the universal fallback. The cursor pseudo-encoding is
+        // enabled lazily by enableCursorEncoding: servers such as
+        // LibVNCServer stop drawing the cursor into Raw pixels once they see
+        // -239, so requesting it before any position estimate exists would
+        // lose the server-rendered pointer from captures (read-only sessions
+        // and the first frames after a connect or reconnect).
+        try self.setEncodings(&initial_encodings);
 
         // Allocate framebuffer
         self.framebuffer = try Framebuffer.init(self.allocator, self.width, self.height, self.pixel_format);
@@ -1249,6 +1261,27 @@ pub const Client = struct {
                     // must not count toward full-coverage detection.
                     covered +|= @as(u64, rect.width) * @as(u64, rect.height);
                     try encodings.decodeRaw(self, fb, rect);
+                },
+                .zlib => {
+                    covered +|= @as(u64, rect.width) * @as(u64, rect.height);
+                    encodings.decodeZlib(self, fb, rect) catch |err| {
+                        self.retire();
+                        return err;
+                    };
+                },
+                .zrle => {
+                    covered +|= @as(u64, rect.width) * @as(u64, rect.height);
+                    encodings.decodeZrle(self, fb, rect) catch |err| {
+                        self.retire();
+                        return err;
+                    };
+                },
+                .tight => {
+                    covered +|= @as(u64, rect.width) * @as(u64, rect.height);
+                    encodings.decodeTight(self, fb, rect) catch |err| {
+                        self.retire();
+                        return err;
+                    };
                 },
                 .cursor => {
                     try encodings.decodeCursor(self, fb, rect);
@@ -1577,7 +1610,7 @@ pub const Client = struct {
     /// keep showing it. Idempotent per connection.
     pub fn enableCursorEncoding(self: *Client) ClientError!void {
         if (self.cursor_encoding_on) return;
-        try self.setEncodings(&[_]protocol.EncodingType{ .raw, .cursor });
+        try self.setEncodings(&cursor_encodings);
         self.cursor_encoding_on = true;
     }
 
@@ -2019,7 +2052,7 @@ fn hsConnectThread(r: *HsResult, allocator: std.mem.Allocator, port: u16) void {
     }
 }
 
-test "handshake negotiates Raw only, cursor encoding stays lazy" {
+test "handshake negotiates compressed encodings with Raw fallback, cursor stays lazy" {
     const allocator = std.testing.allocator;
     const addr = try std.net.Address.parseIp4("127.0.0.1", 0);
     var listener = try addr.listen(.{});
@@ -2058,14 +2091,17 @@ test "handshake negotiates Raw only, cursor encoding stays lazy" {
     try readExactStream(accepted.stream, &enc_hdr);
     try std.testing.expectEqual(@as(u8, 2), enc_hdr[0]); // set_encodings
     const n_enc = std.mem.readInt(u16, enc_hdr[2..4], .big);
-    // Raw only: requesting -239 up front would make LibVNCServer-class
-    // servers stop drawing the cursor into Raw pixels before the client has
-    // a position to draw it at.
-    try std.testing.expectEqual(@as(u16, 1), n_enc);
+    // Tight/ZRLE/Zlib preferred ahead of Raw; requesting -239 up front would
+    // make LibVNCServer-class servers stop drawing the cursor into Raw pixels
+    // before the client has a position to draw it at.
+    try std.testing.expectEqual(@as(u16, 4), n_enc);
     var enc_body = try allocator.alloc(u8, n_enc * 4);
     defer allocator.free(enc_body);
     try readExactStream(accepted.stream, enc_body);
-    try std.testing.expectEqual(@as(i32, 0), std.mem.readInt(i32, enc_body[0..4], .big));
+    const want_enc = [_]i32{ 7, 16, 6, 0 };
+    for (want_enc, 0..) |want, idx| {
+        try std.testing.expectEqual(want, std.mem.readInt(i32, enc_body[idx * 4 ..][0..4], .big));
+    }
 
     accepted.stream.close();
     thread.join();
@@ -2107,11 +2143,13 @@ test "cursor encoding enabled lazily, first capture keeps the server-rendered cu
     try conn.client.enableCursorEncoding();
     var enc_hdr: [4]u8 = undefined;
     try readExactStream(conn.server, &enc_hdr);
-    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, enc_hdr[2..4], .big));
-    var enc_body: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, enc_hdr[2..4], .big));
+    var enc_body: [20]u8 = undefined;
     try readExactStream(conn.server, &enc_body);
-    try std.testing.expectEqual(@as(i32, 0), std.mem.readInt(i32, enc_body[0..4], .big));
-    try std.testing.expectEqual(@as(i32, -239), std.mem.readInt(i32, enc_body[4..8], .big));
+    const want_enc = [_]i32{ 7, 16, 6, 0, -239 };
+    for (want_enc, 0..) |want, idx| {
+        try std.testing.expectEqual(want, std.mem.readInt(i32, enc_body[idx * 4 ..][0..4], .big));
+    }
 
     // The shape now arrives and is stamped at the commanded position.
     const white4 = [_]u8{ 0xFF, 0xFF, 0xFF, 0x00 } ** 4;
@@ -2534,17 +2572,22 @@ test "SetEncodings entry expiry retires the desynchronized stream" {
     defer conn.deinit();
     conn.client.connected.store(true, .release);
     conn.client.setReadDeadline(monotonic.nowNs() + 80 * std.time.ns_per_ms);
-    // Calls: header, raw entry, cursor entry.
-    ClientWaitGate.reset(3);
+    // Calls: header, tight, ZRLE, Zlib, raw (blocks), cursor.
+    ClientWaitGate.reset(5);
     try std.testing.expectError(error.Disconnected, conn.client.enableCursorEncoding());
-    try std.testing.expectEqual(@as(u32, 3), ClientWaitGate.calls);
+    try std.testing.expectEqual(@as(u32, 5), ClientWaitGate.calls);
     try std.testing.expect(!conn.client.cursor_encoding_on);
     try std.testing.expect(!conn.client.connected.load(.acquire));
     try std.testing.expect(conn.client.shut_down.load(.acquire));
     try std.testing.expect(conn.client.torn_down);
     var wire: [32]u8 = undefined;
     const n = readPeerAvailable(conn.server, &wire);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 2, 0, 0, 2, 0, 0, 0, 0 }, wire[0..n]);
+    try std.testing.expectEqualSlices(u8, &[_]u8{
+        2, 0, 0, 5,
+        0, 0, 0, 7,
+        0, 0, 0, 16,
+        0, 0, 0, 6,
+    }, wire[0..n]);
 }
 
 test "cursor highlight draws pointer beacon and metadata follows pointer estimate" {
@@ -2703,4 +2746,627 @@ test "RFB write backpressure honors the absolute I/O deadline" {
     try std.testing.expect(stopped);
     const elapsed_ms = (monotonic.nowNs() - started) / std.time.ns_per_ms;
     try std.testing.expect(elapsed_ms < 1000);
+}
+
+const TestDeflate = struct {
+    const c = @cImport({
+        @cInclude("zlib.h");
+    });
+
+    strm: c.z_stream = std.mem.zeroes(c.z_stream),
+    active: bool = false,
+
+    fn init(self: *TestDeflate) !void {
+        self.strm = std.mem.zeroes(c.z_stream);
+        const rc = c.deflateInit_(&self.strm, c.Z_DEFAULT_COMPRESSION, c.ZLIB_VERSION, @intCast(@sizeOf(c.z_stream)));
+        if (rc != c.Z_OK) return error.TestUnexpectedResult;
+        self.active = true;
+    }
+
+    fn deinit(self: *TestDeflate) void {
+        if (self.active) {
+            _ = c.deflateEnd(&self.strm);
+            self.active = false;
+        }
+    }
+
+    fn reset(self: *TestDeflate) !void {
+        if (c.deflateReset(&self.strm) != c.Z_OK) return error.TestUnexpectedResult;
+    }
+
+    fn syncFlush(self: *TestDeflate, allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+        self.strm.next_in = @constCast(input.ptr);
+        self.strm.avail_in = @intCast(input.len);
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        var chunk: [4096]u8 = undefined;
+        while (true) {
+            self.strm.next_out = @ptrCast(&chunk);
+            self.strm.avail_out = chunk.len;
+            const rc = c.deflate(&self.strm, c.Z_SYNC_FLUSH);
+            if (rc != c.Z_OK) return error.TestUnexpectedResult;
+            const n = chunk.len - self.strm.avail_out;
+            if (n > 0) try out.appendSlice(allocator, chunk[0..n]);
+            if (self.strm.avail_in == 0 and self.strm.avail_out != 0) break;
+        }
+        return out.toOwnedSlice(allocator);
+    }
+};
+
+fn testUpdateStart(s: std.net.Stream, rects: u16) !void {
+    var msg: [4]u8 = undefined;
+    msg[0] = 0;
+    msg[1] = 0;
+    std.mem.writeInt(u16, msg[2..4], rects, .big);
+    try writeServer(s, &msg);
+}
+
+fn testRectHeader(s: std.net.Stream, x: u16, y: u16, w: u16, h: u16, encoding: i32) !void {
+    var msg: [12]u8 = undefined;
+    std.mem.writeInt(u16, msg[0..2], x, .big);
+    std.mem.writeInt(u16, msg[2..4], y, .big);
+    std.mem.writeInt(u16, msg[4..6], w, .big);
+    std.mem.writeInt(u16, msg[6..8], h, .big);
+    std.mem.writeInt(i32, msg[8..12], encoding, .big);
+    try writeServer(s, &msg);
+}
+
+fn testWriteU32(s: std.net.Stream, v: u32) !void {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, v, .big);
+    try writeServer(s, &buf);
+}
+
+fn testAppendCompactLen(list: *std.ArrayList(u8), allocator: std.mem.Allocator, len: usize) !void {
+    if (len <= 0x7F) {
+        try list.append(allocator, @intCast(len));
+    } else if (len <= 0x3FFF) {
+        try list.append(allocator, @intCast(0x80 | (len & 0x7F)));
+        try list.append(allocator, @intCast((len >> 7) & 0x7F));
+    } else {
+        try list.append(allocator, @intCast(0x80 | (len & 0x7F)));
+        try list.append(allocator, @intCast(0x80 | ((len >> 7) & 0x7F)));
+        try list.append(allocator, @intCast((len >> 14) & 0xFF));
+    }
+}
+
+fn testRawPixelRgb(r: u8, g: u8, b: u8) [4]u8 {
+    return .{ b, g, r, 0 };
+}
+
+fn testCpixelRgb(r: u8, g: u8, b: u8) [3]u8 {
+    return .{ b, g, r };
+}
+
+test "Zlib encoding decodes rectangles across a persistent stream" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 8, 8);
+    defer conn.deinit();
+    var comp = TestDeflate{};
+    try comp.init();
+    defer comp.deinit();
+
+    const raw1 = try allocator.alloc(u8, 4 * 4 * 4);
+    defer allocator.free(raw1);
+    for (0..4) |y| {
+        for (0..4) |x| {
+            const px = testRawPixelRgb(10 + @as(u8, @intCast(x * 10)), 20, 30 + @as(u8, @intCast(y * 10)));
+            @memcpy(raw1[(y * 4 + x) * 4 ..][0..4], &px);
+        }
+    }
+    const z1 = try comp.syncFlush(allocator, raw1);
+    defer allocator.free(z1);
+    try testUpdateStart(conn.server, 1);
+    try testRectHeader(conn.server, 0, 0, 4, 4, 6);
+    try testWriteU32(conn.server, @intCast(z1.len));
+    try writeServer(conn.server, z1);
+    _ = try conn.client.receiveUpdate();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 10, 20, 30 }, &conn.client.framebuffer.?.getPixelRgb(0, 0));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 40, 20, 60 }, &conn.client.framebuffer.?.getPixelRgb(3, 3));
+
+    const raw2 = try allocator.alloc(u8, 4 * 4 * 4);
+    defer allocator.free(raw2);
+    for (0..4) |y| {
+        for (0..4) |x| {
+            const px = testRawPixelRgb(200, 210, 220);
+            @memcpy(raw2[(y * 4 + x) * 4 ..][0..4], &px);
+        }
+    }
+    const z2 = try comp.syncFlush(allocator, raw2);
+    defer allocator.free(z2);
+    try testUpdateStart(conn.server, 1);
+    try testRectHeader(conn.server, 4, 4, 4, 4, 6);
+    try testWriteU32(conn.server, @intCast(z2.len));
+    try writeServer(conn.server, z2);
+    _ = try conn.client.receiveUpdate();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 200, 210, 220 }, &conn.client.framebuffer.?.getPixelRgb(7, 7));
+    // The first rectangle stays intact and the same zlib stream was continued.
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 10, 20, 30 }, &conn.client.framebuffer.?.getPixelRgb(0, 0));
+}
+
+test "ZRLE encoding decodes tile subencodings and persistent stream" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 70, 8);
+    defer conn.deinit();
+    var comp = TestDeflate{};
+    try comp.init();
+    defer comp.deinit();
+
+    const SendZrle = struct {
+        fn send(tc: *TestConn, compressor: *TestDeflate, ally: std.mem.Allocator, x: u16, y: u16, w: u16, h: u16, payload: []const u8) !void {
+            const z = try compressor.syncFlush(ally, payload);
+            defer ally.free(z);
+            try testUpdateStart(tc.server, 1);
+            try testRectHeader(tc.server, x, y, w, h, 16);
+            try testWriteU32(tc.server, @intCast(z.len));
+            try writeServer(tc.server, z);
+            _ = try tc.client.receiveUpdate();
+        }
+    };
+
+    var payload = std.ArrayList(u8).empty;
+    defer payload.deinit(allocator);
+
+    // Solid tile.
+    try payload.append(allocator, 1);
+    const red = testCpixelRgb(255, 0, 0);
+    try payload.appendSlice(allocator, &red);
+    try SendZrle.send(&conn, &comp, allocator, 0, 0, 8, 8, payload.items);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 0, 0 }, &conn.client.framebuffer.?.getPixelRgb(7, 7));
+    payload.clearRetainingCapacity();
+
+    // Raw tile.
+    try payload.append(allocator, 0);
+    for (0..8) |row| {
+        for (0..8) |col| {
+            const px = testCpixelRgb(@intCast(col * 20), @intCast(row * 20), 55);
+            try payload.appendSlice(allocator, &px);
+        }
+    }
+    try SendZrle.send(&conn, &comp, allocator, 8, 0, 8, 8, payload.items);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 140, 55 }, &conn.client.framebuffer.?.getPixelRgb(8, 7));
+    payload.clearRetainingCapacity();
+
+    // 2-color packed palette.
+    try payload.append(allocator, 2);
+    const blue = testCpixelRgb(0, 0, 255);
+    try payload.appendSlice(allocator, &red);
+    try payload.appendSlice(allocator, &blue);
+    try payload.append(allocator, 0b10100000);
+    try SendZrle.send(&conn, &comp, allocator, 16, 0, 4, 1, payload.items);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 255 }, &conn.client.framebuffer.?.getPixelRgb(16, 0));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 0, 0 }, &conn.client.framebuffer.?.getPixelRgb(17, 0));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 255 }, &conn.client.framebuffer.?.getPixelRgb(18, 0));
+    payload.clearRetainingCapacity();
+
+    // 4-color packed palette (2 bits per pixel).
+    try payload.append(allocator, 4);
+    const g = testCpixelRgb(0, 255, 0);
+    const y = testCpixelRgb(255, 255, 0);
+    const wcol = testCpixelRgb(255, 255, 255);
+    try payload.appendSlice(allocator, &red);
+    try payload.appendSlice(allocator, &g);
+    try payload.appendSlice(allocator, &blue);
+    try payload.appendSlice(allocator, &y);
+    try payload.append(allocator, 0b00011011); // indices 0,1,2,3
+    try SendZrle.send(&conn, &comp, allocator, 20, 0, 4, 1, payload.items);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 0, 0 }, &conn.client.framebuffer.?.getPixelRgb(20, 0));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 255, 0 }, &conn.client.framebuffer.?.getPixelRgb(21, 0));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 255 }, &conn.client.framebuffer.?.getPixelRgb(22, 0));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 0 }, &conn.client.framebuffer.?.getPixelRgb(23, 0));
+    payload.clearRetainingCapacity();
+
+    // Plain RLE.
+    try payload.append(allocator, 128);
+    try payload.appendSlice(allocator, &g);
+    try payload.append(allocator, 3); // run length 1 + 3 = 4
+    try SendZrle.send(&conn, &comp, allocator, 24, 0, 4, 1, payload.items);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 255, 0 }, &conn.client.framebuffer.?.getPixelRgb(27, 0));
+    payload.clearRetainingCapacity();
+
+    // Palette RLE (2 colors).
+    try payload.append(allocator, 130);
+    try payload.appendSlice(allocator, &red);
+    try payload.appendSlice(allocator, &blue);
+    try payload.appendSlice(allocator, &[_]u8{ 0x80, 1, 0x81, 1 }); // 2x red, 2x blue
+    try SendZrle.send(&conn, &comp, allocator, 28, 0, 4, 1, payload.items);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 0, 0 }, &conn.client.framebuffer.?.getPixelRgb(28, 0));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 0, 0 }, &conn.client.framebuffer.?.getPixelRgb(29, 0));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 255 }, &conn.client.framebuffer.?.getPixelRgb(30, 0));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 255 }, &conn.client.framebuffer.?.getPixelRgb(31, 0));
+    payload.clearRetainingCapacity();
+
+    // Two tiles across a 65-pixel wide rectangle (64 + 1).
+    try payload.append(allocator, 1);
+    try payload.appendSlice(allocator, &y);
+    try payload.append(allocator, 1);
+    try payload.appendSlice(allocator, &wcol);
+    try SendZrle.send(&conn, &comp, allocator, 0, 2, 65, 1, payload.items);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 0 }, &conn.client.framebuffer.?.getPixelRgb(0, 2));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 255 }, &conn.client.framebuffer.?.getPixelRgb(64, 2));
+    payload.clearRetainingCapacity();
+
+    // A final compressed rectangle confirms the stream remains usable.
+    try payload.append(allocator, 1);
+    try payload.appendSlice(allocator, &blue);
+    try SendZrle.send(&conn, &comp, allocator, 0, 4, 2, 2, payload.items);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 255 }, &conn.client.framebuffer.?.getPixelRgb(1, 5));
+}
+
+test "Tight encoding decodes fill, copy, palette, gradient and resets" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 16, 16);
+    defer conn.deinit();
+    var s0 = TestDeflate{};
+    try s0.init();
+    defer s0.deinit();
+
+    // Fill compression: TPIXEL is RGB order for 32bpp depth24 8-bit RGB.
+    try testUpdateStart(conn.server, 1);
+    try testRectHeader(conn.server, 0, 0, 8, 8, 7);
+    try writeServer(conn.server, &[_]u8{ 0x80, 10, 20, 30 });
+    _ = try conn.client.receiveUpdate();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 10, 20, 30 }, &conn.client.framebuffer.?.getPixelRgb(7, 7));
+
+    // Compressed CopyFilter on stream 0 (no explicit filter byte).
+    var copy_payload = std.ArrayList(u8).empty;
+    defer copy_payload.deinit(allocator);
+    for (0..8) |row| {
+        for (0..8) |col| {
+            try copy_payload.appendSlice(allocator, &[_]u8{ @intCast(col * 30), @intCast(row * 30), 77 });
+        }
+    }
+    var z = try s0.syncFlush(allocator, copy_payload.items);
+    defer allocator.free(z);
+    var msg = std.ArrayList(u8).empty;
+    defer msg.deinit(allocator);
+    try msg.append(allocator, 0x00);
+    try testAppendCompactLen(&msg, allocator, z.len);
+    try msg.appendSlice(allocator, z);
+    try testUpdateStart(conn.server, 1);
+    try testRectHeader(conn.server, 8, 0, 8, 8, 7);
+    try writeServer(conn.server, msg.items);
+    _ = try conn.client.receiveUpdate();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 210, 210, 77 }, &conn.client.framebuffer.?.getPixelRgb(15, 7));
+
+    // Second CopyFilter continues stream 0.
+    allocator.free(z);
+    z = try s0.syncFlush(allocator, copy_payload.items);
+    msg.clearRetainingCapacity();
+    try msg.append(allocator, 0x00);
+    try testAppendCompactLen(&msg, allocator, z.len);
+    try msg.appendSlice(allocator, z);
+    try testUpdateStart(conn.server, 1);
+    try testRectHeader(conn.server, 0, 8, 8, 8, 7);
+    try writeServer(conn.server, msg.items);
+    _ = try conn.client.receiveUpdate();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 77 }, &conn.client.framebuffer.?.getPixelRgb(0, 8));
+
+    // Reset bit 0 starts a fresh stream 0 before decoding.
+    try s0.reset();
+    allocator.free(z);
+    z = try s0.syncFlush(allocator, copy_payload.items);
+    msg.clearRetainingCapacity();
+    try msg.append(allocator, 0x01); // reset stream 0, CopyFilter
+    try testAppendCompactLen(&msg, allocator, z.len);
+    try msg.appendSlice(allocator, z);
+    try testUpdateStart(conn.server, 1);
+    try testRectHeader(conn.server, 8, 8, 8, 8, 7);
+    try writeServer(conn.server, msg.items);
+    _ = try conn.client.receiveUpdate();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 210, 210, 77 }, &conn.client.framebuffer.?.getPixelRgb(15, 15));
+
+    // Uncompressed CopyFilter below the 12-byte threshold.
+    try testUpdateStart(conn.server, 1);
+    try testRectHeader(conn.server, 14, 0, 1, 3, 7);
+    try writeServer(conn.server, &[_]u8{ 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9 });
+    _ = try conn.client.receiveUpdate();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3 }, &conn.client.framebuffer.?.getPixelRgb(14, 0));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 7, 8, 9 }, &conn.client.framebuffer.?.getPixelRgb(14, 2));
+
+    // PaletteFilter with 2 colors (1-bit packed, raw below threshold).
+    const pal_words = [_]u8{
+        0x40, // BasicCompression + explicit filter, stream 0
+        0x01, // PaletteFilter
+        0x01, // 2 colors
+        255,
+        0,
+        0,
+        0,
+        0,
+        255,
+        0b10100000,
+    };
+    try testUpdateStart(conn.server, 1);
+    try testRectHeader(conn.server, 0, 13, 4, 1, 7);
+    try writeServer(conn.server, &pal_words);
+    _ = try conn.client.receiveUpdate();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 255 }, &conn.client.framebuffer.?.getPixelRgb(0, 13));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 0, 0 }, &conn.client.framebuffer.?.getPixelRgb(1, 13));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 255 }, &conn.client.framebuffer.?.getPixelRgb(2, 13));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 0, 0 }, &conn.client.framebuffer.?.getPixelRgb(3, 13));
+
+    // PaletteFilter with 4 colors (8-bit indices, compressed stream 0).
+    var idx = [16]u8{ 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3 };
+    allocator.free(z);
+    z = try s0.syncFlush(allocator, &idx);
+    msg.clearRetainingCapacity();
+    try msg.append(allocator, 0x40);
+    try msg.append(allocator, 0x01);
+    try msg.append(allocator, 0x03); // 4 colors
+    try msg.appendSlice(allocator, &[_]u8{ 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0 });
+    try testAppendCompactLen(&msg, allocator, z.len);
+    try msg.appendSlice(allocator, z);
+    try testUpdateStart(conn.server, 1);
+    try testRectHeader(conn.server, 4, 12, 4, 4, 7);
+    try writeServer(conn.server, msg.items);
+    _ = try conn.client.receiveUpdate();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 0, 0 }, &conn.client.framebuffer.?.getPixelRgb(4, 12));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 255, 0 }, &conn.client.framebuffer.?.getPixelRgb(5, 12));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 255 }, &conn.client.framebuffer.?.getPixelRgb(6, 12));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 255, 255, 0 }, &conn.client.framebuffer.?.getPixelRgb(7, 15));
+
+    // GradientFilter 24-bit: two constant rows with a row-change diff.
+    var grad = try allocator.alloc(u8, 8 * 2 * 3);
+    defer allocator.free(grad);
+    @memset(grad, 0);
+    grad[0] = 20;
+    grad[1] = 40;
+    grad[2] = 60;
+    grad[8 * 3 + 0] = 100; // 120 - 20 mod 256
+    grad[8 * 3 + 1] = 100; // 140 - 40
+    grad[8 * 3 + 2] = 100; // 160 - 60
+    allocator.free(z);
+    z = try s0.syncFlush(allocator, grad);
+    msg.clearRetainingCapacity();
+    try msg.append(allocator, 0x40);
+    try msg.append(allocator, 0x02); // GradientFilter
+    try testAppendCompactLen(&msg, allocator, z.len);
+    try msg.appendSlice(allocator, z);
+    try testUpdateStart(conn.server, 1);
+    try testRectHeader(conn.server, 0, 8, 8, 2, 7);
+    try writeServer(conn.server, msg.items);
+    _ = try conn.client.receiveUpdate();
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 20, 40, 60 }, &conn.client.framebuffer.?.getPixelRgb(0, 8));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 20, 40, 60 }, &conn.client.framebuffer.?.getPixelRgb(7, 8));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 120, 140, 160 }, &conn.client.framebuffer.?.getPixelRgb(0, 9));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 120, 140, 160 }, &conn.client.framebuffer.?.getPixelRgb(7, 9));
+}
+
+test "Tight palette preserves native RGB565 pixel bits" {
+    const allocator = std.testing.allocator;
+    const pf = protocol.PixelFormat{
+        .bits_per_pixel = 16,
+        .depth = 16,
+        .big_endian = false,
+        .true_colour = true,
+        .red_max = 31,
+        .green_max = 63,
+        .blue_max = 31,
+        .red_shift = 11,
+        .green_shift = 5,
+        .blue_shift = 0,
+    };
+    var conn = try testConnectPf(allocator, 4, 1, pf);
+    defer conn.deinit();
+    const msg = [_]u8{
+        0x40, // explicit filter, stream 0
+        0x01, // PaletteFilter
+        0x01, // 2 colors
+        0x00,
+        0x08, // red=1 raw RGB565 0x0800
+        0x01,
+        0x00, // blue=1 raw RGB565 0x0001
+        0x50, // indices 0,1,0,1
+    };
+    try testUpdateStart(conn.server, 1);
+    try testRectHeader(conn.server, 0, 0, 4, 1, 7);
+    try writeServer(conn.server, &msg);
+    _ = try conn.client.receiveUpdate();
+    const fb = &conn.client.framebuffer.?;
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x08 }, fb.data[0..2]);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x01, 0x00 }, fb.data[2..4]);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x08 }, fb.data[4..6]);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x01, 0x00 }, fb.data[6..8]);
+}
+
+test "Tight streams 1-3 and multi-byte compact lengths decode" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 128, 128);
+    defer conn.deinit();
+    var s1 = TestDeflate{};
+    try s1.init();
+    defer s1.deinit();
+    var s2 = TestDeflate{};
+    try s2.init();
+    defer s2.deinit();
+    var s3 = TestDeflate{};
+    try s3.init();
+    defer s3.deinit();
+
+    const SendTight = struct {
+        fn send(tc: *TestConn, comp: *TestDeflate, ally: std.mem.Allocator, control: u8, x: u16, y: u16, w: u16, h: u16, payload: []const u8) !usize {
+            const z = try comp.syncFlush(ally, payload);
+            defer ally.free(z);
+            var msg = std.ArrayList(u8).empty;
+            defer msg.deinit(ally);
+            try msg.append(ally, control);
+            try testAppendCompactLen(&msg, ally, z.len);
+            try msg.appendSlice(ally, z);
+            try testUpdateStart(tc.server, 1);
+            try testRectHeader(tc.server, x, y, w, h, 7);
+            try writeServer(tc.server, msg.items);
+            _ = try tc.client.receiveUpdate();
+            return z.len;
+        }
+    };
+
+    // Streams 1, 2 and 3 are independent persistent zlib streams.
+    const small = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24 };
+    try std.testing.expect((try SendTight.send(&conn, &s1, allocator, 0x10, 0, 0, 4, 2, &small)) > 0);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 16, 17, 18 }, &conn.client.framebuffer.?.getPixelRgb(1, 1));
+    try std.testing.expect((try SendTight.send(&conn, &s2, allocator, 0x20, 4, 0, 4, 2, &small)) > 0);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 16, 17, 18 }, &conn.client.framebuffer.?.getPixelRgb(5, 1));
+    try std.testing.expect((try SendTight.send(&conn, &s3, allocator, 0x30, 8, 0, 4, 2, &small)) > 0);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 16, 17, 18 }, &conn.client.framebuffer.?.getPixelRgb(9, 1));
+
+    // Seed deterministic incompressible-ish bytes for 2-byte and 3-byte
+    // compact lengths.
+    var seed: u32 = 0x12345678;
+    const fillRand = struct {
+        fn fill(buf: []u8, state: *u32) void {
+            for (buf) |*b| {
+                state.* = state.* *% 1664525 +% 1013904223;
+                b.* = @truncate(state.* >> 24);
+            }
+        }
+    }.fill;
+
+    const p16 = try allocator.alloc(u8, 16 * 16 * 3);
+    defer allocator.free(p16);
+    fillRand(p16, &seed);
+    const len16 = try SendTight.send(&conn, &s1, allocator, 0x10, 0, 4, 16, 16, p16);
+    try std.testing.expect(len16 > 0x7F and len16 <= 0x3FFF);
+    try std.testing.expectEqualSlices(u8, p16[15 * 16 * 3 + 15 * 3 ..][0..3], &conn.client.framebuffer.?.getPixelRgb(15, 4 + 15));
+
+    const p128 = try allocator.alloc(u8, 128 * 128 * 3);
+    defer allocator.free(p128);
+    fillRand(p128, &seed);
+    const len128 = try SendTight.send(&conn, &s2, allocator, 0x20, 0, 0, 128, 128, p128);
+    try std.testing.expect(len128 > 0x3FFF);
+    try std.testing.expectEqualSlices(u8, p128[0..3], &conn.client.framebuffer.?.getPixelRgb(0, 0));
+    try std.testing.expectEqualSlices(u8, p128[127 * 128 * 3 + 127 * 3 ..][0..3], &conn.client.framebuffer.?.getPixelRgb(127, 127));
+}
+
+test "compressed encoding errors fail closed and retire the stream" {
+    const allocator = std.testing.allocator;
+    {
+        var conn = try testConnect(allocator, 4, 4);
+        defer conn.deinit();
+        // Zlib rect with a valid length prefix but corrupt deflate bytes.
+        try testUpdateStart(conn.server, 1);
+        try testRectHeader(conn.server, 0, 0, 4, 4, 6);
+        try testWriteU32(conn.server, 4);
+        try writeServer(conn.server, &[_]u8{ 0, 1, 2, 3 });
+        try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
+        try std.testing.expect(conn.client.torn_down);
+    }
+    {
+        var conn = try testConnect(allocator, 4, 4);
+        defer conn.deinit();
+        // Tight JPEG is rejected because no JPEG quality pseudo-encoding was
+        // negotiated.
+        try testUpdateStart(conn.server, 1);
+        try testRectHeader(conn.server, 0, 0, 4, 4, 7);
+        try writeServer(conn.server, &[_]u8{0x90});
+        try std.testing.expectError(error.UnsupportedEncoding, conn.client.receiveUpdate());
+        try std.testing.expect(conn.client.torn_down);
+    }
+    {
+        var conn = try testConnect(allocator, 4, 4);
+        defer conn.deinit();
+        // Tight control with an unknown filter id is rejected.
+        try testUpdateStart(conn.server, 1);
+        try testRectHeader(conn.server, 0, 0, 4, 1, 7);
+        try writeServer(conn.server, &[_]u8{ 0x40, 0x03 });
+        try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
+        try std.testing.expect(conn.client.torn_down);
+    }
+    for ([_]u8{ 0xA0, 0xE0 }) |ctl| {
+        var conn = try testConnect(allocator, 4, 4);
+        defer conn.deinit();
+        // Tight WITHOUT zlib (0xA0/0xE0) is not advertised and rejected.
+        try testUpdateStart(conn.server, 1);
+        try testRectHeader(conn.server, 0, 0, 4, 4, 7);
+        try writeServer(conn.server, &[_]u8{ctl});
+        try std.testing.expectError(error.UnsupportedEncoding, conn.client.receiveUpdate());
+        try std.testing.expect(conn.client.torn_down);
+    }
+    {
+        var conn = try testConnect(allocator, 4, 4);
+        defer conn.deinit();
+        var comp = TestDeflate{};
+        try comp.init();
+        defer comp.deinit();
+        // ZRLE palette index 3 with a 3-entry palette is rejected.
+        var payload = std.ArrayList(u8).empty;
+        defer payload.deinit(allocator);
+        try payload.appendSlice(allocator, &[_]u8{ 3, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xC0 });
+        const z = try comp.syncFlush(allocator, payload.items);
+        defer allocator.free(z);
+        try testUpdateStart(conn.server, 1);
+        try testRectHeader(conn.server, 0, 0, 1, 1, 16);
+        try testWriteU32(conn.server, @intCast(z.len));
+        try writeServer(conn.server, z);
+        try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
+        try std.testing.expect(conn.client.torn_down);
+    }
+    {
+        var conn = try testConnect(allocator, 4, 4);
+        defer conn.deinit();
+        var comp = TestDeflate{};
+        try comp.init();
+        defer comp.deinit();
+        // ZRLE trailing decompressed bytes are rejected.
+        var payload = std.ArrayList(u8).empty;
+        defer payload.deinit(allocator);
+        try payload.appendSlice(allocator, &[_]u8{ 1, 1, 2, 3, 0x99 });
+        const z = try comp.syncFlush(allocator, payload.items);
+        defer allocator.free(z);
+        try testUpdateStart(conn.server, 1);
+        try testRectHeader(conn.server, 0, 0, 1, 1, 16);
+        try testWriteU32(conn.server, @intCast(z.len));
+        try writeServer(conn.server, z);
+        try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
+        try std.testing.expect(conn.client.torn_down);
+    }
+    for ([_]u8{ 17, 129, 128, 130 }) |mode| {
+        var conn = try testConnect(allocator, 2, 2);
+        defer conn.deinit();
+        var comp = TestDeflate{};
+        try comp.init();
+        defer comp.deinit();
+        var payload = std.ArrayList(u8).empty;
+        defer payload.deinit(allocator);
+        if (mode == 17 or mode == 129) {
+            try payload.append(allocator, mode);
+        } else if (mode == 128) {
+            // Plain RLE run of 6 pixels on a 1-pixel tile overruns.
+            try payload.appendSlice(allocator, &[_]u8{ 128, 1, 2, 3, 5 });
+        } else {
+            // Palette RLE run of 6 pixels on a 1-pixel tile overruns.
+            try payload.appendSlice(allocator, &[_]u8{ 130, 1, 2, 3, 4, 5, 6, 0x80, 5 });
+        }
+        const z = try comp.syncFlush(allocator, payload.items);
+        defer allocator.free(z);
+        try testUpdateStart(conn.server, 1);
+        try testRectHeader(conn.server, 0, 0, 1, 1, 16);
+        try testWriteU32(conn.server, @intCast(z.len));
+        try writeServer(conn.server, z);
+        try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
+        try std.testing.expect(conn.client.torn_down);
+    }
+    {
+        var conn = try testConnect(allocator, 4, 4);
+        defer conn.deinit();
+        // Out-of-bounds ZRLE rectangle fails before consuming payload.
+        try testUpdateStart(conn.server, 1);
+        try testRectHeader(conn.server, 3, 3, 2, 2, 16);
+        try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
+        try std.testing.expect(conn.client.torn_down);
+    }
+}
+
+test "Tight palette rejects unsupported bits-per-pixel without panicking" {
+    const allocator = std.testing.allocator;
+    var pf = protocol.PixelFormat.default_rgb888;
+    pf.bits_per_pixel = 40;
+    pf.depth = 30;
+    var conn = try testConnectPf(allocator, 2, 2, pf);
+    defer conn.deinit();
+    try testUpdateStart(conn.server, 1);
+    try testRectHeader(conn.server, 0, 0, 2, 2, 7);
+    try writeServer(conn.server, &[_]u8{ 0x40, 0x01, 0x01 });
+    try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
+    try std.testing.expect(conn.client.torn_down);
 }

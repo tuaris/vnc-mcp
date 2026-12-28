@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
     exe_mod.addIncludePath(b.path("src/c"));
 
     exe_mod.linkSystemLibrary("crypto", .{});
+    exe_mod.linkSystemLibrary("z", .{});
 
     const exe = b.addExecutable(.{
         .name = "vnc-mcp-server",
@@ -52,6 +53,7 @@ pub fn build(b: *std.Build) void {
     });
     test_mod.addIncludePath(b.path("src/c"));
     test_mod.linkSystemLibrary("crypto", .{});
+    test_mod.linkSystemLibrary("z", .{});
 
     const unit_tests = b.addTest(.{
         .name = "vnc-mcp-server-tests",
