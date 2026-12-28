@@ -13,7 +13,7 @@ const Framebuffer = client_mod.Framebuffer;
 const ClientError = client_mod.ClientError;
 
 const max_wire_bytes: usize = 64 * 1024 * 1024;
-const max_output_bytes: usize = 128 * 1024 * 1024;
+const max_output_bytes: usize = 160 * 1024 * 1024;
 const tight_max_width: usize = 2048;
 const tight_min_compress: usize = 12;
 
@@ -263,7 +263,11 @@ fn tpixelLayout(pf: protocol.PixelFormat) TpixelLayout {
         pf.depth == 24 and
         pf.red_max == 255 and
         pf.green_max == 255 and
-        pf.blue_max == 255;
+        pf.blue_max == 255 and
+        pf.red_shift < 32 and pf.green_shift < 32 and pf.blue_shift < 32 and
+        @as(u32, pf.red_shift) + 8 <= 32 and
+        @as(u32, pf.green_shift) + 8 <= 32 and
+        @as(u32, pf.blue_shift) + 8 <= 32;
     if (pure) return .{ .len = 3, .pure_rgb = true };
     return .{ .len = pf.bytesPerPixel(), .pure_rgb = false };
 }
@@ -527,6 +531,7 @@ pub fn decodeZrle(client: *Client, fb: *Framebuffer, rect: protocol.RectHeader) 
             }
         }
     }
+    if (pos != buf.len) return error.ProtocolError;
 }
 
 fn readCompactLen(client: *Client) ClientError!usize {
@@ -552,22 +557,63 @@ fn readExactAlloc(client: *Client, len: usize) ClientError![]u8 {
     return data;
 }
 
+fn rgbToPixelBytes(pf: protocol.PixelFormat, rgb: [3]u8, out: *[4]u8) ClientError!void {
+    const bpp: usize = pf.bytesPerPixel();
+    if (bpp < 1 or bpp > 4) return error.ProtocolError;
+    if (pf.red_shift >= 32 or pf.green_shift >= 32 or pf.blue_shift >= 32) return error.ProtocolError;
+    const r: u32 = if (pf.red_max > 0) (@as(u32, rgb[0]) * @as(u32, pf.red_max)) / 255 else 0;
+    const g: u32 = if (pf.green_max > 0) (@as(u32, rgb[1]) * @as(u32, pf.green_max)) / 255 else 0;
+    const b: u32 = if (pf.blue_max > 0) (@as(u32, rgb[2]) * @as(u32, pf.blue_max)) / 255 else 0;
+    const raw: u32 = (r << @intCast(pf.red_shift)) |
+        (g << @intCast(pf.green_shift)) |
+        (b << @intCast(pf.blue_shift));
+    if (bpp == 4) {
+        if (pf.big_endian) {
+            std.mem.writeInt(u32, out, raw, .big);
+        } else {
+            std.mem.writeInt(u32, out, raw, .little);
+        }
+    } else if (bpp == 2) {
+        const v: u16 = @truncate(raw);
+        if (pf.big_endian) {
+            std.mem.writeInt(u16, out[0..2], v, .big);
+        } else {
+            std.mem.writeInt(u16, out[0..2], v, .little);
+        }
+    } else if (bpp == 1) {
+        out[0] = @truncate(raw);
+    } else {
+        if (pf.big_endian) {
+            out[0] = @truncate(raw >> 16);
+            out[1] = @truncate(raw >> 8);
+            out[2] = @truncate(raw);
+        } else {
+            out[0] = @truncate(raw);
+            out[1] = @truncate(raw >> 8);
+            out[2] = @truncate(raw >> 16);
+        }
+    }
+}
+
 fn tightReadPalette(
     client: *Client,
     pf: protocol.PixelFormat,
     tpixel: TpixelLayout,
     count: usize,
-    out: *[256][3]u8,
+    out: *[256][4]u8,
 ) ClientError!void {
     const total = count * tpixel.len;
     const bytes = try readExactAlloc(client, total);
     defer client.allocator.free(bytes);
+    const bpp: usize = pf.bytesPerPixel();
     for (0..count) |i| {
         const px = bytes[i * tpixel.len ..][0..tpixel.len];
-        out[i] = if (tpixel.pure_rgb)
-            .{ px[0], px[1], px[2] }
-        else
-            decodePixelRgb(px, pf);
+        if (tpixel.pure_rgb) {
+            try rgbToPixelBytes(pf, .{ px[0], px[1], px[2] }, &out[i]);
+        } else {
+            if (tpixel.len != bpp) return error.ProtocolError;
+            @memcpy(out[i][0..bpp], px);
+        }
     }
 }
 
@@ -635,13 +681,12 @@ fn applyTightPalette(
     fb: *Framebuffer,
     rect: protocol.RectHeader,
     data: []const u8,
-    palette: *const [256][3]u8,
+    palette: *const [256][4]u8,
     palette_count: usize,
-    tpixel: TpixelLayout,
 ) ClientError!void {
-    _ = tpixel;
     const w: usize = rect.width;
     const h: usize = rect.height;
+    const bpp: usize = fb.pixel_format.bytesPerPixel();
     const bits: usize = if (palette_count == 2) 1 else 8;
     const row_bytes = (w * bits + 7) / 8;
     if (data.len < row_bytes * h) return error.ProtocolError;
@@ -653,10 +698,12 @@ fn applyTightPalette(
             else
                 row_data[col];
             if (index >= palette_count) return error.ProtocolError;
-            fb.setPixelRgb(
-                @intCast(@as(usize, rect.x) + col),
-                @intCast(@as(usize, rect.y) + row),
-                palette[index],
+            writeRawPixel(
+                fb,
+                @as(usize, rect.x) + col,
+                @as(usize, rect.y) + row,
+                palette[index][0..bpp],
+                bpp,
             );
         }
     }
@@ -752,8 +799,8 @@ fn applyTightGradient(
 
 /// Decode a Tight encoding rectangle (7): fill, basic copy/palette/gradient
 /// filters with four persistent zlib streams, explicit stream resets, and
-/// compact length headers. JPEG and non-advertised Tight-WITHOUT-zlib are
-/// not part of the negotiated capability.
+/// compact length headers. JPEG and Tight WITHOUT zlib are rejected because
+/// neither capability is advertised in SetEncodings.
 pub fn decodeTight(client: *Client, fb: *Framebuffer, rect: protocol.RectHeader) ClientError!void {
     try validateRect(fb, rect);
     if (rect.width > tight_max_width) return error.ProtocolError;
@@ -797,9 +844,8 @@ pub fn decodeTight(client: *Client, fb: *Framebuffer, rect: protocol.RectHeader)
         }
         return;
     }
-    if (control == 0x09) return error.UnsupportedEncoding;
+    if (control == 0x09 or control == 0x0A or control == 0x0E) return error.UnsupportedEncoding;
 
-    var no_zlib = false;
     var read_filter = false;
     var stream_id: usize = 0;
     switch (control) {
@@ -808,13 +854,6 @@ pub fn decodeTight(client: *Client, fb: *Framebuffer, rect: protocol.RectHeader)
         },
         4...7 => {
             stream_id = control & 0x03;
-            read_filter = true;
-        },
-        0x0A => {
-            no_zlib = true;
-        },
-        0x0E => {
-            no_zlib = true;
             read_filter = true;
         },
         else => return error.ProtocolError,
@@ -827,7 +866,7 @@ pub fn decodeTight(client: *Client, fb: *Framebuffer, rect: protocol.RectHeader)
         filter_id = fid[0];
     }
 
-    var palette: [256][3]u8 = undefined;
+    var palette: [256][4]u8 = undefined;
     var palette_count: usize = 0;
     var bits_pixel: usize = tpixel.len * 8;
     switch (filter_id) {
@@ -856,10 +895,6 @@ pub fn decodeTight(client: *Client, fb: *Framebuffer, rect: protocol.RectHeader)
         break :blk try readExactAlloc(client, raw_len);
     } else blk: {
         const comp_len = try readCompactLen(client);
-        if (no_zlib) {
-            if (comp_len != raw_len) return error.ProtocolError;
-            break :blk try readExactAlloc(client, comp_len);
-        }
         const input = try readWire(client, comp_len);
         defer client.allocator.free(input);
         const out = try decoder.tight_streams[stream_id].inflateOwned(client.allocator, input, raw_len);
@@ -873,7 +908,7 @@ pub fn decodeTight(client: *Client, fb: *Framebuffer, rect: protocol.RectHeader)
 
     switch (filter_id) {
         0 => try applyTightCopy(fb, rect, filtered, tpixel),
-        1 => try applyTightPalette(fb, rect, filtered, &palette, palette_count, tpixel),
+        1 => try applyTightPalette(fb, rect, filtered, &palette, palette_count),
         2 => try applyTightGradient(fb, rect, filtered, tpixel, pf),
         else => return error.ProtocolError,
     }
