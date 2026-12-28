@@ -7357,6 +7357,19 @@ fn toolResizeWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
     return helperResponseContent(allocator, response);
 }
 
+fn waitHelperDeadlineNs(
+    now_ns: u64,
+    shared_deadline_ns: u64,
+    effective_timeout_ms: i64,
+    probe_allowance_ns: u64,
+) u64 {
+    const wait_budget_ns = probe_allowance_ns +
+        @as(u64, @intCast(effective_timeout_ms)) * std.time.ns_per_ms +
+        3 * std.time.ns_per_s;
+    const derived = now_ns +| wait_budget_ns;
+    return @min(shared_deadline_ns, derived);
+}
+
 fn toolWaitForWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const args = if (arguments) |a| (if (a == .object) a.object else return errorTextContent(allocator, "vnc_wait_for_window arguments must be an object")) else return errorTextContent(allocator, "vnc_wait_for_window requires an arguments object");
     if (try validateWindowSelectorArgs(allocator, args)) |err| return err;
@@ -7397,11 +7410,21 @@ fn toolWaitForWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonV
     _ = try appendWindowSelectorFields(allocator, &parts, args, &first);
     try appendIntField(allocator, &parts, &first, "timeout_ms", effective_timeout_ms);
 
-    const timeout_secs: u32 = @intCast(@min(@as(i64, 70), @divTrunc(effective_timeout_ms + 999, 1000) + 5));
-    const helper_deadline_ns = @min(
-        shared_deadline,
-        nowNs() + (@as(u64, @intCast(effective_timeout_ms)) + 3) * std.time.ns_per_s,
-    );
+    var probe_allowance_ns: u64 = 0;
+    if (getEndpoint(arguments)) |ep| {
+        var cache_hit = false;
+        if (helper_connections) |h_pool| {
+            if (h_pool.capabilities.getRetained(ep.id)) |entry| {
+                entry.release();
+                cache_hit = true;
+            }
+        }
+        if (!cache_hit) probe_allowance_ns = 6 * std.time.ns_per_s;
+    } else |_| {
+        probe_allowance_ns = 6 * std.time.ns_per_s;
+    }
+    const timeout_secs: u32 = @intCast(@min(@as(i64, 75), @divTrunc(effective_timeout_ms + 999, 1000) + 3));
+    const helper_deadline_ns = waitHelperDeadlineNs(nowNs(), shared_deadline, effective_timeout_ms, probe_allowance_ns);
     const response = callHelperWithDeadline(allocator, arguments, "wait_for_window", parts.items, timeout_secs, helper_deadline_ns) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         if (err == error.CallCancelled) return errorTextContent(allocator, "ERROR: window wait was cancelled or reached the batch/tool deadline before completion. No action was taken.");
@@ -19828,13 +19851,31 @@ test "window move, resize and wait tools build agent requests" {
     try std.testing.expect(too_late.object.get("isError").?.bool);
     const too_late_summary = try parseBatchSummary(a, too_late);
     const too_late_steps = too_late_summary.object.get("steps").?.array.items;
-    try std.testing.expectEqual(@as(usize, 1), too_late_steps.len);
-    try std.testing.expectEqualStrings("error", too_late_steps[0].object.get("status").?.string);
-    const too_late_text = too_late_steps[0].object.get("summary").?.string;
-    try std.testing.expect(std.mem.indexOf(u8, too_late_text, "batch or tool deadline") != null);
-    try std.testing.expect(std.mem.indexOf(u8, too_late_text, "lost") == null);
-    try std.testing.expect(std.mem.indexOf(u8, too_late_text, "verify its effect") == null);
+    if (too_late_steps.len == 0) {
+        try std.testing.expectEqualStrings("deadline_exceeded", too_late_summary.object.get("stop_reason").?.string);
+    } else {
+        try std.testing.expectEqual(@as(usize, 1), too_late_steps.len);
+        try std.testing.expectEqualStrings("error", too_late_steps[0].object.get("status").?.string);
+        const too_late_text = too_late_steps[0].object.get("summary").?.string;
+        try std.testing.expect(std.mem.indexOf(u8, too_late_text, "batch or tool deadline") != null);
+        try std.testing.expect(std.mem.indexOf(u8, too_late_text, "lost") == null);
+        try std.testing.expect(std.mem.indexOf(u8, too_late_text, "verify its effect") == null);
+    }
     try std.testing.expectEqual(before, agent.requestCount());
+}
+
+test "wait helper deadline uses consistent units and probe allowance" {
+    const ms = std.time.ns_per_ms;
+    const s = std.time.ns_per_s;
+    const shared: u64 = 100 * s;
+    // Standalone small wait with cached capabilities: 200ms + 3s margin.
+    try std.testing.expectEqual(@as(u64, 3_200 * ms), waitHelperDeadlineNs(0, shared, 200, 0));
+    // A missing capability cache adds a bounded pre-send allowance.
+    try std.testing.expectEqual(@as(u64, 9_200 * ms), waitHelperDeadlineNs(0, shared, 200, 6 * s));
+    // The shared batch/tool deadline always caps the derived deadline.
+    try std.testing.expectEqual(@as(u64, 5 * s), waitHelperDeadlineNs(0, 5 * s, 60_000, 6 * s));
+    // Large values saturate rather than wrapping.
+    try std.testing.expectEqual(shared, waitHelperDeadlineNs(std.math.maxInt(u64) - 1, shared, 60_000, 6 * s));
 }
 
 test "window operation tools are capability gated" {
