@@ -1502,6 +1502,21 @@ pub const McpServer = struct {
             // Default for run_command without explicit timeout: 30s + 10s margin
             return 40 * std.time.ns_per_s;
         }
+        if (std.mem.eql(u8, name, "vnc_wait_for_window")) {
+            var ms: u64 = 10000;
+            if (arguments) |args| {
+                if (args == .object) {
+                    if (args.object.get("timeout_ms")) |t| {
+                        ms = switch (t) {
+                            .integer => @intCast(@max(1, @min(t.integer, 60000))),
+                            .float => @intFromFloat(@max(1.0, @min(t.float, 60000.0))),
+                            else => 10000,
+                        };
+                    }
+                }
+            }
+            return (ms * std.time.ns_per_ms) + (10 * std.time.ns_per_s);
+        }
         if (tools_mod.devtoolsTimeoutSecs(name, arguments)) |secs| {
             return (@as(u64, secs) + 10) * std.time.ns_per_s;
         }
@@ -3289,7 +3304,7 @@ test "tools schema advertises browser action tools only" {
     defer parsed.deinit();
     try std.testing.expect(parsed.value == .array);
     const tools = parsed.value.array.items;
-    try std.testing.expectEqual(@as(usize, 44), tools.len);
+    try std.testing.expectEqual(@as(usize, 47), tools.len);
     const removed = [_][]const u8{
         "vnc_browser_find",
         "vnc_browser_text",
