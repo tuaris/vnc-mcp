@@ -6,7 +6,7 @@ Built in **Zig**. The MCP server runs on FreeBSD or Linux and communicates with 
 
 ## Features
 
-- **44 MCP tools**: screen capture, mouse/keyboard input, clipboard, file transfer, UI automation, window management, process/service management, registry, command execution, persistent PowerShell sessions, batch/macro workflows, and four browser tools (Marionette actions/eval and devtools control/eval)
+- **47 MCP tools**: screen capture, mouse/keyboard input, clipboard, file transfer, UI automation, window management (including move, resize and event-driven wait), process/service management, registry, command execution, persistent PowerShell sessions, batch/macro workflows, and four browser tools (Marionette actions/eval and devtools control/eval)
 - **Batch/macro tool**: `vnc_batch` executes up to 32 ordered steps of existing tools plus `wait_ms` waits in one call with optional `stop_on_error: false`, a shared overall deadline, upfront step validation, rejection of nested `vnc_batch`/`vnc_calibrate`, per-step JSON summaries, and at most 4 returned images (8 MiB total base64 cap)
 - **Read-only browser MCP resources**: session state, viewport and element PNG screenshots, element handles/text, devtools state/tabs, captured console and network data, request detail, and live DOM queries under `desktop://{endpoint}/browser/...`
 - **MCP 2026-07-28 discovery and resource subscriptions**: stateless per-request `_meta` validation, `server/discover`, `subscriptions/listen` acknowledgements, coalesced dirty-URI invalidation notifications from WinMCP protocol 2 events, bounded output queue for slow consumers, and legacy handshake compatibility
@@ -64,6 +64,9 @@ Records are keyed `sha256(clientInfo.name | endpoint_id | WxH)` — stable acros
 | `vnc_active_window` | Get the focused window's title, class, position, size, and PID. |
 | `vnc_set_active_window` | Activate a window by title substring, class name, or PID. |
 | `vnc_manage_window` | Minimize, maximize, restore, or close a window by title, class, or PID. |
+| `vnc_move_window` | Move a visible restored window by `window_id` or title/class/pid to `x`/`y`; returns the actual window snapshot. |
+| `vnc_resize_window` | Resize a visible restored window by `window_id` or title/class/pid to `w`/`h`; returns the actual window snapshot. |
+| `vnc_wait_for_window` | Wait event-driven (agent WinEvent hooks) for a matching window to appear, with `timeout_ms` (default 10000, max 60000). |
 | `vnc_run_command` | Execute a command via `cmd.exe /c`, return stdout/stderr/exit code. Configurable timeout. |
 | `vnc_shell` | Execute a script in a **persistent PowerShell session** on the agent (state, cwd, and modules survive across calls; no cmd.exe quoting problems), or pass `shell="cmd"` for the stateless run_command path. Returns merged output, exit code, elapsed ms, and `timed_out`/`session_restarted` flags. |
 | `vnc_screen_info` | Get monitor layout, resolution, and DPI. |

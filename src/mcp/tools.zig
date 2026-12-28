@@ -3517,6 +3517,9 @@ const batch_allowed_tools = [_][]const u8{
     "vnc_active_window",
     "vnc_set_active_window",
     "vnc_manage_window",
+    "vnc_move_window",
+    "vnc_resize_window",
+    "vnc_wait_for_window",
     "vnc_run_command",
     "vnc_shell",
     "vnc_shell_state",
@@ -3954,6 +3957,12 @@ pub fn handleTool(allocator: std.mem.Allocator, name: []const u8, arguments: ?Js
         return toolSetActiveWindow(allocator, arguments);
     } else if (std.mem.eql(u8, name, "vnc_manage_window")) {
         return toolManageWindow(allocator, arguments);
+    } else if (std.mem.eql(u8, name, "vnc_move_window")) {
+        return toolMoveWindow(allocator, arguments);
+    } else if (std.mem.eql(u8, name, "vnc_resize_window")) {
+        return toolResizeWindow(allocator, arguments);
+    } else if (std.mem.eql(u8, name, "vnc_wait_for_window")) {
+        return toolWaitForWindow(allocator, arguments);
     } else if (std.mem.eql(u8, name, "vnc_helper_clipboard_get")) {
         return toolHelperClipboardGet(allocator, arguments);
     } else if (std.mem.eql(u8, name, "vnc_helper_clipboard_set")) {
@@ -7218,6 +7227,114 @@ fn toolManageWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
     defer allocator.free(extra);
 
     const response = callHelper(allocator, arguments, "manage_window", extra) catch |err| {
+        if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
+        return helperErr(allocator, err);
+    };
+    return helperResponseContent(allocator, response);
+}
+
+fn appendWindowSelectorFields(
+    allocator: std.mem.Allocator,
+    parts: *std.ArrayList(u8),
+    args: std.json.ObjectMap,
+    first: *bool,
+) !usize {
+    var count: usize = 0;
+    const string_fields = [_][]const u8{ "window_id", "title", "class" };
+    for (string_fields) |key| {
+        if (getString(args, key)) |value| {
+            if (!first.*) try parts.append(allocator, ',');
+            first.* = false;
+            const escaped = try helper.jsonEscape(allocator, value);
+            defer allocator.free(escaped);
+            const chunk = try std.fmt.allocPrint(allocator, "\"{s}\":\"{s}\"", .{ key, escaped });
+            defer allocator.free(chunk);
+            try parts.appendSlice(allocator, chunk);
+            count += 1;
+        }
+    }
+    if (getInt(args, "pid")) |pid| {
+        if (!first.*) try parts.append(allocator, ',');
+        first.* = false;
+        const chunk = try std.fmt.allocPrint(allocator, "\"pid\":{d}", .{pid});
+        defer allocator.free(chunk);
+        try parts.appendSlice(allocator, chunk);
+        count += 1;
+    }
+    return count;
+}
+
+fn appendIntField(
+    allocator: std.mem.Allocator,
+    parts: *std.ArrayList(u8),
+    first: *bool,
+    key: []const u8,
+    value: i64,
+) !void {
+    if (!first.*) try parts.append(allocator, ',');
+    first.* = false;
+    const chunk = try std.fmt.allocPrint(allocator, "\"{s}\":{d}", .{ key, value });
+    defer allocator.free(chunk);
+    try parts.appendSlice(allocator, chunk);
+}
+
+fn toolMoveWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
+    const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
+    const x = getInt(args, "x") orelse return error.InvalidArgument;
+    const y = getInt(args, "y") orelse return error.InvalidArgument;
+
+    var parts = std.ArrayList(u8){};
+    defer parts.deinit(allocator);
+    var first = true;
+    const selectors = try appendWindowSelectorFields(allocator, &parts, args, &first);
+    if (selectors == 0) return errorTextContent(allocator, "Provide window_id or at least one of: title, class, pid");
+    try appendIntField(allocator, &parts, &first, "x", x);
+    try appendIntField(allocator, &parts, &first, "y", y);
+
+    const response = callHelper(allocator, arguments, "move_window", parts.items) catch |err| {
+        if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
+        return helperErr(allocator, err);
+    };
+    return helperResponseContent(allocator, response);
+}
+
+fn toolResizeWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
+    const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
+    const w = getInt(args, "w") orelse return error.InvalidArgument;
+    const h = getInt(args, "h") orelse return error.InvalidArgument;
+
+    var parts = std.ArrayList(u8){};
+    defer parts.deinit(allocator);
+    var first = true;
+    const selectors = try appendWindowSelectorFields(allocator, &parts, args, &first);
+    if (selectors == 0) return errorTextContent(allocator, "Provide window_id or at least one of: title, class, pid");
+    try appendIntField(allocator, &parts, &first, "w", w);
+    try appendIntField(allocator, &parts, &first, "h", h);
+
+    const response = callHelper(allocator, arguments, "resize_window", parts.items) catch |err| {
+        if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
+        return helperErr(allocator, err);
+    };
+    return helperResponseContent(allocator, response);
+}
+
+fn toolWaitForWindow(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
+    const args = if (arguments) |a| (if (a == .object) a.object else return error.InvalidArgument) else return error.InvalidArgument;
+    var timeout_ms: i64 = 10000;
+    if (getInt(args, "timeout_ms")) |t| {
+        if (t < 1 or t > 60000) return errorTextContent(allocator, "Invalid timeout_ms (expected 1 to 60000)");
+        timeout_ms = t;
+    }
+
+    var parts = std.ArrayList(u8){};
+    defer parts.deinit(allocator);
+    var first = true;
+    const selectors = try appendWindowSelectorFields(allocator, &parts, args, &first);
+    if (selectors == 0) return errorTextContent(allocator, "Provide window_id or at least one of: title, class, pid");
+    try appendIntField(allocator, &parts, &first, "timeout_ms", timeout_ms);
+
+    const timeout_secs: u32 = @intCast(@min(@as(i64, 70), @divTrunc(timeout_ms + 999, 1000) + 5));
+    const response = callHelperWithTimeout(allocator, arguments, "wait_for_window", parts.items, timeout_secs) catch |err| {
         if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
         return helperErr(allocator, err);
     };
@@ -19482,4 +19599,127 @@ test "vnc_batch stops on error by default and continues when requested" {
     try std.testing.expectEqualStrings("error", upload_steps[0].object.get("status").?.string);
     try std.testing.expect(std.mem.startsWith(u8, upload_steps[0].object.get("summary").?.string, "Failed to open local file"));
     try std.testing.expectEqual(@as(u32, 3), agent.mouse_click_calls.load(.acquire));
+}
+
+test "window move, resize and wait tools build agent requests" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var caps_arena = std.heap.ArenaAllocator.init(allocator);
+    defer caps_arena.deinit();
+    const caps = try testV2Caps(caps_arena.allocator(), .{
+        .commands = "\"capabilities\",\"window_list\",\"move_window\",\"resize_window\",\"wait_for_window\"",
+        .native = "",
+        .families = "\"capability\":[\"capabilities\"],\"window\":[\"window_list\",\"move_window\",\"resize_window\",\"wait_for_window\"]",
+    });
+
+    const h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = caps,
+    };
+    defer agent.close();
+    try agent.start();
+
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const moved = try handleTool(a, "vnc_move_window", try testArgs(a, "{\"window_id\":\"w-0123456789abcdef\",\"x\":120,\"y\":80}"));
+    try std.testing.expect(moved.object.get("isError") == null);
+    const move_req = agent.findRequest("\"command\":\"move_window\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, move_req, "\"window_id\":\"w-0123456789abcdef\",\"x\":120,\"y\":80") != null);
+
+    const resized = try handleTool(a, "vnc_resize_window", try testArgs(a, "{\"title\":\"Notepad\",\"w\":900,\"h\":650}"));
+    try std.testing.expect(resized.object.get("isError") == null);
+    const resize_req = agent.findRequest("\"command\":\"resize_window\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, resize_req, "\"title\":\"Notepad\",\"w\":900,\"h\":650") != null);
+
+    const waited = try handleTool(a, "vnc_wait_for_window", try testArgs(a, "{\"class\":\"Notepad\",\"timeout_ms\":250}"));
+    try std.testing.expect(waited.object.get("isError") == null);
+    const wait_req = agent.findRequest("\"command\":\"wait_for_window\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, wait_req, "\"class\":\"Notepad\",\"timeout_ms\":250") != null);
+
+    const no_selector = try handleTool(a, "vnc_move_window", try testArgs(a, "{\"x\":1,\"y\":2}"));
+    try std.testing.expect(no_selector.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(no_selector), "Provide window_id") != null);
+
+    const bad_timeout = try handleTool(a, "vnc_wait_for_window", try testArgs(a, "{\"title\":\"Notepad\",\"timeout_ms\":60001}"));
+    try std.testing.expect(bad_timeout.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(bad_timeout), "Invalid timeout_ms") != null);
+    try std.testing.expect(agent.findRequest("\"command\":\"wait_for_window\"").?.len > 0);
+}
+
+test "window operation tools are capability gated" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var caps_arena = std.heap.ArenaAllocator.init(allocator);
+    defer caps_arena.deinit();
+    const caps = try testV2Caps(caps_arena.allocator(), .{
+        .commands = "\"capabilities\",\"window_list\"",
+        .native = "",
+        .families = "\"capability\":[\"capabilities\"],\"window\":[\"window_list\"]",
+    });
+
+    const h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = caps,
+    };
+    defer agent.close();
+    try agent.start();
+
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const moved = try handleTool(a, "vnc_move_window", try testArgs(a, "{\"title\":\"Notepad\",\"x\":1,\"y\":2}"));
+    try std.testing.expect(moved.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(moved), "does not advertise this command") != null);
+    try std.testing.expect(agent.findRequest("\"command\":\"move_window\"") == null);
+
+    const waited = try handleTool(a, "vnc_wait_for_window", try testArgs(a, "{\"class\":\"Notepad\",\"timeout_ms\":50}"));
+    try std.testing.expect(waited.object.get("isError").?.bool);
+    try std.testing.expect(agent.findRequest("\"command\":\"wait_for_window\"") == null);
 }

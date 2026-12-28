@@ -264,6 +264,55 @@
     }
   },
   {
+    "name": "vnc_move_window",
+    "description": "Move a visible, non-minimized, non-maximized window to a new top-left position. Matches by window_id or by title/class/pid and returns the actual desktop.windows.v1 snapshot. Requires the vnc-helper agent (WinMCP move_window command).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window_id": {"type": "string", "description": "Opaque stable window id from vnc_window_list/vnc_active_window (cannot combine with title/class/pid)"},
+        "title": {"type": "string", "description": "substring match"},
+        "class": {"type": "string", "description": "exact match"},
+        "pid": {"type": "integer"},
+        "x": {"type": "integer", "description": "target left edge"},
+        "y": {"type": "integer", "description": "target top edge"},
+        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
+      },
+      "required": ["x", "y"]
+    }
+  },
+  {
+    "name": "vnc_resize_window",
+    "description": "Resize a visible, non-minimized, non-maximized window. Matches by window_id or by title/class/pid and returns the actual desktop.windows.v1 snapshot (which may differ on enforced min/max sizes). Requires the vnc-helper agent (WinMCP resize_window command).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window_id": {"type": "string", "description": "Opaque stable window id from vnc_window_list/vnc_active_window (cannot combine with title/class/pid)"},
+        "title": {"type": "string", "description": "substring match"},
+        "class": {"type": "string", "description": "exact match"},
+        "pid": {"type": "integer"},
+        "w": {"type": "integer", "description": "target width"},
+        "h": {"type": "integer", "description": "target height"},
+        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
+      },
+      "required": ["w", "h"]
+    }
+  },
+  {
+    "name": "vnc_wait_for_window",
+    "description": "Wait for a visible top-level window matching window_id or title/class/pid to exist using agent-side event hooks (no polling), bounded by timeout_ms. Returns immediately with waited_ms when matching; returns the window snapshot on appearance or an error on timeout. Requires the vnc-helper agent (WinMCP wait_for_window command).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "window_id": {"type": "string", "description": "Opaque stable window id (cannot combine with title/class/pid)"},
+        "title": {"type": "string", "description": "substring match"},
+        "class": {"type": "string", "description": "exact match"},
+        "pid": {"type": "integer"},
+        "timeout_ms": {"type": "integer", "description": "wait timeout ms; default 10000", "minimum": 1, "maximum": 60000},
+        "endpoint": {"type": "string", "description": "Endpoint ID; default endpoint if omitted"}
+      }
+    }
+  },
+  {
     "name": "vnc_run_command",
     "description": "Run a command via cmd.exe /c on the remote Windows machine; returns stdout, stderr, and exit code. Requires the vnc-helper agent.",
     "inputSchema": {

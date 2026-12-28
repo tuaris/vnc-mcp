@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Window move, resize and event-driven wait tools**: `vnc_move_window` (target `window_id` or `title`/`class`/`pid`, required `x`/`y`), `vnc_resize_window` (same selectors, required `w`/`h`), and `vnc_wait_for_window` (selector plus `timeout_ms` 1-60000, default 10000). They call the WinMCP agent `move_window`/`resize_window`/`wait_for_window` commands, are capability-gated on the advertised command list, return the agent's actual `desktop.windows.v1` snapshot (wait includes `waited_ms`), and feed structured agent errors into `isError` results (including inside `vnc_batch`). The tool deadline for `vnc_wait_for_window` scales with `timeout_ms` plus a 10 s margin, and all three tools are allowed batch steps. Advertised tool count is now 47. Requires WinMCP with the matching window operations commands.
+
 ## [0.18.0] - 2026-12-27
 
 ### Added
