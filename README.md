@@ -14,6 +14,7 @@ Built in **Zig**. The MCP server runs on FreeBSD or Linux and communicates with 
 - **Coordinate calibration** — `vnc_calibrate` measures how your IDE displays screenshots (scaled/cropped) once, saves the transform per (client, endpoint, resolution), and `coordinate_space="calibrated"` then lets you read click coordinates straight off returned images
 - **Visual click confirmation**: clicks return a confirmation screenshot when capture succeeds; WinMCP agent clicks request a yellow marker ring at the click point, while RFB-only endpoints return the cursor highlight pointer beacon when available
 - **Cursor visibility**: screenshots default to an oversized cyan pointer beacon (black outline, white outer rim, soft drop shadow and soft cyan glow) drawn over the cursor with the arrow tip on the pointer hotspot plus position, hotspot, shape class and size metadata when the source provides it (WinMCP `cursor_highlight` or RFB cursor pseudo-encoding/pointer estimate); disable with `cursor_highlight=false`. See [doc/cursor-gallery/gallery.html](doc/cursor-gallery/gallery.html) for the pointer option gallery
+- **Compressed RFB encodings**: RFB connections prefer Tight, ZRLE and Zlib ahead of Raw (`SetEncodings`), decode persistent zlib streams across rectangles, ZRLE tile subencodings (raw/solid/packed palette/plain RLE/palette RLE with 3-byte CPIXEL packing), and Tight Fill/Copy/Palette/Gradient filters with four resettable zlib streams; compressed decoding state is freed on disconnect and malformed compressed payloads retire the stream
 - **Coordinate grid** — `vnc_grid` overlays a labeled grid (A1–P12) and returns center coordinates for every cell
 - **Coordinate verification** — `vnc_probe` places a marker on a screenshot without interacting with the desktop
 - **Resolution metadata** — screenshots include pixel dimensions so AI agents can compute coordinates accurately
@@ -383,6 +384,7 @@ Download the installer from the [WinMCP releases page](https://pacyworld.dev/win
 **MCP server:**
 - Zig 0.15.x (build only)
 - OpenSSL libcrypto (DES for VNC auth)
+- zlib (RFB Zlib/ZRLE/Tight decompression)
 - stb_image_write.h (bundled, JPEG encoding)
 
 ## CI/CD
