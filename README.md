@@ -10,7 +10,8 @@ Built in **Zig**. The MCP server runs on FreeBSD or Linux and communicates with 
 - **Batch/macro tool**: `vnc_batch` executes up to 32 ordered steps of existing tools plus `wait_ms` waits in one call with optional `stop_on_error: false`, a shared overall deadline, upfront step validation, rejection of nested `vnc_batch`/`vnc_calibrate`, per-step JSON summaries, and at most 4 returned images (8 MiB total base64 cap)
 - **Read-only browser MCP resources**: session state, viewport and element PNG screenshots, element handles/text, devtools state/tabs, captured console and network data, request detail, and live DOM queries under `desktop://{endpoint}/browser/...`
 - **MCP 2026-07-28 discovery and resource subscriptions**: stateless per-request `_meta` validation, `server/discover`, `subscriptions/listen` acknowledgements, coalesced dirty-URI invalidation notifications from WinMCP protocol 2 events, bounded output queue for slow consumers, and legacy handshake compatibility
-- **Agent capture backend for annotated tools**: `vnc_probe`, `vnc_grid`, `vnc_calibrate`, `vnc_capture_burst` and agent click confirmation prefer raw RGB888 frames via the WinMCP protocol 2 binary channel (`binary_channel` feature + native `raw_frame`) and fall back to RFB or the legacy agent screenshot path; burst uses the agent's bounded latest-frame capture stream (`stream` feature + `stream_start`/`stream_get`/`stream_stop`) when advertised with per-tick capture fallback; coordinate resolution for agent-only endpoints uses `screen_info` monitor geometry; monitor screenshot resources use indexed agent capture (`multi_monitor` native capability) with legacy region-crop fallback
+- **Agent capture backend for annotated tools**: `vnc_probe`, `vnc_grid`, `vnc_calibrate`, `vnc_capture_burst` and agent click confirmation prefer raw RGB888 frames via the WinMCP protocol 2 binary channel (`binary_channel` feature + native `raw_frame`) and fall back to RFB or the legacy agent screenshot path; burst uses the agent's bounded latest-frame capture stream (`stream` feature + `stream_start`/`stream_get`/`stream_stop`) when advertised with per-tick capture fallback; coordinate resolution for agent-only endpoints uses `screen_info` monitor geometry; monitor screenshot resources use indexed agent capture (`multi_monitor` native capability) with legacy region-crop fallback, or RFB `ExtendedDesktopSize` screen cropping for VNC-only endpoints and fallback
+- **RFB desktop size and screen layout**: RFB connections advertise `ExtendedDesktopSize` (-308) and legacy `DesktopSize` (-223); the client parses screen layouts (id, position, dimensions, flags), resizes and invalidates the framebuffer on size changes, keeps pixels across layout-only changes, ignores denied `SetDesktopSize` replies with their undefined fields consumed, and follows layout-only replies to non-incremental requests with an incremental pixel request. `vnc_screen_info` falls back to the RFB layout (`source:"rfb"`, `extended_desktop_size`, width/height, monitors with id/x/y/w/h/primary/flags) on VNC-only or helper-failed endpoints, and `desktop://{endpoint}/monitor/{n}/screenshot` crops the requested screen from the framebuffer
 - **Agent-first fallback boundary**: pointer/keyboard input, clipboard/paste, screenshot, dimensions, and clipboard/screenshot resources route their RFB fallback selection through `DesktopBackend`; agent-only endpoints report structured errors with `no VNC fallback is configured for this endpoint` instead of surfacing raw acquisition errors or creating RFB pool entries, while dual-protocol endpoints keep the existing RFB fallback and deadline/cancellation behavior
 - **Coordinate calibration** — `vnc_calibrate` measures how your IDE displays screenshots (scaled/cropped) once, saves the transform per (client, endpoint, resolution), and `coordinate_space="calibrated"` then lets you read click coordinates straight off returned images
 - **Visual click confirmation**: clicks return a confirmation screenshot when capture succeeds; WinMCP agent clicks request a yellow marker ring at the click point, while RFB-only endpoints return the cursor highlight pointer beacon when available
@@ -45,6 +46,7 @@ Built in **Zig**. The MCP server runs on FreeBSD or Linux and communicates with 
 | `vnc_clipboard_get` | Read remote clipboard. Prefers the WinMCP agent's current Unicode clipboard text and falls back to VNC ServerCutText. |
 | `vnc_paste_text` | Set clipboard + Ctrl+V. Prefers the WinMCP agent's serialized `paste_text` (Unicode, held-modifier guard) and falls back to RFB. |
 | `vnc_list_endpoints` | List registered VNC endpoints with connection status. |
+| `vnc_screen_info` | Get monitor layout, resolution, and DPI from the WinMCP agent; VNC-only/fallback endpoints return the RFB screen layout (`source:"rfb"`, `extended_desktop_size`, width/height, monitor id/coordinates/dimensions/flags). |
 | `vnc_calibrate` | One-time per (client, endpoint, resolution): place numbered markers, report where they appear in your view, save the pixel transform to disk. |
 
 ### Coordinate calibration
@@ -71,7 +73,6 @@ Records are keyed `sha256(clientInfo.name | endpoint_id | WxH)` — stable acros
 | `vnc_wait_for_window` | Wait event-driven (agent WinEvent hooks) for a matching window to appear, with `timeout_ms` (default 10000, max 60000). |
 | `vnc_run_command` | Execute a command via `cmd.exe /c`, return stdout/stderr/exit code. Configurable timeout. |
 | `vnc_shell` | Execute a script in a **persistent PowerShell session** on the agent (state, cwd, and modules survive across calls; no cmd.exe quoting problems), or pass `shell="cmd"` for the stateless run_command path. Returns merged output, exit code, elapsed ms, and `timed_out`/`session_restarted` flags. |
-| `vnc_screen_info` | Get monitor layout, resolution, and DPI. |
 | `vnc_upload_file` | Transfer a local file to the remote filesystem (max 10MB, base64 over TCP). |
 | `vnc_download_file` | Retrieve a file from the remote filesystem to local disk (max 10MB). |
 | `vnc_helper_clipboard_get` | Read Windows clipboard via Win32 API (full Unicode, CF_UNICODETEXT). |
@@ -140,7 +141,7 @@ Read-only MCP resources expose endpoint state and desktop views without a tool c
 | `desktop://{endpoint}` | Composite JSON: endpoint/protocol configuration, VNC connection state, freshly probed WinMCP capabilities (protocol 2 own-session state/interactive/locked, integrity, monitors/completeness, logical DPI/provenance, command families when advertised), screen info, cursor position, and active window when available |
 | `desktop://{endpoint}/features` | Normalized `desktop.features.v1` capability map: endpoint protocols, transport/agent negotiation, session/integrity, monitors/DPI, native/commands/command families, server resource support flags (`ui.v1`, `desktop.browser.v1`, stable ids, UI snapshot, window capture, browser Marionette/devtools, subscriptions, advertised subscription event names) and resource limits; legacy protocol 1 and VNC-only endpoints return valid envelopes, unsupported capabilities are reported in `errors` |
 | `desktop://{endpoint}/screenshot` | JPEG desktop screenshot; same agent-first/RFB fallback as `vnc_screenshot`, with cursor highlight and metadata |
-| `desktop://{endpoint}/monitor/{n}/screenshot` | JPEG crop of zero-based monitor `n`; requires the WinMCP agent `screen_info`/`screenshot` commands |
+| `desktop://{endpoint}/monitor/{n}/screenshot` | JPEG crop of zero-based monitor `n`: indexed WinMCP agent capture (with legacy region crop) or RFB `ExtendedDesktopSize` screen crop from the framebuffer; single-screen/implicit RFB endpoints expose monitor 0 as the whole framebuffer |
 | `desktop://{endpoint}/windows` | JSON window list from the WinMCP agent: normalized `desktop.windows.v1` (`schema`, `revision`, `active_window_id`, per-window `window_id`/`states` when the agent advertises `window_identity_v1`), or a `desktop.windows.v0` wrapper around the legacy list (no stable ids) |
 | `desktop://{endpoint}/windows/{window_id}` | Single window detail from a `desktop.windows.v1` agent (title, class, bounds, pid, foreground, window_id, revision, states); legacy agents return Resource unavailable/unsupported, unknown ids return Resource not found |
 | `desktop://{endpoint}/windows/{window_id}/screenshot` | JPEG capture of the window's current bounds with cursor highlight/metadata where supported; requires WinMCP protocol 2 `window_capture`. Agent-only; unknown/unsupported windows return explicit resource errors |
@@ -178,13 +179,13 @@ or mismatched snapshot reports `stale_revision`.
 Resources that require a WinMCP command absent from the endpoint's negotiated capabilities
 report `Resource unavailable: endpoint capabilities do not advertise the required WinMCP
 command`; VNC-only endpoints return Resource unsupported for agent-only views (windows, window
-screenshots, monitor screenshots, UI trees and browser views) instead of reporting unavailable;
-the composite resource marks gated fields with `"error":"unsupported"`. `/features` reports the
+screenshots, UI trees and browser views) instead of reporting unavailable; monitor screenshots
+are served for VNC endpoints through RFB screen layout cropping. The composite resource marks gated fields with `"error":"unsupported"`. `/features` reports the
 agent's advertised notification event names in `resources.subscription_events` (empty when the
 protocol 1 or VNC-only endpoint does not advertise them).
 `resources/templates/list` advertises the parameterized template forms supported by the configured
-endpoints: agent-only templates are omitted when no endpoint enables WinMCP, and screenshot/clipboard
-templates are omitted when no endpoint enables VNC or WinMCP. Each desktop resource read
+endpoints: agent-only templates are omitted when no endpoint enables WinMCP, and
+screenshot/monitor/clipboard templates are omitted when no endpoint enables VNC or WinMCP. Each desktop resource read
 shares a 10-second deadline across helper/screenshot steps; browser resources use a per-read
 deadline of `timeout_ms + 10 s` (capped at 60 s), with `timeout_ms` accepted in 1000-50000 ms and
 backend defaults of 30 s for Marionette and 15 s for devtools.

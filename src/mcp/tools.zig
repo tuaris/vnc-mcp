@@ -831,6 +831,7 @@ const DesktopBackend = struct {
         const base64_encoder = std.base64.standard;
         const encoded_len = base64_encoder.Encoder.calcSize(jpeg.len);
         const encoded = try allocator.alloc(u8, encoded_len);
+        errdefer allocator.free(encoded);
         _ = base64_encoder.Encoder.encode(encoded, jpeg);
         var meta_buf = std.ArrayList(u8){};
         errdefer meta_buf.deinit(allocator);
@@ -839,6 +840,63 @@ const DesktopBackend = struct {
         try meta_buf.appendSlice(allocator, base);
         try appendRfbCursorSummary(allocator, &meta_buf, client, true);
         return .{ .image = .{ .base64 = encoded, .meta_text = try meta_buf.toOwnedSlice(allocator), .mime_type = "image/jpeg" } };
+    }
+
+    fn rfbMonitorScreenshotResource(
+        self: DesktopBackend,
+        allocator: std.mem.Allocator,
+        monitor_index: u32,
+        deadline: u64,
+    ) !ResourceContent {
+        if (connections == null) return error.ResourceUnavailable;
+        var cancel = CallCancel{};
+        cancel.deadline_ns = deadline;
+        beginCallTracking(&cancel);
+        defer {
+            beginCallTracking(null);
+            cancel.deinit();
+        }
+        const client = self.acquireRfb() catch return error.ResourceUnavailable;
+        if (client.pointerEstimate() != null)
+            client.enableCursorEncoding() catch return error.ResourceUnavailable;
+        // One non-incremental frame establishes the screen layout and current
+        // pixels; no full screenshot flush loop is needed for a crop.
+        client.syncFullFrame() catch return error.ResourceUnavailable;
+        const layout = client.screenLayout();
+        var sx: u16 = 0;
+        var sy: u16 = 0;
+        const frame_dims = blk: {
+            const fb = &(client.framebuffer orelse return error.ResourceUnavailable);
+            break :blk .{ fb.width, fb.height };
+        };
+        var sw: u16 = frame_dims[0];
+        var sh: u16 = frame_dims[1];
+        if (layout.len == 0) {
+            // A client without layout details still exposes monitor 0 as the
+            // whole framebuffer (legacy single-screen semantics).
+            if (monitor_index != 0) return error.ResourceNotFound;
+        } else {
+            if (monitor_index >= layout.len) return error.ResourceNotFound;
+            const screen = layout[monitor_index];
+            if (screen.width == 0 or screen.height == 0 or
+                screen.x >= frame_dims[0] or screen.y >= frame_dims[1])
+                return error.ResourceUnavailable;
+            sx = screen.x;
+            sy = screen.y;
+            sw = @min(screen.width, frame_dims[0] - sx);
+            sh = @min(screen.height, frame_dims[1] - sy);
+        }
+        if (sw == 0 or sh == 0) return error.ResourceUnavailable;
+        var frame = client.compositedFramebufferWithHighlight(allocator, true) catch return error.ResourceUnavailable;
+        defer frame.deinit();
+        const jpeg = image.encodeJpegRegion(allocator, &frame, 90, sx, sy, sw, sh, 1.0) catch return error.ResourceUnavailable;
+        defer allocator.free(jpeg);
+        const encoded_len = std.base64.standard.Encoder.calcSize(jpeg.len);
+        const encoded = try allocator.alloc(u8, encoded_len);
+        errdefer allocator.free(encoded);
+        _ = std.base64.standard.Encoder.encode(encoded, jpeg);
+        const meta = try formatRfbMonitorScreenshotMeta(allocator, monitor_index, sx, sy, sw, sh, frame.width, frame.height, client);
+        return .{ .image = .{ .base64 = encoded, .meta_text = meta, .mime_type = "image/jpeg" } };
     }
 };
 
@@ -1366,9 +1424,9 @@ pub fn buildResourceTemplates(allocator: std.mem.Allocator) ![]u8 {
     try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/features", "Features", "Normalized desktop.features.v1 capability and feature map.", "application/json");
     if (any_capture) {
         try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/screenshot", "Desktop screenshot", "Current desktop screenshot (WinMCP agent DXGI when available, RFB fallback).", "image/jpeg");
+        try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/monitor/{n}/screenshot", "Monitor screenshot", "Zero-based monitor capture: WinMCP indexed capture or RFB ExtendedDesktopSize screen crop.", "image/jpeg");
     }
     if (any_winmcp) {
-        try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/monitor/{n}/screenshot", "Monitor screenshot", "Zero-based monitor crop from the WinMCP agent.", "image/jpeg");
         try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows", "Window list", "Top-level window list from the WinMCP agent (desktop.windows.v1 or legacy v0).", "application/json");
         try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}", "Window detail", "Single window detail from a desktop.windows.v1 agent.", "application/json");
         try appendResourceTemplate(allocator, &out, &first, "desktop://{endpoint}/windows/{window_id}/screenshot", "Window screenshot", "Current bounds capture of one window (requires WinMCP window_capture).", "image/jpeg");
@@ -1528,38 +1586,43 @@ fn screenshotResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endp
     return error.ResourceUnavailable;
 }
 
-fn monitorScreenshotResource(
+const MonitorAgentOutcome = union(enum) {
+    content: ResourceContent,
+    not_found,
+    unsupported,
+    unavailable,
+};
+
+fn monitorScreenshotAgentResource(
     allocator: std.mem.Allocator,
-    ep: *const registry_mod.Endpoint,
     arguments: JsonValue,
     monitor_index: u32,
     deadline: u64,
-) !ResourceContent {
-    if (!ep.winmcpEnabled()) return error.ResourceUnsupported;
-    const timeout = helperTimeoutForDeadline(deadline) orelse return error.ResourceUnavailable;
+) !MonitorAgentOutcome {
+    const timeout = helperTimeoutForDeadline(deadline) orelse return .unavailable;
     const response = callHelperWithDeadline(allocator, arguments, "screen_info", null, timeout, deadline) catch |err| {
-        if (err == error.AgentCommandUnsupported) return error.ResourceUnsupported;
-        return error.ResourceUnavailable;
+        if (err == error.AgentCommandUnsupported) return .unsupported;
+        return .unavailable;
     };
     defer allocator.free(response);
-    const parsed = std.json.parseFromSlice(JsonValue, allocator, response, .{ .ignore_unknown_fields = true }) catch return error.ResourceUnavailable;
+    const parsed = std.json.parseFromSlice(JsonValue, allocator, response, .{ .ignore_unknown_fields = true }) catch return .unavailable;
     defer parsed.deinit();
-    const root = if (parsed.value == .object) parsed.value.object else return error.ResourceUnavailable;
+    const root = if (parsed.value == .object) parsed.value.object else return .unavailable;
     switch (helperClassifyParsedReply(root, "screen_info")) {
         .ok => {},
-        else => return error.ResourceUnavailable,
+        else => return .unavailable,
     }
     const data = if (root.get("data")) |d| (if (d == .object) d.object else null) else null;
-    if (data == null) return error.ResourceUnavailable;
+    if (data == null) return .unavailable;
     const monitors = if (data.?.get("monitors")) |m| (if (m == .array) m.array else null) else null;
-    if (monitors == null) return error.ResourceUnavailable;
-    if (monitor_index >= monitors.?.items.len) return error.ResourceNotFound;
-    const mon = if (monitors.?.items[monitor_index] == .object) monitors.?.items[monitor_index].object else return error.ResourceUnavailable;
+    if (monitors == null) return .unavailable;
+    if (monitor_index >= monitors.?.items.len) return .not_found;
+    const mon = if (monitors.?.items[monitor_index] == .object) monitors.?.items[monitor_index].object else return .unavailable;
     const mx = if (mon.get("x")) |v| (if (v == .integer) v.integer else null) else null;
     const my = if (mon.get("y")) |v| (if (v == .integer) v.integer else null) else null;
     const mw = if (mon.get("w")) |v| (if (v == .integer) v.integer else null) else null;
     const mh = if (mon.get("h")) |v| (if (v == .integer) v.integer else null) else null;
-    if (mx == null or my == null or mw == null or mh == null or mw.? <= 0 or mh.? <= 0) return error.ResourceUnavailable;
+    if (mx == null or my == null or mw == null or mh == null or mw.? <= 0 or mh.? <= 0) return .unavailable;
     // Agents advertising native multi_monitor capture the selected monitor
     // directly by index (coordinates relative to that monitor). Older agents
     // keep the legacy virtual-desktop region crop.
@@ -1569,14 +1632,36 @@ fn monitorScreenshotResource(
             const region = [4]i64{ mx.?, my.?, mw.?, mh.? };
             break :blk switch (fetchAgentScreenshotRegionOutcome(allocator, arguments, 90, region, true, deadline)) {
                 .data => |shot_data| shot_data,
-                .unsupported => return error.ResourceUnsupported,
-                .unavailable => return error.ResourceUnavailable,
+                .unsupported => return .unsupported,
+                .unavailable => return .unavailable,
             };
         },
-        .unavailable => return error.ResourceUnavailable,
+        .unavailable => return .unavailable,
     };
     const meta = try formatAgentScreenshotMeta(allocator, null, shot, monitor_index, false);
-    return .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta, .mime_type = "image/jpeg" } };
+    return .{ .content = .{ .image = .{ .base64 = shot.content_b64, .meta_text = meta, .mime_type = "image/jpeg" } } };
+}
+
+fn monitorScreenshotResource(
+    allocator: std.mem.Allocator,
+    ep: *const registry_mod.Endpoint,
+    arguments: JsonValue,
+    monitor_index: u32,
+    deadline: u64,
+) !ResourceContent {
+    if (ep.winmcpEnabled()) {
+        switch (try monitorScreenshotAgentResource(allocator, arguments, monitor_index, deadline)) {
+            .content => |res| return res,
+            .not_found => return error.ResourceNotFound,
+            .unsupported => if (!ep.vncEnabled()) return error.ResourceUnsupported,
+            .unavailable => if (!ep.vncEnabled()) return error.ResourceUnavailable,
+        }
+    } else if (!ep.vncEnabled()) {
+        return error.ResourceUnsupported;
+    }
+    const backend = DesktopBackend.forEndpoint(ep, arguments);
+    if (!backend.rfbFallbackConfigured()) return error.ResourceUnavailable;
+    return backend.rfbMonitorScreenshotResource(allocator, monitor_index, deadline);
 }
 
 /// Classify a composite-state helper reply. Returns null when the reply has
@@ -4199,6 +4284,30 @@ fn formatRfbScreenshotMeta(
     defer allocator.free(base);
     try out.appendSlice(allocator, base);
     try appendRfbCursorSummary(allocator, &out, client, highlighted);
+    return out.toOwnedSlice(allocator);
+}
+
+fn formatRfbMonitorScreenshotMeta(
+    allocator: std.mem.Allocator,
+    monitor_index: u32,
+    sx: u16,
+    sy: u16,
+    sw: u16,
+    sh: u16,
+    fw: u16,
+    fh: u16,
+    client: *rfb_client.Client,
+) ![]u8 {
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    const base = try std.fmt.allocPrint(
+        allocator,
+        "Resolution: {d}x{d} pixels (RFB framebuffer crop, monitor {d} at {d},{d} of {d}x{d})",
+        .{ sw, sh, monitor_index, sx, sy, fw, fh },
+    );
+    defer allocator.free(base);
+    try out.appendSlice(allocator, base);
+    try appendRfbCursorSummary(allocator, &out, client, true);
     return out.toOwnedSlice(allocator);
 }
 
@@ -8020,9 +8129,73 @@ fn toolDevtools(allocator: std.mem.Allocator, name: []const u8, arguments: ?Json
     return helperResponseContent(allocator, response);
 }
 
+fn rfbScreenInfoJson(allocator: std.mem.Allocator, client: *rfb_client.Client) ![]u8 {
+    var out = std.ArrayList(u8){};
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"status\":\"ok\",\"data\":{\"source\":\"rfb\",\"extended_desktop_size\":");
+    try out.appendSlice(allocator, if (client.supportsExtendedDesktopSize()) "true" else "false");
+    const head = try std.fmt.allocPrint(allocator, ",\"width\":{d},\"height\":{d},\"monitors\":[", .{ client.width, client.height });
+    defer allocator.free(head);
+    try out.appendSlice(allocator, head);
+    const layout = client.screenLayout();
+    if (layout.len == 0) {
+        const item = try std.fmt.allocPrint(
+            allocator,
+            "{{\"id\":0,\"x\":0,\"y\":0,\"w\":{d},\"h\":{d},\"primary\":true,\"flags\":0}}",
+            .{ client.width, client.height },
+        );
+        defer allocator.free(item);
+        try out.appendSlice(allocator, item);
+    } else {
+        for (layout, 0..) |scr, idx| {
+            if (idx > 0) try out.append(allocator, ',');
+            const item = try std.fmt.allocPrint(
+                allocator,
+                "{{\"id\":{d},\"x\":{d},\"y\":{d},\"w\":{d},\"h\":{d},\"primary\":{s},\"flags\":{d}}}",
+                .{
+                    scr.id,
+                    scr.x,
+                    scr.y,
+                    scr.width,
+                    scr.height,
+                    if (idx == 0) "true" else "false",
+                    scr.flags,
+                },
+            );
+            defer allocator.free(item);
+            try out.appendSlice(allocator, item);
+        }
+    }
+    try out.appendSlice(allocator, "]}}");
+    return out.toOwnedSlice(allocator);
+}
+
+fn rfbScreenInfoTool(allocator: std.mem.Allocator, arguments: ?JsonValue, deadline: u64) !JsonValue {
+    const fallback = acquireRfbFallback(arguments, deadline);
+    const client = switch (fallback) {
+        .client => |c| c,
+        else => return rfbFallbackError(allocator, "screen_info was not retrieved", "No monitor layout was returned.", fallback),
+    };
+    client.syncFullFrame() catch |err| {
+        const msg = try std.fmt.allocPrint(allocator, "ERROR: RFB screen_info failed ({s}). No monitor layout was returned.", .{@errorName(err)});
+        defer allocator.free(msg);
+        return errorTextContent(allocator, msg);
+    };
+    const body = try rfbScreenInfoJson(allocator, client);
+    return textContent(allocator, body);
+}
+
 fn toolScreenInfo(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     const response = callHelper(allocator, arguments, "screen_info", null) catch |err| {
-        if (err == error.FramebufferNotReady) return helperNotConfigured(allocator);
+        if (err == error.FramebufferNotReady) {
+            const ep = getEndpoint(arguments) catch return helperNotConfigured(allocator);
+            if (!ep.vncEnabled()) return helperNotConfigured(allocator);
+            return rfbScreenInfoTool(allocator, arguments, toolDeadlineNs(multi_step_budget_ns));
+        }
+        const ep = getEndpoint(arguments) catch |get_err| return helperErr(allocator, get_err);
+        if (ep.vncEnabled() and helperPreSendFailure(err)) {
+            return rfbScreenInfoTool(allocator, arguments, toolDeadlineNs(multi_step_budget_ns));
+        }
         return helperErr(allocator, err);
     };
     return helperResponseContent(allocator, response);
@@ -9269,9 +9442,9 @@ fn readExactStreamT(stream: std.net.Stream, buf: []u8) !void {
     }
 }
 
-/// Complete the RFB 3.8 handshake on an accepted connection (None auth,
-/// 8x8 framebuffer). Returns once ServerInit has been sent.
-fn rfbHandshakeT(s: std.net.Stream) !void {
+/// Complete the RFB 3.8 handshake on an accepted connection (None auth).
+/// Returns once ServerInit has been sent.
+fn rfbHandshakeDimsT(s: std.net.Stream, width: u16, height: u16) !void {
     try s.writeAll("RFB 003.008\n");
     var ver: [12]u8 = undefined;
     try readExactStreamT(s, &ver);
@@ -9282,10 +9455,14 @@ fn rfbHandshakeT(s: std.net.Stream) !void {
     var client_init: [1]u8 = undefined;
     try readExactStreamT(s, &client_init);
     var init: [24]u8 = [_]u8{0} ** 24;
-    std.mem.writeInt(u16, init[0..2], 8, .big);
-    std.mem.writeInt(u16, init[2..4], 8, .big);
+    std.mem.writeInt(u16, init[0..2], width, .big);
+    std.mem.writeInt(u16, init[2..4], height, .big);
     @memcpy(init[4..20], &protocol_mod.PixelFormat.default_rgb888.encode());
     try s.writeAll(&init);
+}
+
+fn rfbHandshakeT(s: std.net.Stream) !void {
+    return rfbHandshakeDimsT(s, 8, 8);
 }
 
 /// Drain client messages until the client disconnects.
@@ -9664,8 +9841,8 @@ const RfbPointerRecordFixture = struct {
     }
 };
 
-fn rfbServerFullHandshakeT(s: std.net.Stream) !void {
-    try rfbHandshakeT(s);
+fn rfbServerFullHandshakeDimsT(s: std.net.Stream, width: u16, height: u16) !void {
+    try rfbHandshakeDimsT(s, width, height);
     var pf: [20]u8 = undefined;
     try rfbTestReadExact(s, &pf);
     if (pf[0] != 0) return error.UnexpectedMessage;
@@ -9678,6 +9855,10 @@ fn rfbServerFullHandshakeT(s: std.net.Stream) !void {
         var enc: [4]u8 = undefined;
         try rfbTestReadExact(s, &enc);
     }
+}
+
+fn rfbServerFullHandshakeT(s: std.net.Stream) !void {
+    return rfbServerFullHandshakeDimsT(s, 8, 8);
 }
 
 /// RFB peer accepting two sequential streams for pooled-retirement regression:
@@ -10510,6 +10691,176 @@ const RfbFrameFixture = struct {
                         _ = self.incremental_requests.fetchAdd(1, .acq_rel);
                     }
                     sendFrameUpdate(s) catch return;
+                }
+                const rest = plen - need;
+                std.mem.copyForwards(u8, buf[0..rest], buf[need..plen]);
+                plen = rest;
+            }
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = s.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch return;
+            if (rc == 0) continue;
+            if (plen >= buf.len) return;
+            const n = s.read(buf[plen..]) catch return;
+            if (n == 0) return;
+            plen += n;
+        }
+    }
+};
+
+/// RFB server that starts at 4x2, answers each non-incremental request with
+/// an ExtendedDesktopSize layout-only update (growing to 8x4 with two 4x4
+/// screens), and answers incremental requests with a full raw frame (left
+/// red, right blue). Exercises the real layout-only reply flow for monitor
+/// resources and screen_info.
+const RfbExtendedDesktopFixture = struct {
+    listener: std.net.Server,
+    stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: ?std.Thread = null,
+    full_requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    incremental_requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    fn init() !RfbExtendedDesktopFixture {
+        var addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+        return .{ .listener = try addr.listen(.{}) };
+    }
+
+    fn start(self: *RfbExtendedDesktopFixture) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+    }
+
+    fn close(self: *RfbExtendedDesktopFixture) void {
+        self.stop.store(true, .release);
+        if (self.thread) |t| t.join();
+        self.listener.deinit();
+    }
+
+    fn sendLayout(stream: std.net.Stream) !void {
+        var msg: [52]u8 = undefined;
+        msg[0] = 0;
+        msg[1] = 0;
+        std.mem.writeInt(u16, msg[2..4], 1, .big);
+        var off: usize = 4;
+        std.mem.writeInt(u16, msg[off..][0..2], 0, .big); // server change
+        off += 2;
+        std.mem.writeInt(u16, msg[off..][0..2], 0, .big); // status success
+        off += 2;
+        std.mem.writeInt(u16, msg[off..][0..2], 8, .big);
+        off += 2;
+        std.mem.writeInt(u16, msg[off..][0..2], 4, .big);
+        off += 2;
+        std.mem.writeInt(i32, msg[off..][0..4], -308, .big);
+        off += 4;
+        msg[off] = 2;
+        off += 4; // count + padding
+        std.mem.writeInt(u32, msg[off..][0..4], 1, .big);
+        off += 4;
+        std.mem.writeInt(u16, msg[off..][0..2], 0, .big);
+        off += 2;
+        std.mem.writeInt(u16, msg[off..][0..2], 0, .big);
+        off += 2;
+        std.mem.writeInt(u16, msg[off..][0..2], 4, .big);
+        off += 2;
+        std.mem.writeInt(u16, msg[off..][0..2], 4, .big);
+        off += 2;
+        std.mem.writeInt(u32, msg[off..][0..4], 0, .big);
+        off += 4;
+        std.mem.writeInt(u32, msg[off..][0..4], 2, .big);
+        off += 4;
+        std.mem.writeInt(u16, msg[off..][0..2], 4, .big);
+        off += 2;
+        std.mem.writeInt(u16, msg[off..][0..2], 0, .big);
+        off += 2;
+        std.mem.writeInt(u16, msg[off..][0..2], 4, .big);
+        off += 2;
+        std.mem.writeInt(u16, msg[off..][0..2], 4, .big);
+        off += 2;
+        std.mem.writeInt(u32, msg[off..][0..4], 0, .big);
+        off += 4;
+        try stream.writeAll(msg[0..off]);
+    }
+
+    fn sendFrame(stream: std.net.Stream) !void {
+        var msg: [16 + 8 * 4 * 4]u8 = undefined;
+        msg[0] = 0;
+        msg[1] = 0;
+        std.mem.writeInt(u16, msg[2..4], 1, .big);
+        std.mem.writeInt(u16, msg[4..6], 0, .big);
+        std.mem.writeInt(u16, msg[6..8], 0, .big);
+        std.mem.writeInt(u16, msg[8..10], 8, .big);
+        std.mem.writeInt(u16, msg[10..12], 4, .big);
+        std.mem.writeInt(i32, msg[12..16], 0, .big);
+        var off: usize = 16;
+        for (0..4) |_| {
+            for (0..8) |x| {
+                if (x < 4) {
+                    msg[off] = 0;
+                    msg[off + 1] = 0;
+                    msg[off + 2] = 255;
+                    msg[off + 3] = 0;
+                } else {
+                    msg[off] = 255;
+                    msg[off + 1] = 0;
+                    msg[off + 2] = 0;
+                    msg[off + 3] = 0;
+                }
+                off += 4;
+            }
+        }
+        try stream.writeAll(msg[0..off]);
+    }
+
+    fn run(self: *RfbExtendedDesktopFixture) void {
+        var conn: ?std.net.Stream = null;
+        while (!self.stop.load(.acquire) and conn == null) {
+            var pfd = [_]std.posix.pollfd{.{
+                .fd = self.listener.stream.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const rc = std.posix.poll(&pfd, 20) catch return;
+            if (rc == 0) continue;
+            const accepted = self.listener.accept() catch return;
+            conn = accepted.stream;
+        }
+        const s = conn orelse return;
+        defer s.close();
+        const tv = std.posix.timeval{ .sec = 2, .usec = 0 };
+        std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&tv)) catch {};
+        std.posix.setsockopt(s.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&tv)) catch {};
+        rfbServerFullHandshakeDimsT(s, 4, 2) catch return;
+        var buf: [4096]u8 = undefined;
+        var plen: usize = 0;
+        while (!self.stop.load(.acquire)) {
+            while (plen > 0) {
+                const typ = buf[0];
+                const need: usize = switch (typ) {
+                    0 => 20,
+                    2 => blk: {
+                        if (plen < 4) break;
+                        break :blk 4 + @as(usize, std.mem.readInt(u16, buf[2..4], .big)) * 4;
+                    },
+                    3 => 10,
+                    4 => 8,
+                    5 => 6,
+                    6 => blk: {
+                        if (plen < 8) break;
+                        break :blk 8 + @as(usize, std.mem.readInt(u32, buf[4..8], .big));
+                    },
+                    else => return,
+                };
+                if (plen < need) break;
+                if (typ == 3) {
+                    if (buf[1] == 0) {
+                        _ = self.full_requests.fetchAdd(1, .acq_rel);
+                        sendLayout(s) catch return;
+                    } else {
+                        _ = self.incremental_requests.fetchAdd(1, .acq_rel);
+                        sendFrame(s) catch return;
+                    }
                 }
                 const rest = plen - need;
                 std.mem.copyForwards(u8, buf[0..rest], buf[need..plen]);
@@ -15965,14 +16316,14 @@ test "resource templates gate agent-only views by configured protocols" {
     const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), templates_json, .{});
     defer parsed.deinit();
     const templates = parsed.value.array.items;
-    try std.testing.expectEqual(@as(usize, 4), templates.len);
+    try std.testing.expectEqual(@as(usize, 5), templates.len);
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/features"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/screenshot"));
+    try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/monitor/{n}/screenshot"));
     try std.testing.expect(templateHasUri(templates, "desktop://{endpoint}/clipboard"));
     try std.testing.expect(!templateHasUri(templates, "desktop://{endpoint}/windows"));
     try std.testing.expect(!templateHasUri(templates, "desktop://{endpoint}/ui-tree"));
-    try std.testing.expect(!templateHasUri(templates, "desktop://{endpoint}/monitor/{n}/screenshot"));
     try std.testing.expect(!templateHasUri(templates, "desktop://{endpoint}/browser/marionette"));
 }
 
@@ -16278,7 +16629,6 @@ test "desktop resources serve composite state and agent views" {
     try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://vnc/windows/w-0000000000000000"));
     try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://vnc/windows/w-0000000000000000/screenshot"));
     try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://vnc/ui-tree"));
-    try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://vnc/monitor/0/screenshot"));
     try std.testing.expectError(error.ResourceUnsupported, readResource(arena.allocator(), "desktop://vnc/browser/marionette"));
     try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "http://example"));
     // Agent resource reads never acquire an RFB connection.
@@ -19234,6 +19584,144 @@ test "protocol 1 agent uses region fallback for monitor screenshot" {
     const mon_req = agent.recordedRequest(agent.requestCount() - 1);
     try std.testing.expect(std.mem.indexOf(u8, mon_req, "\"x\":1920,\"y\":0,\"w\":1280,\"h\":1024") != null);
     try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+}
+
+test "RFB monitor screenshot and screen_info follow ExtendedDesktopSize layout" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var rfb = try RfbExtendedDesktopFixture.init();
+    defer rfb.close();
+    try rfb.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"vnc\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"vnc\":{{\"port\":" ++
+            "{d}" ++ "}}}}}}]}}",
+        .{rfb.listener.listen_address.getPort()},
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const mon0 = try readResource(arena.allocator(), "desktop://vnc/monitor/0/screenshot");
+    const img0 = switch (mon0) {
+        .image => |v| v,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(img0.base64.len > 100);
+    try std.testing.expect(std.mem.startsWith(u8, img0.base64, "/9j/"));
+    try std.testing.expect(std.mem.indexOf(u8, img0.meta_text, "4x4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, img0.meta_text, "monitor 0 at 0,0 of 8x4") != null);
+
+    const mon1 = try readResource(arena.allocator(), "desktop://vnc/monitor/1/screenshot");
+    const img1 = switch (mon1) {
+        .image => |v| v,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(std.mem.startsWith(u8, img1.base64, "/9j/"));
+    try std.testing.expect(std.mem.indexOf(u8, img1.meta_text, "monitor 1 at 4,0 of 8x4") != null);
+    try std.testing.expectError(error.ResourceNotFound, readResource(arena.allocator(), "desktop://vnc/monitor/2/screenshot"));
+
+    const info_json = try toolScreenInfo(arena.allocator(), null);
+    try std.testing.expect(info_json.object.get("isError") == null);
+    const parsed = try std.json.parseFromSlice(JsonValue, arena.allocator(), resultText(info_json), .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("ok", root.get("status").?.string);
+    const data = root.get("data").?.object;
+    try std.testing.expectEqualStrings("rfb", data.get("source").?.string);
+    try std.testing.expect(data.get("extended_desktop_size").?.bool);
+    try std.testing.expectEqual(@as(i64, 8), data.get("width").?.integer);
+    try std.testing.expectEqual(@as(i64, 4), data.get("height").?.integer);
+    const monitors = data.get("monitors").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), monitors.len);
+    try std.testing.expectEqual(@as(i64, 1), monitors[0].object.get("id").?.integer);
+    try std.testing.expectEqual(@as(i64, 0), monitors[0].object.get("x").?.integer);
+    try std.testing.expectEqual(@as(i64, 4), monitors[0].object.get("w").?.integer);
+    try std.testing.expect(monitors[0].object.get("primary").?.bool);
+    try std.testing.expectEqual(@as(i64, 2), monitors[1].object.get("id").?.integer);
+    try std.testing.expectEqual(@as(i64, 4), monitors[1].object.get("x").?.integer);
+    try std.testing.expect(!monitors[1].object.get("primary").?.bool);
+    try std.testing.expect(rfb.full_requests.load(.acquire) >= 3);
+    try std.testing.expect(rfb.incremental_requests.load(.acquire) >= 3);
+}
+
+test "dual endpoint monitor screenshot falls back to RFB when agent command is unsupported" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var rfb = try RfbExtendedDesktopFixture.init();
+    defer rfb.close();
+    try rfb.start();
+
+    const caps_v2 = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\"",
+        .native = "",
+        .families = "\"capability\":[\"capabilities\"]",
+    });
+    defer allocator.free(caps_v2);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = caps_v2,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"dual\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"winmcp\":{{\"port\":" ++
+            "{d}" ++ "}},\"vnc\":{{\"port\":" ++ "{d}" ++ "}}}}}}]}}",
+        .{ agent.listener.listen_address.getPort(), rfb.listener.listen_address.getPort() },
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const mon = try readResource(arena.allocator(), "desktop://dual/monitor/1/screenshot");
+    const img = switch (mon) {
+        .image => |v| v,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(std.mem.startsWith(u8, img.base64, "/9j/"));
+    try std.testing.expect(std.mem.indexOf(u8, img.meta_text, "RFB framebuffer crop, monitor 1 at 4,0 of 8x4") != null);
+    try std.testing.expect(agent.findRequest("\"command\":\"screen_info\"") == null);
+    try std.testing.expect(rfb.full_requests.load(.acquire) >= 1);
 }
 
 test "monitor screenshot cursor rejection retries raw without unsupported highlight" {

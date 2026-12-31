@@ -418,10 +418,10 @@ pub fn decodeZrle(client: *Client, fb: *Framebuffer, rect: protocol.RectHeader) 
     var pos: usize = 0;
     var ty: usize = 0;
     while (ty < h) : (ty += 64) {
-        const tile_h = @min(64, h - ty);
+        const tile_h: usize = @min(@as(usize, 64), h - ty);
         var tx: usize = 0;
         while (tx < w) : (tx += 64) {
-            const tile_w = @min(64, w - tx);
+            const tile_w: usize = @min(@as(usize, 64), w - tx);
             const sub = (try readSlice(buf, &pos, 1))[0];
             const total = tile_w * tile_h;
 

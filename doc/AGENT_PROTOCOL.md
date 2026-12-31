@@ -174,7 +174,10 @@ legacy serialized transport with no `id` fields.
   on validated protocol 2 + `multi_monitor` capabilities for
   `desktop://{endpoint}/monitor/{n}/screenshot` and falls back to the legacy
   virtual-desktop region crop for protocol 1, no-capabilities legacy, or
-  capability-absent agents.
+  capability-absent agents. VNC-only and fallback endpoints serve the same
+  resource from the RFB framebuffer using `ExtendedDesktopSize` screen
+  rectangles (implicit whole-framebuffer monitor 0 when the server sends no
+  layout), and `vnc_screen_info` reports the RFB layout on those endpoints.
 
 ## Response Format
 
