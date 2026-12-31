@@ -714,21 +714,165 @@ fn getEndpoint(arguments: ?JsonValue) !*const registry_mod.Endpoint {
     return reg.getDefault() orelse return error.ConnectionFailed;
 }
 
+/// Acquisition result for an RFB fallback after the agent path declined or
+/// was unavailable. `not_configured` is distinct from an acquisition failure
+/// so tools can report that this endpoint has no VNC fallback instead of
+/// surfacing a raw internal error.
+const RfbFallbackOutcome = union(enum) {
+    client: *rfb_client.Client,
+    not_configured,
+    deadline_expired,
+    cancelled,
+    failed: anyerror,
+};
+
+/// Desktop backend selection and fallback boundary. Tools and resources
+/// select the WinMCP agent path first, then use this interface for the
+/// endpoint's RFB backend when VNC is configured. Direct pool/client access
+/// stays inside these methods.
+const DesktopBackend = struct {
+    endpoint: *const registry_mod.Endpoint,
+    arguments: ?JsonValue,
+
+    fn init(arguments: ?JsonValue) !DesktopBackend {
+        return .{ .endpoint = try getEndpoint(arguments), .arguments = arguments };
+    }
+
+    fn forEndpoint(ep: *const registry_mod.Endpoint, arguments: ?JsonValue) DesktopBackend {
+        return .{ .endpoint = ep, .arguments = arguments };
+    }
+
+    fn rfbFallbackConfigured(self: DesktopBackend) bool {
+        return self.endpoint.vncEnabled() and connections != null;
+    }
+
+    fn acquireRfb(self: DesktopBackend) !*rfb_client.Client {
+        const pool = connections orelse return error.ConnectionFailed;
+        if (!self.endpoint.vncEnabled()) return error.VncNotConfigured;
+        // A call cancelled before it acquired anything must not acquire now.
+        if (callCancelled()) return error.CallCancelled;
+        // Lookup, lease and cancellation tracking happen atomically inside
+        // acquire: a caller paused between lookup and lease cannot let a
+        // second call acquire the same client, and a tracked client can never
+        // escape unleased.
+        const client = try pool.acquire(self.endpoint, tls_cancel);
+        // Cancellation may have latched while connecting: fail before the
+        // caller sends anything. The lease is released when the call's context
+        // is destroyed.
+        if (callCancelled()) return error.CallCancelled;
+        return client;
+    }
+
+    fn acquireRfbFallback(self: DesktopBackend, deadline_ns: u64) RfbFallbackOutcome {
+        if (!self.endpoint.vncEnabled()) return .not_configured;
+        if (deadline_ns != 0 and deadlineExpired(deadline_ns))
+            return .deadline_expired;
+        if (callCancelled()) return .cancelled;
+        const client = self.acquireRfb() catch |err| switch (err) {
+            error.VncNotConfigured => return .not_configured,
+            error.CallCancelled => return if (deadline_ns != 0 and deadlineExpired(deadline_ns))
+                .deadline_expired
+            else
+                .cancelled,
+            else => return .{ .failed = err },
+        };
+        return .{ .client = client };
+    }
+
+    fn rfbDimensions(self: DesktopBackend) !ScreenDims {
+        const client = try self.acquireRfb();
+        return .{ .w = client.width, .h = client.height };
+    }
+
+    fn rfbClipboardResource(self: DesktopBackend, allocator: std.mem.Allocator, deadline: u64) !ResourceContent {
+        if (connections == null) return error.ResourceUnavailable;
+        var cancel = CallCancel{};
+        cancel.deadline_ns = deadline;
+        beginCallTracking(&cancel);
+        defer {
+            beginCallTracking(null);
+            cancel.deinit();
+        }
+        const client = self.acquireRfb() catch return error.ResourceUnavailable;
+        // RFB is last-observed: consume already-queued messages so newer
+        // clipboard observations supersede the cache, and return the cached
+        // observation when the connection is healthy. Only wait for a first
+        // observation when none is known.
+        _ = client.drainQueuedServerMessages() catch return error.ResourceUnavailable;
+        if (client.clipboardUnrepresentable()) return error.ResourceUnavailable;
+        if (client.getClipboard() == null) {
+            const generation_before = client.clipboardGeneration();
+            client.requestUpdate(true) catch return error.ResourceUnavailable;
+            const observed = client.waitForClipboardChange(generation_before, deadline) catch return error.ResourceUnavailable;
+            if (!observed) return error.ResourceUnavailable;
+            // Consume any already-queued follow-up observations before selecting
+            // the newest complete value.
+            _ = client.drainQueuedServerMessages() catch return error.ResourceUnavailable;
+            if (client.clipboardUnrepresentable()) return error.ResourceUnavailable;
+        }
+        const text = client.getClipboard() orelse return error.ResourceUnavailable;
+        return .{ .text = .{ .body = try latin1ToUtf8(allocator, text), .mime_type = "text/plain" } };
+    }
+
+    fn rfbScreenshotResource(self: DesktopBackend, allocator: std.mem.Allocator, deadline: u64) !ResourceContent {
+        if (connections == null) return error.ResourceUnavailable;
+        var cancel = CallCancel{};
+        cancel.deadline_ns = deadline;
+        beginCallTracking(&cancel);
+        defer {
+            beginCallTracking(null);
+            cancel.deinit();
+        }
+        const client = self.acquireRfb() catch return error.ResourceUnavailable;
+        var frame = client.screenshotCompositedWithHighlight(allocator, true) catch return error.ResourceUnavailable;
+        defer frame.deinit();
+        const jpeg = image.encodeJpeg(allocator, &frame, 90) catch return error.ResourceUnavailable;
+        defer allocator.free(jpeg);
+        const base64_encoder = std.base64.standard;
+        const encoded_len = base64_encoder.Encoder.calcSize(jpeg.len);
+        const encoded = try allocator.alloc(u8, encoded_len);
+        _ = base64_encoder.Encoder.encode(encoded, jpeg);
+        var meta_buf = std.ArrayList(u8){};
+        errdefer meta_buf.deinit(allocator);
+        const base = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels", .{ frame.width, frame.height });
+        defer allocator.free(base);
+        try meta_buf.appendSlice(allocator, base);
+        try appendRfbCursorSummary(allocator, &meta_buf, client, true);
+        return .{ .image = .{ .base64 = encoded, .meta_text = try meta_buf.toOwnedSlice(allocator), .mime_type = "image/jpeg" } };
+    }
+};
+
 fn getClient(arguments: ?JsonValue) !*rfb_client.Client {
-    const pool = connections orelse return error.ConnectionFailed;
-    const ep = try getEndpoint(arguments);
-    // A call cancelled before it acquired anything must not acquire now.
-    if (callCancelled()) return error.CallCancelled;
-    // Lookup, lease and cancellation tracking happen atomically inside
-    // acquire: a caller paused between lookup and lease cannot let a second
-    // call acquire the same client, and a tracked client can never escape
-    // unleased.
-    const client = try pool.acquire(ep, tls_cancel);
-    // Cancellation may have latched while connecting: fail before the caller
-    // sends anything. The lease is released when the call's context is
-    // destroyed.
-    if (callCancelled()) return error.CallCancelled;
-    return client;
+    const backend = try DesktopBackend.init(arguments);
+    return backend.acquireRfb();
+}
+
+fn acquireRfbFallback(arguments: ?JsonValue, deadline_ns: u64) RfbFallbackOutcome {
+    const backend = DesktopBackend.init(arguments) catch |err| return .{ .failed = err };
+    return backend.acquireRfbFallback(deadline_ns);
+}
+
+fn rfbFallbackReason(allocator: std.mem.Allocator, outcome: RfbFallbackOutcome) ![]u8 {
+    return switch (outcome) {
+        .not_configured => try allocator.dupe(u8, "no VNC fallback is configured for this endpoint"),
+        .deadline_expired => try allocator.dupe(u8, "the tool deadline expired during RFB acquisition"),
+        .cancelled => try allocator.dupe(u8, "the call was cancelled during RFB acquisition"),
+        .failed => |err| try std.fmt.allocPrint(allocator, "RFB acquisition failed ({s})", .{@errorName(err)}),
+        .client => try allocator.dupe(u8, "RFB fallback is available"),
+    };
+}
+
+fn rfbFallbackError(
+    allocator: std.mem.Allocator,
+    action: []const u8,
+    consequence: []const u8,
+    outcome: RfbFallbackOutcome,
+) !JsonValue {
+    const reason = try rfbFallbackReason(allocator, outcome);
+    defer allocator.free(reason);
+    const msg = try std.fmt.allocPrint(allocator, "ERROR: {s} because {s}. {s}", .{ action, reason, consequence });
+    defer allocator.free(msg);
+    return errorTextContent(allocator, msg);
 }
 
 /// Record a pointer position established outside RFB (a successful
@@ -1351,75 +1495,21 @@ fn readAgentClipboardResource(
     }
 }
 
-fn rfbClipboardResource(allocator: std.mem.Allocator, arguments: JsonValue, deadline: u64) !ResourceContent {
-    if (connections == null) return error.ResourceUnavailable;
-    var cancel = CallCancel{};
-    cancel.deadline_ns = deadline;
-    beginCallTracking(&cancel);
-    defer {
-        beginCallTracking(null);
-        cancel.deinit();
-    }
-    const client = getClient(arguments) catch return error.ResourceUnavailable;
-    // RFB is last-observed: consume already-queued messages so newer
-    // clipboard observations supersede the cache, and return the cached
-    // observation when the connection is healthy. Only wait for a first
-    // observation when none is known.
-    _ = client.drainQueuedServerMessages() catch return error.ResourceUnavailable;
-    if (client.clipboardUnrepresentable()) return error.ResourceUnavailable;
-    if (client.getClipboard() == null) {
-        const generation_before = client.clipboardGeneration();
-        client.requestUpdate(true) catch return error.ResourceUnavailable;
-        const observed = client.waitForClipboardChange(generation_before, deadline) catch return error.ResourceUnavailable;
-        if (!observed) return error.ResourceUnavailable;
-        // Consume any already-queued follow-up observations before selecting
-        // the newest complete value.
-        _ = client.drainQueuedServerMessages() catch return error.ResourceUnavailable;
-        if (client.clipboardUnrepresentable()) return error.ResourceUnavailable;
-    }
-    const text = client.getClipboard() orelse return error.ResourceUnavailable;
-    return .{ .text = .{ .body = try latin1ToUtf8(allocator, text), .mime_type = "text/plain" } };
-}
-
 fn clipboardResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, arguments: JsonValue, deadline: u64) !ResourceContent {
+    const backend = DesktopBackend.forEndpoint(ep, arguments);
     if (ep.winmcpEnabled()) {
         if (try readAgentClipboardResource(allocator, ep, arguments, deadline)) |res| return res;
         // Helper unavailable/unknown command: fall back to RFB when
         // configured. clipboard_get is read-only, so no replay concern.
         if (!ep.vncEnabled()) return error.ResourceUnavailable;
     }
-    if (ep.vncEnabled()) return rfbClipboardResource(allocator, arguments, deadline);
+    if (backend.rfbFallbackConfigured())
+        return backend.rfbClipboardResource(allocator, deadline);
     return error.ResourceUnavailable;
 }
 
-fn rfbScreenshotResource(allocator: std.mem.Allocator, arguments: JsonValue, deadline: u64) !ResourceContent {
-    if (connections == null) return error.ResourceUnavailable;
-    var cancel = CallCancel{};
-    cancel.deadline_ns = deadline;
-    beginCallTracking(&cancel);
-    defer {
-        beginCallTracking(null);
-        cancel.deinit();
-    }
-    const client = getClient(arguments) catch return error.ResourceUnavailable;
-    var frame = client.screenshotCompositedWithHighlight(allocator, true) catch return error.ResourceUnavailable;
-    defer frame.deinit();
-    const jpeg = image.encodeJpeg(allocator, &frame, 90) catch return error.ResourceUnavailable;
-    defer allocator.free(jpeg);
-    const base64_encoder = std.base64.standard;
-    const encoded_len = base64_encoder.Encoder.calcSize(jpeg.len);
-    const encoded = try allocator.alloc(u8, encoded_len);
-    _ = base64_encoder.Encoder.encode(encoded, jpeg);
-    var meta_buf = std.ArrayList(u8){};
-    errdefer meta_buf.deinit(allocator);
-    const base = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels", .{ frame.width, frame.height });
-    defer allocator.free(base);
-    try meta_buf.appendSlice(allocator, base);
-    try appendRfbCursorSummary(allocator, &meta_buf, client, true);
-    return .{ .image = .{ .base64 = encoded, .meta_text = try meta_buf.toOwnedSlice(allocator), .mime_type = "image/jpeg" } };
-}
-
 fn screenshotResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endpoint, arguments: JsonValue, deadline: u64) !ResourceContent {
+    const backend = DesktopBackend.forEndpoint(ep, arguments);
     if (ep.winmcpEnabled()) {
         switch (fetchAgentScreenshotRegionOutcome(allocator, arguments, 90, null, true, deadline)) {
             .data => |shot| {
@@ -1433,8 +1523,9 @@ fn screenshotResource(allocator: std.mem.Allocator, ep: *const registry_mod.Endp
         }
         if (!ep.vncEnabled()) return error.ResourceUnavailable;
     }
-    if (!ep.vncEnabled()) return error.ResourceUnavailable;
-    return rfbScreenshotResource(allocator, arguments, deadline);
+    if (backend.rfbFallbackConfigured())
+        return backend.rfbScreenshotResource(allocator, deadline);
+    return error.ResourceUnavailable;
 }
 
 fn monitorScreenshotResource(
@@ -4073,7 +4164,11 @@ fn toolScreenshot(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValu
     }
 
     // VNC framebuffer capture (fallback and non-agent endpoints)
-    const client = try getClient(arguments);
+    const fallback = acquireRfbFallback(arguments, 0);
+    const client = switch (fallback) {
+        .client => |c| c,
+        else => return rfbFallbackError(allocator, "screenshot was not taken", "No image was returned.", fallback),
+    };
     var frame = try client.screenshotCompositedWithHighlight(allocator, cursor_highlight);
     defer frame.deinit();
     const fb = &frame;
@@ -4304,7 +4399,10 @@ fn toolCaptureBurst(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
                 frame = captured.raw;
             }
             defer frame.deinit();
-            if (acquire_rfb_client) rfb_client_opt = try getClient(arguments);
+            if (acquire_rfb_client) {
+                const rfb_backend = try DesktopBackend.init(arguments);
+                rfb_client_opt = try rfb_backend.acquireRfb();
+            }
             const dims = frameDims(&frame) catch |err| {
                 const text = try std.fmt.allocPrint(allocator, "ERROR: frame capture returned invalid dimensions: {s}", .{@errorName(err)});
                 return errorTextContent(allocator, text);
@@ -4881,7 +4979,8 @@ fn captureRfbFrame(
     cursor_mode: u8,
     highlight: bool,
 ) FrameCaptureOutcome {
-    const client = getClient(arguments) catch |err| return .{ .unavailable = err };
+    const backend = DesktopBackend.init(arguments) catch |err| return .{ .unavailable = err };
+    const client = backend.acquireRfb() catch |err| return .{ .unavailable = err };
     var fb_owned: ?rfb_client.Framebuffer = null;
     var fb: *const rfb_client.Framebuffer = undefined;
     if (cursor_mode == 0) {
@@ -5226,13 +5325,10 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         else
             1;
 
-        const client = getClient(arguments) catch |err| {
-            const msg = if (err == error.CallCancelled or deadlineRemainingNs(deadline) == 0)
-                try std.fmt.allocPrint(allocator, "ERROR: click was not sent because the tool deadline expired during RFB acquisition. No action was taken.", .{})
-            else
-                try std.fmt.allocPrint(allocator, "ERROR: click was not sent because RFB acquisition failed ({s}). No action was taken.", .{@errorName(err)});
-            defer allocator.free(msg);
-            return errorTextContent(allocator, msg);
+        const fallback = acquireRfbFallback(arguments, deadline);
+        const client = switch (fallback) {
+            .client => |c| c,
+            else => return rfbFallbackError(allocator, "click was not sent", "No action was taken.", fallback),
         };
         if (deadlineRemainingNs(deadline) <= rfb_click_pacing_ns or callCancelled()) {
             return errorTextContent(allocator, "ERROR: click was not sent because the tool deadline expired or the call was cancelled after RFB acquisition. No action was taken.");
@@ -5483,13 +5579,10 @@ fn toolTypeText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
     if (!agent_typed) {
         // Helper unreachable before send: fall back to VNC keysym events
         const deadline = toolDeadlineNs(multi_step_budget_ns);
-        const client = getClient(arguments) catch |err| {
-            const msg = if (err == error.CallCancelled or deadlineRemainingNs(deadline) == 0)
-                try std.fmt.allocPrint(allocator, "ERROR: typing was not sent because the tool deadline expired during RFB acquisition. No characters were typed.", .{})
-            else
-                try std.fmt.allocPrint(allocator, "ERROR: typing was not sent because RFB acquisition failed ({s}). No characters were typed.", .{@errorName(err)});
-            defer allocator.free(msg);
-            return errorTextContent(allocator, msg);
+        const fallback = acquireRfbFallback(arguments, deadline);
+        const client = switch (fallback) {
+            .client => |c| c,
+            else => return rfbFallbackError(allocator, "typing was not sent", "No characters were typed.", fallback),
         };
 
         var total_chars: usize = 0;
@@ -5657,13 +5750,10 @@ fn toolKeyPress(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue 
         const mk = main_key orelse return errorTextContent(allocator, "Unknown key");
 
         const deadline = toolDeadlineNs(multi_step_budget_ns);
-        const client = getClient(arguments) catch |err| {
-            const msg = if (err == error.CallCancelled or deadlineRemainingNs(deadline) == 0)
-                try std.fmt.allocPrint(allocator, "ERROR: key press was not sent because the tool deadline expired during RFB acquisition. No keys were pressed.", .{})
-            else
-                try std.fmt.allocPrint(allocator, "ERROR: key press was not sent because RFB acquisition failed ({s}). No keys were pressed.", .{@errorName(err)});
-            defer allocator.free(msg);
-            return errorTextContent(allocator, msg);
+        const fallback = acquireRfbFallback(arguments, deadline);
+        const client = switch (fallback) {
+            .client => |c| c,
+            else => return rfbFallbackError(allocator, "key press was not sent", "No keys were pressed.", fallback),
         };
         if (rfbPreInputExpired(deadline)) {
             return errorTextContent(allocator, "ERROR: key press was not sent because the tool deadline expired, the call was cancelled, or too little time remained before starting RFB input. No keys were pressed.");
@@ -5821,7 +5911,11 @@ fn toolMoveMouse(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue
     } else {
         // Helper unreachable before send: fall back to a VNC pointer event,
         // whose estimate commits only after the write succeeds.
-        const client = try getClient(arguments);
+        const fallback = acquireRfbFallback(arguments, 0);
+        const client = switch (fallback) {
+            .client => |c| c,
+            else => return rfbFallbackError(allocator, "mouse move was not sent", "No action was taken.", fallback),
+        };
         try client.sendPointerEvent(x, y, 0);
     }
 
@@ -5884,13 +5978,10 @@ fn toolDrag(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     } else {
         // Helper unreachable before send: fall back to VNC pointer events
         const deadline = toolDeadlineNs(multi_step_budget_ns);
-        const client = getClient(arguments) catch |err| {
-            const msg = if (err == error.CallCancelled or deadlineRemainingNs(deadline) == 0)
-                try std.fmt.allocPrint(allocator, "ERROR: drag was not sent because the tool deadline expired during RFB acquisition. No pointer input was sent.", .{})
-            else
-                try std.fmt.allocPrint(allocator, "ERROR: drag was not sent because RFB acquisition failed ({s}). No pointer input was sent.", .{@errorName(err)});
-            defer allocator.free(msg);
-            return errorTextContent(allocator, msg);
+        const fallback = acquireRfbFallback(arguments, deadline);
+        const client = switch (fallback) {
+            .client => |c| c,
+            else => return rfbFallbackError(allocator, "drag was not sent", "No pointer input was sent.", fallback),
         };
         if (rfbPreInputExpired(deadline)) {
             return errorTextContent(allocator, "ERROR: drag was not sent because the tool deadline expired, the call was cancelled, or too little time remained before starting RFB input. No pointer input was sent.");
@@ -6172,21 +6263,14 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
             defer allocator.free(msg);
             return errorTextContent(allocator, msg);
         }
-        const client = getClient(arguments) catch |err| {
-            const msg = if (err == error.CallCancelled or deadlineRemainingNs(deadline) == 0)
-                try std.fmt.allocPrint(
-                    allocator,
-                    "ERROR: RFB scroll was not sent because the tool deadline expired during acquisition; {d} notches unsent. No action was taken.",
-                    .{notches},
-                )
-            else
-                try std.fmt.allocPrint(
-                    allocator,
-                    "ERROR: RFB scroll was not sent because acquisition failed ({s}); {d} notches unsent. No action was taken.",
-                    .{ @errorName(err), notches },
-                );
-            defer allocator.free(msg);
-            return errorTextContent(allocator, msg);
+        const fallback = acquireRfbFallback(arguments, deadline);
+        const client = switch (fallback) {
+            .client => |c| c,
+            else => {
+                const consequence = try std.fmt.allocPrint(allocator, "{d} notches unsent. No action was taken.", .{notches});
+                defer allocator.free(consequence);
+                return rfbFallbackError(allocator, "scroll was not sent", consequence, fallback);
+            },
         };
         if (deadlineRemainingNs(deadline) == 0 or callCancelled()) {
             const msg = try std.fmt.allocPrint(
@@ -6309,13 +6393,10 @@ fn toolClipboardSet(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
     }
 
     const deadline = toolDeadlineNs(multi_step_budget_ns);
-    const client = getClient(arguments) catch |err| {
-        const msg = if (err == error.CallCancelled or deadlineRemainingNs(deadline) == 0)
-            try std.fmt.allocPrint(allocator, "ERROR: clipboard update was not sent because the tool deadline expired during RFB acquisition. No action was taken.", .{})
-        else
-            try std.fmt.allocPrint(allocator, "ERROR: clipboard update was not sent because RFB acquisition failed ({s}). No action was taken.", .{@errorName(err)});
-        defer allocator.free(msg);
-        return errorTextContent(allocator, msg);
+    const fallback = acquireRfbFallback(arguments, deadline);
+    const client = switch (fallback) {
+        .client => |c| c,
+        else => return rfbFallbackError(allocator, "clipboard update was not sent", "No action was taken.", fallback),
     };
     if (rfbPreInputExpired(deadline)) {
         return errorTextContent(allocator, "ERROR: clipboard update was not sent because the tool deadline expired or too little time remained before starting RFB input. No action was taken.");
@@ -6357,13 +6438,10 @@ fn toolPasteText(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue
     }
 
     const deadline = toolDeadlineNs(multi_step_budget_ns);
-    const client = getClient(arguments) catch |err| {
-        const msg = if (err == error.CallCancelled or deadlineRemainingNs(deadline) == 0)
-            try std.fmt.allocPrint(allocator, "ERROR: paste was not sent because the tool deadline expired during RFB acquisition. No action was taken.", .{})
-        else
-            try std.fmt.allocPrint(allocator, "ERROR: paste was not sent because RFB acquisition failed ({s}). No action was taken.", .{@errorName(err)});
-        defer allocator.free(msg);
-        return errorTextContent(allocator, msg);
+    const fallback = acquireRfbFallback(arguments, deadline);
+    const client = switch (fallback) {
+        .client => |c| c,
+        else => return rfbFallbackError(allocator, "paste was not sent", "No action was taken.", fallback),
     };
     if (rfbPreInputExpired(deadline)) {
         return errorTextContent(allocator, "ERROR: paste was not sent because the tool deadline expired or too little time remained before starting RFB input. No action was taken.");
@@ -8167,7 +8245,17 @@ fn toolClipboardGet(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonVa
         }
     }
 
-    const client = try getClient(arguments);
+    const fallback = acquireRfbFallback(arguments, toolDeadlineNs(multi_step_budget_ns));
+    const client = switch (fallback) {
+        .client => |c| c,
+        else => {
+            const reason = try rfbFallbackReason(allocator, fallback);
+            defer allocator.free(reason);
+            const msg = try std.fmt.allocPrint(allocator, "ERROR: clipboard_get is unavailable because {s}.", .{reason});
+            defer allocator.free(msg);
+            return errorTextContent(allocator, msg);
+        },
+    };
 
     // Flush pending server messages with multiple update cycles.
     // ServerCutText may arrive after a FramebufferUpdate response,
@@ -8574,10 +8662,13 @@ fn currentDims(
         }
     }
     if (ep.vncEnabled()) {
-        if (getClient(arguments)) |client| {
-            return .{ .w = client.width, .h = client.height };
-        } else |err| {
-            if (!ep.winmcpEnabled()) return err;
+        const backend = DesktopBackend.forEndpoint(ep, arguments);
+        if (backend.rfbFallbackConfigured()) {
+            if (backend.rfbDimensions()) |dims| {
+                return dims;
+            } else |err| {
+                if (!ep.winmcpEnabled()) return err;
+            }
         }
     }
     if (!ep.winmcpEnabled()) return error.AgentFeatureUnsupported;
@@ -13162,6 +13253,86 @@ test "agent-first scroll/paste/clipboard/click work on agent-only endpoint" {
     try std.testing.expectEqual(@as(i32, 1), agent.screenshot_cursor_modes[0]);
 }
 
+test "agent-only fallback failures report no VNC fallback without RFB acquisition" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    // Reserve an ephemeral port and close it so helper connection attempts
+    // fail before any request is sent, exercising every agent-only fallback.
+    var dead_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var dead_listener = try dead_addr.listen(.{});
+    const dead_port = dead_listener.listen_address.getPort();
+    dead_listener.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, dead_port);
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const click = try toolClick(a, try testArgs(a, "{\"x\":10,\"y\":20}"));
+    try std.testing.expect(click.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click), "click was not sent because no VNC fallback is configured") != null);
+
+    const typed = try toolTypeText(a, try testArgs(a, "{\"text\":\"a\"}"));
+    try std.testing.expect(typed.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(typed), "typing was not sent because no VNC fallback is configured") != null);
+
+    const key = try toolKeyPress(a, try testArgs(a, "{\"keys\":\"a\"}"));
+    try std.testing.expect(key.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(key), "key press was not sent because no VNC fallback is configured") != null);
+
+    const moved = try toolMoveMouse(a, try testArgs(a, "{\"x\":10,\"y\":20}"));
+    try std.testing.expect(moved.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(moved), "mouse move was not sent because no VNC fallback is configured") != null);
+
+    const dragged = try toolDrag(a, try testArgs(a, "{\"x1\":10,\"y1\":20,\"x2\":100,\"y2\":60}"));
+    try std.testing.expect(dragged.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(dragged), "drag was not sent because no VNC fallback is configured") != null);
+
+    const scrolled = try toolScroll(a, try testArgs(a, "{\"x\":10,\"y\":20,\"amount\":2}"));
+    try std.testing.expect(scrolled.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scrolled), "scroll was not sent because no VNC fallback is configured") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scrolled), "2 notches unsent") != null);
+
+    const set = try toolClipboardSet(a, try testArgs(a, "{\"text\":\"x\"}"));
+    try std.testing.expect(set.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(set), "clipboard update was not sent because no VNC fallback is configured") != null);
+
+    const pasted = try toolPasteText(a, try testArgs(a, "{\"text\":\"x\"}"));
+    try std.testing.expect(pasted.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(pasted), "paste was not sent because no VNC fallback is configured") != null);
+
+    const got = try toolClipboardGet(a, null);
+    try std.testing.expect(got.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(got), "clipboard_get is unavailable because no VNC fallback is configured") != null);
+
+    const shot = try toolScreenshot(a, null);
+    try std.testing.expect(shot.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(shot), "screenshot was not taken because no VNC fallback is configured") != null);
+
+    try std.testing.expectError(error.ResourceUnavailable, readResource(a, "desktop://agent/clipboard"));
+    try std.testing.expectError(error.ResourceUnavailable, readResource(a, "desktop://agent/screenshot"));
+    try std.testing.expectEqual(@as(usize, 0), pool.entries.count());
+}
+
 test "capabilities gate unsupported commands and native features" {
     tool_globals_mutex.lock();
     defer tool_globals_mutex.unlock();
@@ -16664,7 +16835,9 @@ test "non-cursor screenshot failure does not retry raw" {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
 
-    try std.testing.expectError(error.VncNotConfigured, toolScreenshot(arena.allocator(), null));
+    const shot = try toolScreenshot(arena.allocator(), null);
+    try std.testing.expect(shot.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(shot), "no VNC fallback is configured") != null);
     try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 1), agent.screenshot_cursor_count.load(.acquire));
     try std.testing.expectEqual(@as(i32, 1), agent.screenshot_cursor_modes[0]);
@@ -16887,8 +17060,8 @@ test "clipboard_get returns owned text and errors on malformed replies" {
     }
     // Missing text, malformed reply, explicit rejection, wrong-command unknown
     // and message-less error are reported as errors (isError true); only the
-    // exact Unknown command: clipboard_get triggers RFB fallback (which fails
-    // with VncNotConfigured because this is an agent-only endpoint).
+    // exact Unknown command: clipboard_get triggers the RFB fallback, which on
+    // this agent-only endpoint reports that no VNC fallback is configured.
     {
         const r = try toolClipboardGet(allocator, null);
         defer freeTextResult(allocator, r);
@@ -16913,7 +17086,12 @@ test "clipboard_get returns owned text and errors on malformed replies" {
         try std.testing.expect(std.mem.indexOf(u8, resultText(r), "Helper rejected clipboard_get") != null);
         try std.testing.expect(r.object.get("isError").?.bool);
     }
-    try std.testing.expectError(error.VncNotConfigured, toolClipboardGet(allocator, null));
+    {
+        const r = try toolClipboardGet(allocator, null);
+        defer freeTextResult(allocator, r);
+        try std.testing.expect(r.object.get("isError").?.bool);
+        try std.testing.expect(std.mem.indexOf(u8, resultText(r), "no VNC fallback is configured") != null);
+    }
     {
         const r = try toolClipboardGet(allocator, null);
         defer freeTextResult(allocator, r);
