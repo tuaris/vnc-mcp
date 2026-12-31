@@ -523,6 +523,7 @@ pub const RawCaptureRequest = struct {
     h: i32 = 0,
     cursor: u8 = 0,
     cursor_highlight: bool = false,
+    virtual_desktop: bool = false,
 };
 
 pub const RawCaptureReply = union(enum) {
@@ -1104,10 +1105,11 @@ pub const HelperConnection = struct {
         const id = self.binary_next_id;
         self.binary_next_id += 1;
         var payload_buf: [256]u8 = undefined;
+        const vd_suffix: []const u8 = if (req.virtual_desktop) ",\"virtual_desktop\":1" else "";
         const payload = std.fmt.bufPrint(
             &payload_buf,
-            "{{\"command\":\"capture_raw\",\"x\":{d},\"y\":{d},\"w\":{d},\"h\":{d},\"cursor\":{d},\"cursor_highlight\":{d}}}",
-            .{ req.x, req.y, req.w, req.h, req.cursor, @as(u8, if (req.cursor_highlight) 1 else 0) },
+            "{{\"command\":\"capture_raw\",\"x\":{d},\"y\":{d},\"w\":{d},\"h\":{d},\"cursor\":{d},\"cursor_highlight\":{d}{s}}}",
+            .{ req.x, req.y, req.w, req.h, req.cursor, @as(u8, if (req.cursor_highlight) 1 else 0), vd_suffix },
         ) catch return error.OutOfMemory;
         var hdr: [binary_header_size]u8 = undefined;
         @memcpy(hdr[0..4], "WBM1");
@@ -3688,6 +3690,8 @@ test "binary channel captures raw frame, reuses after rejection, reconnects afte
         stop: *std.atomic.Value(bool),
         connections: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
         requests: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        last_payload: [256]u8 = undefined,
+        last_len: usize = 0,
 
         fn readLine(stream: std.net.Stream, out: []u8, max: usize) ![]u8 {
             var n: usize = 0;
@@ -3728,6 +3732,9 @@ test "binary channel captures raw frame, reuses after rejection, reconnects afte
                 var payload: [4096]u8 = undefined;
                 readExact(s, payload[0..len]) catch return;
                 _ = self.requests.fetchAdd(1, .acq_rel);
+                const copy_len = @min(@as(usize, len), self.last_payload.len);
+                @memcpy(self.last_payload[0..copy_len], payload[0..copy_len]);
+                self.last_len = copy_len;
                 if (std.mem.indexOf(u8, payload[0..len], "\"w\":10") != null) {
                     const msg = "{\"status\":\"error\",\"message\":\"bad region\"}";
                     var out: [128]u8 = undefined;
@@ -3812,14 +3819,17 @@ test "binary channel captures raw frame, reuses after rejection, reconnects afte
     };
     const first = try conn.captureRawFrame(allocator, .{ .cursor = 1, .cursor_highlight = true }, null, null, deadline);
     try expectGradient.check(first);
+    try std.testing.expect(std.mem.indexOf(u8, agent.last_payload[0..agent.last_len], "\"virtual_desktop\"") == null);
     try std.testing.expectEqual(@as(u32, 1), agent.connections.load(.acquire));
     try std.testing.expectEqual(@as(u32, 2), agent.requests.load(.acquire));
 
     // The agent closed the channel after the raw reply: the next capture
     // reconnects transparently and re-handshakes on a fresh connection. A
-    // zero deadline exercises the bounded default capture timeout.
-    const second = try conn.captureRawFrame(allocator, .{}, null, null, 0);
+    // zero deadline exercises the bounded default capture timeout and the
+    // request carries the virtual_desktop selector.
+    const second = try conn.captureRawFrame(allocator, .{ .virtual_desktop = true }, null, null, 0);
     try expectGradient.check(second);
+    try std.testing.expect(std.mem.indexOf(u8, agent.last_payload[0..agent.last_len], "\"virtual_desktop\":1") != null);
     try std.testing.expectEqual(@as(u32, 2), agent.connections.load(.acquire));
     try std.testing.expectEqual(@as(u32, 3), agent.requests.load(.acquire));
 }

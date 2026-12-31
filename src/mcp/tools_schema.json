@@ -1,7 +1,7 @@
 [
   {
     "name": "vnc_screenshot",
-    "description": "Capture the remote desktop as a JPEG. The response includes 'Resolution: WxH' (framebuffer size); your view of the image may be scaled, so compute coordinates in framebuffer pixels from that resolution. By default draws an oversized cyan pointer beacon with black outline, white rim, soft drop shadow and soft cyan glow and reports cursor position/shape metadata when known. For click targeting prefer window positions from vnc_window_list/vnc_active_window and text from vnc_ocr_region over estimating from the image.",
+    "description": "Capture the remote desktop as a JPEG. The response includes 'Resolution: WxH' (framebuffer size); your view of the image may be scaled, so compute coordinates in framebuffer pixels from that resolution. When the WinMCP agent advertises native virtual_desktop, full-desktop captures request the stitched virtual desktop and metadata reports its origin. By default draws an oversized cyan pointer beacon with black outline, white rim, soft drop shadow and soft cyan glow and reports cursor position/shape metadata when known. For click targeting prefer window positions from vnc_window_list/vnc_active_window and text from vnc_ocr_region over estimating from the image.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -14,7 +14,7 @@
   },
   {
     "name": "vnc_capture_burst",
-    "description": "Capture a rapid frame sequence in one call to catch transient UI (toasts, hover highlights, animations, progress). Returns one image per frame plus per-frame timestamps in ms from burst start. Mostly-static screens are cheap per frame; use a small region and lower quality/scale for long bursts.",
+    "description": "Capture a rapid frame sequence in one call to catch transient UI (toasts, hover highlights, animations, progress). Returns one image per frame plus per-frame timestamps in ms from burst start. Mostly-static screens are cheap per frame; use a small region and lower quality/scale for long bursts. Agent captures use the stitched virtual desktop when advertised.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -59,7 +59,7 @@
   },
   {
     "name": "vnc_probe",
-    "description": "Draw a marker at (x, y) on a screenshot without touching the remote desktop (no mouse move, focus change, or click). Use it to verify coordinates before clicking. Returns the annotated image: the magenta center dot is the exact target point, plus a coordinate label, guide lines 30px out, and edge axis labels.",
+    "description": "Draw a marker at (x, y) on a screenshot without touching the remote desktop (no mouse move, focus change, or click). Use it to verify coordinates before clicking. Returns the annotated image: the magenta center dot is the exact target point, plus a coordinate label, guide lines 30px out, and edge axis labels. Agent captures use the stitched virtual desktop when advertised.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -88,7 +88,7 @@
   },
   {
     "name": "vnc_click",
-    "description": "Click at (x, y). Returns a confirmation result and, when capture succeeds, a confirmation screenshot. With a configured WinMCP agent it requests a yellow marker at the click point; RFB-only endpoints return a capture with the cursor highlight pointer beacon when available. First verify the target window is in the foreground (vnc_active_window) and confirm coordinates (vnc_probe, vnc_grid, or vnc_ocr_region). Prefer keyboard shortcuts when possible.",
+    "description": "Click at (x, y). Returns a confirmation result and, when capture succeeds, a confirmation screenshot. With a configured WinMCP agent it requests a yellow marker at the click point; RFB-only endpoints return a capture with the cursor highlight pointer beacon when available. Framebuffer coordinates are translated by the virtual-desktop origin for WinMCP agent input. First verify the target window is in the foreground (vnc_active_window) and confirm coordinates (vnc_probe, vnc_grid, or vnc_ocr_region). Prefer keyboard shortcuts when possible.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -130,7 +130,7 @@
   },
   {
     "name": "vnc_move_mouse",
-    "description": "Move the mouse cursor without clicking.",
+    "description": "Move the mouse cursor without clicking. Framebuffer coordinates are translated by the virtual-desktop origin for WinMCP agent input.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -144,7 +144,7 @@
   },
   {
     "name": "vnc_drag",
-    "description": "Drag with the left button held from (x1, y1) to (x2, y2).",
+    "description": "Drag with the left button held from (x1, y1) to (x2, y2). Framebuffer coordinates are translated by the virtual-desktop origin for WinMCP agent input.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -160,7 +160,7 @@
   },
   {
     "name": "vnc_scroll",
-    "description": "Scroll the mouse wheel at (x, y). Uses the WinMCP agent when available (validated SendInput wheel path), falling back to VNC RFB.",
+    "description": "Scroll the mouse wheel at (x, y). Uses the WinMCP agent when available (validated SendInput wheel path), falling back to VNC RFB. Framebuffer coordinates are translated by the virtual-desktop origin for WinMCP agent input.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -418,7 +418,7 @@
   },
   {
     "name": "vnc_screen_info",
-    "description": "Get monitor layout, resolution, and DPI. Prefers the WinMCP agent; VNC-only/fallback endpoints return the RFB screen layout (source rfb).",
+    "description": "Get monitor layout, resolution, and DPI. Prefers the WinMCP agent (including virtual_desktop union bounds when advertised); VNC-only/fallback endpoints return the RFB screen layout (source rfb).",
     "inputSchema": {
       "type": "object",
       "properties": {

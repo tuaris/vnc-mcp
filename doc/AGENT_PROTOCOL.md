@@ -178,6 +178,20 @@ legacy serialized transport with no `id` fields.
   resource from the RFB framebuffer using `ExtendedDesktopSize` screen
   rectangles (implicit whole-framebuffer monitor 0 when the server sends no
   layout), and `vnc_screen_info` reports the RFB layout on those endpoints.
+- **Virtual desktop stitching:** protocol 2 agents that advertise native
+  `virtual_desktop` accept strict `virtual_desktop:1` on full-desktop JSON
+  `screenshot` and binary `capture_raw` requests (never combined with
+  `monitor` or `window_id`), report actual width/height plus
+  `virtual_desktop:true`, `origin_x` and `origin_y` in JSON replies, and
+  include union bounds in `screen_info.data.virtual_desktop`. VncMcp requests
+  the stitched capture for full-desktop screenshots/resources, annotated
+  probe/grid/calibrate/burst frames and click confirmation when advertised,
+  keeps legacy primary requests for older agents, reports the origin in
+  screenshot metadata, uses the union bounds for calibration dimensions,
+  skips the primary-only capture stream for virtual-desktop bursts, and
+  translates framebuffer pointer image coordinates by the virtual-desktop
+  origin for agent input (RFB fallback keeps framebuffer coordinates;
+  advertised but missing/malformed bounds fail closed).
 
 ## Response Format
 
