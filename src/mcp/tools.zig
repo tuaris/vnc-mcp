@@ -6366,13 +6366,13 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
                     const msg = if (agent_used)
                         try std.fmt.allocPrint(
                             allocator,
-                            "ERROR: WinMCP agent confirmed {d} of {d} notches; the next chunk was not sent because the agent's screen_info reply has no valid virtual_desktop bounds; {d} notches remain unsent. Not replaying over RFB. Verify the result before retrying.",
+                            "ERROR: WinMCP agent confirmed {d} of {d} notches; the next chunk was not sent because the agent's screen_info did not return valid virtual_desktop bounds; {d} notches remain unsent. Not replaying over RFB. Verify the result before retrying.",
                             .{ sent, notches, remaining_abs },
                         )
                     else
                         try std.fmt.allocPrint(
                             allocator,
-                            "ERROR: scroll was not sent because the WinMCP agent's screen_info reply has no valid virtual_desktop bounds; {d} notches unsent. No action was taken.",
+                            "ERROR: scroll was not sent because the WinMCP agent's screen_info did not return valid virtual_desktop bounds; {d} notches unsent. No action was taken.",
                             .{notches},
                         );
                     defer allocator.free(msg);
@@ -6818,8 +6818,9 @@ fn dispatchHelperWithDeadline(
             if (deadline_ns != 0 and helperTimeoutForDeadline(deadline_ns) == null) return error.CallCancelled;
             var effective_params = extra_params;
             const wants_monitor = extra_params != null and std.mem.indexOf(u8, extra_params.?, "\"monitor\":") != null;
+            const wants_window = extra_params != null and std.mem.indexOf(u8, extra_params.?, "\"window_id\":") != null;
             const wants_virtual_desktop = extra_params != null and std.mem.indexOf(u8, extra_params.?, "\"virtual_desktop\":1") != null;
-            if (wants_monitor and wants_virtual_desktop) return error.AgentFeatureUnsupported;
+            if (wants_virtual_desktop and (wants_monitor or wants_window)) return error.AgentFeatureUnsupported;
 
             const decision = helperCapabilitiesForCall(ep, pw_slice, timeout_secs, deadline_ns) catch |err| {
                 if (err == error.CapabilityProbeSoftTimeout) {
@@ -6912,7 +6913,8 @@ fn dispatchHelperWithDeadline(
                                     }
                                     continue;
                                 }
-                                return err;
+                                if (err == error.CallCancelled or helperPreSendFailure(err)) return err;
+                                return error.AgentVirtualDesktopLayoutUnavailable;
                             };
                             defer allocator.free(si_reply);
                             const geom = parseAgentScreenGeometry(allocator, si_reply) orelse return error.AgentVirtualDesktopLayoutUnavailable;
@@ -7472,7 +7474,7 @@ fn helperErr(allocator: std.mem.Allocator, err: anyerror) !JsonValue {
         ),
         error.AgentVirtualDesktopLayoutUnavailable => errorTextContent(
             allocator,
-            "ERROR: the WinMCP agent advertises virtual_desktop but its screen_info reply has no valid virtual_desktop bounds. No input was sent.",
+            "ERROR: the WinMCP agent advertises virtual_desktop but screen_info did not return valid virtual_desktop bounds before pointer input was sent. No input was sent.",
         ),
         else => helperNotAvailable(allocator),
     };
@@ -9044,9 +9046,10 @@ fn agentScreenDims(
 
 /// Current framebuffer dimensions for the endpoint in these arguments.
 /// Follow the same backend selection as captureFrame: when the agent
-/// advertises binary_channel + native raw_frame, use its primary monitor from
-/// screen_info; otherwise use RFB handshake dimensions when VNC is enabled,
-/// falling back to agent screen_info for agent-only endpoints.
+/// advertises binary_channel + native raw_frame, use screen_info virtual-desktop
+/// union bounds when native virtual_desktop is advertised, otherwise its primary
+/// monitor; fall back to RFB handshake dimensions when VNC is enabled, then
+/// agent screen_info for agent-only endpoints.
 fn currentDims(
     allocator: std.mem.Allocator,
     arguments: ?JsonValue,
@@ -19796,6 +19799,66 @@ test "screenshot omits virtual_desktop when agent lacks capability" {
     try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
 }
 
+test "protocol 1 agent screenshot keeps plain request without virtual_desktop" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1}}\n",
+        .screenshot_resp = "{\"status\":\"ok\",\"data\":{\"width\":64,\"height\":48,\"cursor_mode\":\"raw\",\"cursor_result\":\"raw\",\"jpeg_bytes\":4,\"content\":\"AAAA\"}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const shot = try toolScreenshot(arena.allocator(), null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(shot), "WinMCP agent DXGI capture") != null);
+    const shot_req = agent.findRequest("\"command\":\"screenshot\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, shot_req, "\"virtual_desktop\"") == null);
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+}
+
+test "agent screen geometry validates virtual desktop bounds" {
+    const allocator = std.testing.allocator;
+    const valid = parseAgentScreenGeometry(allocator, "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":64,\"h\":48,\"primary\":true}],\"dpi\":96,\"virtual_desktop\":{\"x\":-10,\"y\":-20,\"w\":96,\"h\":48}}}") orelse return error.TestUnexpectedResult;
+    const bounds = valid.virtual_desktop orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i64, -10), bounds.x);
+    try std.testing.expectEqual(@as(i64, -20), bounds.y);
+    try std.testing.expectEqual(@as(i64, 96), bounds.w);
+    try std.testing.expectEqual(@as(i64, 48), bounds.h);
+
+    const zero_geom = parseAgentScreenGeometry(allocator, "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":64,\"h\":48,\"primary\":true}],\"dpi\":96,\"virtual_desktop\":{\"x\":0,\"y\":0,\"w\":0,\"h\":48}}}") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(zero_geom.virtual_desktop == null);
+    const type_geom = parseAgentScreenGeometry(allocator, "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":64,\"h\":48,\"primary\":true}],\"dpi\":96,\"virtual_desktop\":\"nope\"}}") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(type_geom.virtual_desktop == null);
+    const missing_geom = parseAgentScreenGeometry(allocator, "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":64,\"h\":48,\"primary\":true}],\"dpi\":96}}") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(missing_geom.virtual_desktop == null);
+    try std.testing.expect(parseAgentScreenGeometry(allocator, "{\"status\":\"ok\",\"data\":{\"monitors\":[],\"dpi\":96,\"virtual_desktop\":{\"x\":0,\"y\":0,\"w\":96,\"h\":48}}}") == null);
+}
+
 test "agent pointer commands translate virtual desktop origin" {
     tool_globals_mutex.lock();
     defer tool_globals_mutex.unlock();
@@ -19970,7 +20033,7 @@ test "pointer input fails closed when advertised virtual_desktop bounds are miss
 
     const result = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
     try std.testing.expect(result.object.get("isError").?.bool);
-    try std.testing.expect(std.mem.indexOf(u8, resultText(result), "screen_info reply has no valid virtual_desktop bounds") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(result), "screen_info did not return valid virtual_desktop bounds") != null);
     try std.testing.expectEqual(@as(u32, 0), agent.mouse_click_calls.load(.acquire));
     try std.testing.expect(agent.findRequest("\"command\":\"mouse_click\"") == null);
     try std.testing.expectEqual(@as(u32, 1), agent.screen_info_calls.load(.acquire));
@@ -19996,7 +20059,7 @@ test "agent raw captures use virtual_desktop and skip primary-only stream" {
         .capabilities = caps,
         .frame_w = 80,
         .frame_h = 48,
-        .screen_info_resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":80,\"h\":48,\"primary\":true}],\"dpi\":96,\"virtual_desktop\":{\"x\":-16,\"y\":0,\"w\":80,\"h\":48}}}\n",
+        .screen_info_resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":64,\"h\":48,\"primary\":true}],\"dpi\":96,\"virtual_desktop\":{\"x\":-16,\"y\":0,\"w\":80,\"h\":48}}}\n",
     };
     defer agent.close();
     try agent.start();

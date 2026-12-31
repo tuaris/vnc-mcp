@@ -76,7 +76,7 @@
   },
   {
     "name": "vnc_grid",
-    "description": "Overlay a labeled grid (columns A-P, rows 1-12) on a screenshot without touching the remote desktop. Returns the image plus each cell label's center in framebuffer pixels; click at a cell center. Faster than repeated probes.",
+    "description": "Overlay a labeled grid (columns A-P, rows 1-12) on a screenshot without touching the remote desktop. Returns the image plus each cell label's center in framebuffer pixels; click at a cell center. Faster than repeated probes. Agent captures use the stitched virtual desktop when advertised.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -207,7 +207,7 @@
   },
   {
     "name": "vnc_cursor_position",
-    "description": "Get the remote mouse cursor position. Requires the vnc-helper agent.",
+    "description": "Get the remote mouse cursor position in virtual-screen coordinates. Requires the vnc-helper agent; subtract the screenshot capture origin to convert to framebuffer image pixels on virtual_desktop agents.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -629,7 +629,7 @@
   },
   {
     "name": "vnc_calibrate",
-    "description": "Measure and save the transform from coordinates in returned images to framebuffer pixels. Needed once per (client, endpoint, resolution); valid until the resolution changes. Flow: action=start returns an image with numbered markers; action=submit with samples giving each marker's magenta-dot position in the image as displayed to you (if RMSE > 4px a refine round adds markers automatically; submit those too); action=commit saves. status shows the record; clear deletes it. Afterwards pass coordinate_space=calibrated to vnc_click/vnc_drag/vnc_move_mouse/vnc_scroll/vnc_probe with positions read directly from returned images.",
+    "description": "Measure and save the transform from coordinates in returned images to framebuffer pixels. Needed once per (client, endpoint, resolution); valid until the resolution changes. Flow: action=start returns an image with numbered markers; action=submit with samples giving each marker's magenta-dot position in the image as displayed to you (if RMSE > 4px a refine round adds markers automatically; submit those too); action=commit saves. status shows the record; clear deletes it. Afterwards pass coordinate_space=calibrated to vnc_click/vnc_drag/vnc_move_mouse/vnc_scroll/vnc_probe with positions read directly from returned images. Agent captures use the stitched virtual desktop dimensions when advertised.",
     "inputSchema": {
       "type": "object",
       "properties": {
