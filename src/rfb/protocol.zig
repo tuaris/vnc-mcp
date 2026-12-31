@@ -142,7 +142,47 @@ pub const EncodingType = enum(i32) {
     zrle = 16,
     cursor = -239,
     desktop_size = -223,
+    extended_desktop_size = -308,
     _,
+};
+
+/// RFB screen entry from an ExtendedDesktopSize pseudo-rectangle (SCREEN).
+pub const Screen = struct {
+    id: u32 = 0,
+    x: u16 = 0,
+    y: u16 = 0,
+    width: u16 = 0,
+    height: u16 = 0,
+    flags: u32 = 0,
+
+    pub const empty = Screen{};
+};
+
+/// Validate an ExtendedDesktopSize layout against its framebuffer extents.
+/// Screens must be non-empty, fully enclosed by the framebuffer, and have
+/// unique ids (TigerVNC ScreenSet::validate).
+pub fn validateScreenLayout(screens: []const Screen, fb_width: u16, fb_height: u16) bool {
+    if (screens.len == 0 or screens.len > 255) return false;
+    if (fb_width == 0 or fb_height == 0) return false;
+    for (screens, 0..) |scr, i| {
+        if (scr.width == 0 or scr.height == 0) return false;
+        if (@as(u32, scr.x) + @as(u32, scr.width) > @as(u32, fb_width)) return false;
+        if (@as(u32, scr.y) + @as(u32, scr.height) > @as(u32, fb_height)) return false;
+        for (screens[0..i]) |prev| {
+            if (prev.id == scr.id) return false;
+        }
+    }
+    return true;
+}
+
+pub const extended_desktop_reasons = struct {
+    pub const server: u16 = 0;
+    pub const client: u16 = 1;
+    pub const other_client: u16 = 2;
+};
+
+pub const set_desktop_result = struct {
+    pub const success: u16 = 0;
 };
 
 // Framebuffer update rectangle header

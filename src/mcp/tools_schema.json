@@ -418,7 +418,7 @@
   },
   {
     "name": "vnc_screen_info",
-    "description": "Get monitor layout, resolution, and DPI. Requires the vnc-helper agent.",
+    "description": "Get monitor layout, resolution, and DPI. Prefers the WinMCP agent; VNC-only/fallback endpoints return the RFB screen layout (source rfb).",
     "inputSchema": {
       "type": "object",
       "properties": {

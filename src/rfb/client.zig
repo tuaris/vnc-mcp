@@ -13,8 +13,8 @@ pub const TestSendPhase = enum { admitted, submitted };
 /// released on success.
 pub var test_send_hook: ?*const fn (phase: TestSendPhase, data: []const u8) void = null;
 
-const initial_encodings = [_]protocol.EncodingType{ .tight, .zrle, .zlib, .raw };
-const cursor_encodings = [_]protocol.EncodingType{ .tight, .zrle, .zlib, .raw, .cursor };
+const initial_encodings = [_]protocol.EncodingType{ .tight, .zrle, .zlib, .raw, .extended_desktop_size, .desktop_size };
+const cursor_encodings = [_]protocol.EncodingType{ .tight, .zrle, .zlib, .raw, .cursor, .extended_desktop_size, .desktop_size };
 
 pub const ClientError = error{
     ConnectionFailed,
@@ -489,6 +489,22 @@ pub const Client = struct {
     /// Persistent RFB compression stream state (Zlib/ZRLE/Tight), lazily
     /// allocated on the first compressed rectangle and freed on disconnect.
     compressed: ?*encodings.Decoder = null,
+    /// Server screen layout from ExtendedDesktopSize, or an implicit single
+    /// screen covering the framebuffer until the server sends one. Stored
+    /// inline (max 255 screens per RFB); screen_count is at least one once
+    /// handshake dimensions are known.
+    screens: [255]protocol.Screen = [_]protocol.Screen{protocol.Screen.empty} ** 255,
+    screen_count: u8 = 0,
+    /// True once the server has sent an ExtendedDesktopSize pseudo-rectangle
+    /// (including a rejected SetDesktopSize reply), proving support.
+    extended_desktop_seen: bool = false,
+    /// Increments whenever the screen layout or framebuffer dimensions are
+    /// replaced by a desktop-size update.
+    layout_generation: u32 = 0,
+    /// True after a complete framebuffer update for the current dimensions.
+    /// A dimension change invalidates all pixels and clears this until a
+    /// covering data update arrives.
+    framebuffer_valid: bool = false,
 
     pub fn setReadDeadline(self: *Client, deadline_ns: u64) void {
         self.read_deadline_ns = deadline_ns;
@@ -1060,6 +1076,8 @@ pub const Client = struct {
 
         // Allocate framebuffer
         self.framebuffer = try Framebuffer.init(self.allocator, self.width, self.height, self.pixel_format);
+        self.setImplicitScreen(self.width, self.height);
+        self.framebuffer_valid = false;
     }
 
     fn doVncAuth(self: *Client, password: []const u8) ClientError!void {
@@ -1129,14 +1147,31 @@ pub const Client = struct {
         self.pending_updates.append(self.allocator, incremental) catch {};
     }
 
+    /// One FramebufferUpdate response summary. `complete` keeps the classic
+    /// meaning (non-incremental request answered or every pixel rewritten),
+    /// except that a layout-only ExtendedDesktopSize/DesktopSize reply is not
+    /// a pixel frame: servers send that first in response to every
+    /// non-incremental request and expect a follow-up incremental request.
+    const UpdateOutcome = struct {
+        complete: bool,
+        mapped_full: bool,
+        had_data: bool,
+        desktop_size_only: bool,
+        legacy_desktop_size: bool,
+        resized: bool,
+        layout_changed: bool,
+    };
+
     /// Read and process server messages until a framebuffer update has been
     /// applied. Returns true when the local framebuffer is afterwards a
-    /// complete frame — i.e. the update answered a non-incremental request
-    /// (per the pending_updates FIFO), or the received rects rewrote every
-    /// pixel, in which case prior state no longer matters. False means only
-    /// a delta was applied and older regions may predate this call.
+    /// complete pixel frame (that is, the update answered a non-incremental
+    /// request (per the pending_updates FIFO) with framebuffer data, or the
+    /// received rects rewrote every pixel, in which case prior state no
+    /// longer matters. False means only a delta, a pseudo-rectangle, or a
+    /// layout-only desktop-size reply was applied. Callers that need the
+    /// layout-only distinction use receiveUpdateOutcome.
     const ServerMessageOutcome = union(enum) {
-        update: bool,
+        update: UpdateOutcome,
         clipboard,
         other,
     };
@@ -1149,7 +1184,7 @@ pub const Client = struct {
 
         switch (msg_type) {
             .framebuffer_update => {
-                const full_coverage = self.handleFramebufferUpdate() catch |err| {
+                const info = self.handleFramebufferUpdate() catch |err| {
                     switch (err) {
                         error.ProtocolError, error.UnsupportedEncoding => self.retire(),
                         else => {},
@@ -1160,7 +1195,18 @@ pub const Client = struct {
                     !self.pending_updates.orderedRemove(0)
                 else
                     false;
-                return .{ .update = full_coverage or mapped_full };
+                const desktop_size_only = info.had_desktop_size and !info.had_data;
+                const complete = info.covered_full or (mapped_full and !desktop_size_only);
+                if (complete and info.had_data) self.framebuffer_valid = true;
+                return .{ .update = .{
+                    .complete = complete,
+                    .mapped_full = mapped_full,
+                    .had_data = info.had_data,
+                    .desktop_size_only = desktop_size_only,
+                    .legacy_desktop_size = info.legacy_desktop_size,
+                    .resized = info.resized,
+                    .layout_changed = info.layout_changed,
+                } };
             },
             .set_colour_map_entries => {
                 try self.skipColourMapEntries();
@@ -1179,13 +1225,18 @@ pub const Client = struct {
         }
     }
 
-    pub fn receiveUpdate(self: *Client) ClientError!bool {
+    fn receiveUpdateOutcome(self: *Client) ClientError!UpdateOutcome {
         while (true) {
             switch (try self.receiveNextServerMessage()) {
-                .update => |full| return full,
+                .update => |u| return u,
                 .clipboard, .other => {},
             }
         }
+    }
+
+    pub fn receiveUpdate(self: *Client) ClientError!bool {
+        const outcome = try self.receiveUpdateOutcome();
+        return outcome.complete;
     }
 
     /// Wait for a new complete ServerCutText observation while consuming any
@@ -1238,16 +1289,121 @@ pub const Client = struct {
         return saw_clipboard;
     }
 
-    /// Applies one FramebufferUpdate message. Returns true when the rects
-    /// cover the entire framebuffer (every pixel just rewritten).
-    fn handleFramebufferUpdate(self: *Client) ClientError!bool {
+    const FbUpdateInfo = struct {
+        covered_full: bool = false,
+        had_data: bool = false,
+        had_desktop_size: bool = false,
+        legacy_desktop_size: bool = false,
+        resized: bool = false,
+        layout_changed: bool = false,
+    };
+
+    /// Allocate a fresh zeroed framebuffer for new dimensions and drop the old
+    /// one. Any pixel data from the previous dimensions is invalidated.
+    fn replaceFramebuffer(self: *Client, new_width: u16, new_height: u16) ClientError!void {
+        const fresh = Framebuffer.init(self.allocator, new_width, new_height, self.pixel_format) catch return error.OutOfMemory;
+        if (self.framebuffer) |*old| old.deinit();
+        self.framebuffer = fresh;
+        self.width = new_width;
+        self.height = new_height;
+        self.framebuffer_valid = false;
+    }
+
+    fn setImplicitScreen(self: *Client, width: u16, height: u16) void {
+        self.screens[0] = .{
+            .id = 0,
+            .x = 0,
+            .y = 0,
+            .width = width,
+            .height = height,
+            .flags = 0,
+        };
+        self.screen_count = 1;
+    }
+
+    /// Active screen layout: server-provided screens when ExtendedDesktopSize
+    /// has been received, otherwise one implicit screen covering the whole
+    /// framebuffer.
+    pub fn screenLayout(self: *const Client) []const protocol.Screen {
+        return self.screens[0..self.screen_count];
+    }
+
+    pub fn supportsExtendedDesktopSize(self: *const Client) bool {
+        return self.extended_desktop_seen;
+    }
+
+    pub fn layoutGeneration(self: *const Client) u32 {
+        return self.layout_generation;
+    }
+
+    fn handleExtendedDesktopSize(self: *Client, rect: protocol.RectHeader, info: *FbUpdateInfo) ClientError!bool {
+        var payload_header: [4]u8 = undefined;
+        try self.readExact(&payload_header);
+        const n_screens: usize = payload_header[0];
+        // payload_header[1..4] is padding.
+        var parsed: [255]protocol.Screen = undefined;
+        var i: usize = 0;
+        while (i < n_screens) : (i += 1) {
+            var buf: [16]u8 = undefined;
+            try self.readExact(&buf);
+            parsed[i] = .{
+                .id = std.mem.readInt(u32, buf[0..4], .big),
+                .x = std.mem.readInt(u16, buf[4..6], .big),
+                .y = std.mem.readInt(u16, buf[6..8], .big),
+                .width = std.mem.readInt(u16, buf[8..10], .big),
+                .height = std.mem.readInt(u16, buf[10..12], .big),
+                .flags = std.mem.readInt(u32, buf[12..16], .big),
+            };
+        }
+        self.extended_desktop_seen = true;
+
+        const reason = rect.x;
+        const status = rect.y;
+        if (reason == protocol.extended_desktop_reasons.client and
+            status != protocol.set_desktop_result.success)
+        {
+            // A denied SetDesktopSize reply carries undefined dimensions and
+            // screens; consume the rect but keep the current layout.
+            log.warn("SetDesktopSize rejected with status {d}", .{status});
+            return false;
+        }
+        if (!protocol.validateScreenLayout(parsed[0..n_screens], rect.width, rect.height)) {
+            log.warn("invalid ExtendedDesktopSize layout: {d}x{d} with {d} screens", .{ rect.width, rect.height, n_screens });
+            return error.ProtocolError;
+        }
+        const resized = rect.width != self.width or rect.height != self.height;
+        if (resized) try self.replaceFramebuffer(rect.width, rect.height);
+        @memcpy(self.screens[0..n_screens], parsed[0..n_screens]);
+        self.screen_count = @intCast(n_screens);
+        self.layout_generation +%= 1;
+        info.layout_changed = true;
+        if (resized) info.resized = true;
+        return resized;
+    }
+
+    fn handleDesktopSize(self: *Client, rect: protocol.RectHeader, info: *FbUpdateInfo) ClientError!bool {
+        if (rect.width == 0 or rect.height == 0) {
+            log.warn("invalid DesktopSize {d}x{d}", .{ rect.width, rect.height });
+            return error.ProtocolError;
+        }
+        const resized = rect.width != self.width or rect.height != self.height;
+        if (resized) try self.replaceFramebuffer(rect.width, rect.height);
+        self.setImplicitScreen(rect.width, rect.height);
+        self.layout_generation +%= 1;
+        info.layout_changed = true;
+        info.legacy_desktop_size = true;
+        if (resized) info.resized = true;
+        return resized;
+    }
+
+    /// Applies one FramebufferUpdate message.
+    fn handleFramebufferUpdate(self: *Client) ClientError!FbUpdateInfo {
         var header: [3]u8 = undefined;
         try self.readExact(&header);
         // header[0] = padding
         const num_rects = std.mem.readInt(u16, header[1..3], .big);
 
-        const fb = &(self.framebuffer orelse return error.FramebufferNotReady);
-        const full_area: u64 = @as(u64, fb.width) * @as(u64, fb.height);
+        var info = FbUpdateInfo{};
         var covered: u64 = 0;
 
         for (0..num_rects) |_| {
@@ -1259,10 +1415,14 @@ pub const Client = struct {
                 .raw => {
                     // Cursor pseudo-rects carry no screen pixels, so they
                     // must not count toward full-coverage detection.
+                    const fb = &(self.framebuffer orelse return error.FramebufferNotReady);
+                    info.had_data = true;
                     covered +|= @as(u64, rect.width) * @as(u64, rect.height);
                     try encodings.decodeRaw(self, fb, rect);
                 },
                 .zlib => {
+                    const fb = &(self.framebuffer orelse return error.FramebufferNotReady);
+                    info.had_data = true;
                     covered +|= @as(u64, rect.width) * @as(u64, rect.height);
                     encodings.decodeZlib(self, fb, rect) catch |err| {
                         self.retire();
@@ -1270,6 +1430,8 @@ pub const Client = struct {
                     };
                 },
                 .zrle => {
+                    const fb = &(self.framebuffer orelse return error.FramebufferNotReady);
+                    info.had_data = true;
                     covered +|= @as(u64, rect.width) * @as(u64, rect.height);
                     encodings.decodeZrle(self, fb, rect) catch |err| {
                         self.retire();
@@ -1277,6 +1439,8 @@ pub const Client = struct {
                     };
                 },
                 .tight => {
+                    const fb = &(self.framebuffer orelse return error.FramebufferNotReady);
+                    info.had_data = true;
                     covered +|= @as(u64, rect.width) * @as(u64, rect.height);
                     encodings.decodeTight(self, fb, rect) catch |err| {
                         self.retire();
@@ -1284,7 +1448,24 @@ pub const Client = struct {
                     };
                 },
                 .cursor => {
+                    const fb = &(self.framebuffer orelse return error.FramebufferNotReady);
                     try encodings.decodeCursor(self, fb, rect);
+                },
+                .extended_desktop_size => {
+                    info.had_desktop_size = true;
+                    if (try self.handleExtendedDesktopSize(rect, &info)) {
+                        // Data preceding a resize belonged to the old
+                        // framebuffer and was discarded with it.
+                        covered = 0;
+                        info.had_data = false;
+                    }
+                },
+                .desktop_size => {
+                    info.had_desktop_size = true;
+                    if (try self.handleDesktopSize(rect, &info)) {
+                        covered = 0;
+                        info.had_data = false;
+                    }
                 },
                 else => {
                     log.warn("unsupported encoding: {}", .{rect.encoding});
@@ -1293,7 +1474,11 @@ pub const Client = struct {
             }
         }
 
-        return covered >= full_area;
+        const fb = &(self.framebuffer orelse return error.FramebufferNotReady);
+        const full_area: u64 = @as(u64, fb.width) * @as(u64, fb.height);
+        info.covered_full = info.had_data and covered >= full_area;
+        if (info.covered_full) self.framebuffer_valid = true;
+        return info;
     }
 
     fn skipColourMapEntries(self: *Client) ClientError!void {
@@ -1384,11 +1569,43 @@ pub const Client = struct {
     /// requests still in flight from earlier tool calls are consumed first
     /// (FIFO), so they can never be mistaken for a fresh baseline — this is
     /// what kept the first frame of vnc_capture_burst stale (#21).
+    /// Request a non-incremental frame and consume updates until the
+    /// framebuffer content is defined for the current dimensions. Servers
+    /// supporting ExtendedDesktopSize answer every non-incremental request
+    /// with a layout-only update and expect a follow-up incremental request
+    /// for pixels (RFB forbids answering the layout with another
+    /// non-incremental request, which would loop). Legacy DesktopSize keeps
+    /// the classic non-incremental refresh.
     pub fn syncFullFrame(self: *Client) ClientError!void {
         try self.requestUpdate(false);
         var rounds: u32 = 0;
+        var waiting_for_pixels = false;
         while (rounds < 16) : (rounds += 1) {
-            if (try self.receiveUpdate()) return;
+            const outcome = try self.receiveUpdateOutcome();
+            if (outcome.complete and outcome.had_data) return;
+            if (outcome.desktop_size_only) {
+                if (outcome.legacy_desktop_size) {
+                    try self.requestUpdate(false);
+                } else {
+                    try self.requestUpdate(true);
+                }
+                waiting_for_pixels = true;
+                continue;
+            }
+            if (outcome.complete) {
+                if (self.framebuffer_valid) return;
+                // A non-incremental answer with no pixel data and no known
+                // frame: ask for an incremental refresh instead of returning
+                // an uninitialized framebuffer.
+                try self.requestUpdate(true);
+                waiting_for_pixels = true;
+                continue;
+            }
+            if (waiting_for_pixels and self.framebuffer_valid) {
+                // The follow-up request was answered without new pixels;
+                // the already valid framebuffer is unchanged (layout-only).
+                return;
+            }
         }
         return error.ProtocolError;
     }
@@ -1697,6 +1914,7 @@ fn testConnectPf(allocator: std.mem.Allocator, w: u16, h: u16, pf: protocol.Pixe
         .allocator = allocator,
     };
     client.framebuffer = try Framebuffer.init(allocator, w, h, pf);
+    client.setImplicitScreen(w, h);
     return .{ .client = client, .server = server_side, .listener = listener };
 }
 
@@ -1743,6 +1961,66 @@ fn writeUpdateMsg(s: std.net.Stream, x: u16, y: u16, w: u16, h: u16, pixels: []c
     try writeServer(s, pixels);
 }
 
+/// Write one ExtendedDesktopSize pseudo-rectangle update, optionally
+/// followed by raw framebuffer data is NOT included (servers send layout in
+/// its own update).
+fn writeExtendedDesktopSizeMsg(s: std.net.Stream, reason: u16, status: u16, w: u16, h: u16, screens: []const protocol.Screen) !void {
+    var msg: [4100]u8 = undefined;
+    msg[0] = 0;
+    msg[1] = 0;
+    std.mem.writeInt(u16, msg[2..4], 1, .big);
+    var off: usize = 4;
+    std.mem.writeInt(u16, msg[off..][0..2], reason, .big);
+    off += 2;
+    std.mem.writeInt(u16, msg[off..][0..2], status, .big);
+    off += 2;
+    std.mem.writeInt(u16, msg[off..][0..2], w, .big);
+    off += 2;
+    std.mem.writeInt(u16, msg[off..][0..2], h, .big);
+    off += 2;
+    std.mem.writeInt(i32, msg[off..][0..4], -308, .big);
+    off += 4;
+    msg[off] = @intCast(screens.len);
+    off += 1;
+    msg[off] = 0;
+    msg[off + 1] = 0;
+    msg[off + 2] = 0;
+    off += 3;
+    for (screens) |scr| {
+        std.mem.writeInt(u32, msg[off..][0..4], scr.id, .big);
+        off += 4;
+        std.mem.writeInt(u16, msg[off..][0..2], scr.x, .big);
+        off += 2;
+        std.mem.writeInt(u16, msg[off..][0..2], scr.y, .big);
+        off += 2;
+        std.mem.writeInt(u16, msg[off..][0..2], scr.width, .big);
+        off += 2;
+        std.mem.writeInt(u16, msg[off..][0..2], scr.height, .big);
+        off += 2;
+        std.mem.writeInt(u32, msg[off..][0..4], scr.flags, .big);
+        off += 4;
+    }
+    try writeServer(s, msg[0..off]);
+}
+
+fn writeDesktopSizeMsg(s: std.net.Stream, w: u16, h: u16) !void {
+    var msg: [16]u8 = undefined;
+    msg[0] = 0;
+    msg[1] = 0;
+    std.mem.writeInt(u16, msg[2..4], 1, .big);
+    std.mem.writeInt(u16, msg[4..6], 0, .big);
+    std.mem.writeInt(u16, msg[6..8], 0, .big);
+    std.mem.writeInt(u16, msg[8..10], w, .big);
+    std.mem.writeInt(u16, msg[10..12], h, .big);
+    std.mem.writeInt(i32, msg[12..16], -223, .big);
+    try writeServer(s, &msg);
+}
+
+fn writeEmptyUpdateMsg(s: std.net.Stream) !void {
+    const msg = [_]u8{ 0, 0, 0, 0 };
+    try writeServer(s, &msg);
+}
+
 test "syncFullFrame skips stale straggler delta (burst first-frame regression)" {
     // Regression for vnc_capture_burst (#21): a previous tool call ended with
     // an incremental request still owed by the server. Its response (a delta)
@@ -1767,6 +2045,219 @@ test "syncFullFrame skips stale straggler delta (burst first-frame regression)" 
     // (0,0) was overwritten, not used as the baseline.
     try std.testing.expectEqualSlices(u8, &full_pixels, conn.client.framebuffer.?.data);
     try std.testing.expectEqual(@as(usize, 0), conn.client.pending_updates.items.len);
+}
+
+test "ExtendedDesktopSize resizes framebuffer, stores screens and invalidates pixels" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 4, 2);
+    defer conn.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), conn.client.screenLayout().len);
+    try std.testing.expectEqual(@as(u16, 4), conn.client.screenLayout()[0].width);
+
+    var old_pixels: [4 * 2 * 4]u8 = undefined;
+    @memset(&old_pixels, 0x55);
+    try writeUpdateMsg(conn.server, 0, 0, 4, 2, &old_pixels);
+    try std.testing.expect(try conn.client.receiveUpdate());
+    try std.testing.expect(conn.client.framebuffer_valid);
+
+    const screens = [_]protocol.Screen{
+        .{ .id = 10, .x = 0, .y = 0, .width = 4, .height = 4, .flags = 0 },
+        .{ .id = 20, .x = 4, .y = 0, .width = 4, .height = 4, .flags = 3 },
+    };
+    try writeExtendedDesktopSizeMsg(conn.server, 0, 0, 8, 4, &screens);
+    try std.testing.expect(!try conn.client.receiveUpdate());
+    try std.testing.expect(conn.client.supportsExtendedDesktopSize());
+    try std.testing.expectEqual(@as(u16, 8), conn.client.width);
+    try std.testing.expectEqual(@as(u16, 4), conn.client.height);
+    try std.testing.expectEqual(@as(u16, 8), conn.client.framebuffer.?.width);
+    try std.testing.expectEqual(@as(u16, 4), conn.client.framebuffer.?.height);
+    try std.testing.expect(!conn.client.framebuffer_valid);
+    try std.testing.expectEqual(@as(usize, 2), conn.client.screenLayout().len);
+    try std.testing.expectEqual(@as(u32, 10), conn.client.screenLayout()[0].id);
+    try std.testing.expectEqual(@as(u32, 20), conn.client.screenLayout()[1].id);
+    try std.testing.expectEqual(@as(u32, 3), conn.client.screenLayout()[1].flags);
+    try std.testing.expectEqual(@as(u32, 1), conn.client.layoutGeneration());
+    for (conn.client.framebuffer.?.data) |b| try std.testing.expectEqual(@as(u8, 0), b);
+
+    var fresh: [8 * 4 * 4]u8 = undefined;
+    @memset(&fresh, 0x7A);
+    try writeUpdateMsg(conn.server, 0, 0, 8, 4, &fresh);
+    try std.testing.expect(try conn.client.receiveUpdate());
+    try std.testing.expect(conn.client.framebuffer_valid);
+    try std.testing.expectEqualSlices(u8, &fresh, conn.client.framebuffer.?.data);
+}
+
+test "ExtendedDesktopSize layout-only update preserves framebuffer pixels" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 8, 4);
+    defer conn.deinit();
+
+    var pixels: [8 * 4 * 4]u8 = undefined;
+    @memset(&pixels, 0x33);
+    try writeUpdateMsg(conn.server, 0, 0, 8, 4, &pixels);
+    try std.testing.expect(try conn.client.receiveUpdate());
+
+    const layout_a = [_]protocol.Screen{
+        .{ .id = 1, .x = 0, .y = 0, .width = 4, .height = 4 },
+        .{ .id = 2, .x = 4, .y = 0, .width = 4, .height = 4 },
+    };
+    try writeExtendedDesktopSizeMsg(conn.server, 0, 0, 8, 4, &layout_a);
+    try std.testing.expect(!try conn.client.receiveUpdate());
+    try std.testing.expectEqual(@as(usize, 2), conn.client.screenLayout().len);
+    try std.testing.expect(conn.client.framebuffer_valid);
+    try std.testing.expectEqualSlices(u8, &pixels, conn.client.framebuffer.?.data);
+
+    const layout_b = [_]protocol.Screen{
+        .{ .id = 2, .x = 0, .y = 0, .width = 3, .height = 4 },
+        .{ .id = 1, .x = 3, .y = 0, .width = 5, .height = 4 },
+    };
+    try writeExtendedDesktopSizeMsg(conn.server, 2, 0, 8, 4, &layout_b);
+    try std.testing.expect(!try conn.client.receiveUpdate());
+    try std.testing.expectEqual(@as(u32, 2), conn.client.screenLayout()[0].id);
+    try std.testing.expectEqual(@as(u16, 3), conn.client.screenLayout()[0].width);
+    try std.testing.expectEqual(@as(u16, 5), conn.client.screenLayout()[1].width);
+    try std.testing.expectEqualSlices(u8, &pixels, conn.client.framebuffer.?.data);
+    try std.testing.expectEqual(@as(u32, 2), conn.client.layoutGeneration());
+}
+
+test "rejected SetDesktopSize reply keeps layout and consumes its payload" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 8, 4);
+    defer conn.deinit();
+
+    var pixels: [8 * 4 * 4]u8 = undefined;
+    @memset(&pixels, 0x44);
+    try writeUpdateMsg(conn.server, 0, 0, 8, 4, &pixels);
+    try std.testing.expect(try conn.client.receiveUpdate());
+
+    // Defined fields are undefined on denial; even a bogus layout must be
+    // consumed without touching the active framebuffer or screen list.
+    const bogus = [_]protocol.Screen{.{ .id = 99, .x = 0, .y = 0, .width = 0, .height = 0 }};
+    try writeExtendedDesktopSizeMsg(conn.server, 1, 1, 0, 0, &bogus);
+    try std.testing.expect(!try conn.client.receiveUpdate());
+    try std.testing.expect(conn.client.supportsExtendedDesktopSize());
+    try std.testing.expectEqual(@as(u16, 8), conn.client.width);
+    try std.testing.expectEqual(@as(u16, 4), conn.client.height);
+    try std.testing.expectEqual(@as(usize, 1), conn.client.screenLayout().len);
+    try std.testing.expectEqual(@as(u16, 8), conn.client.screenLayout()[0].width);
+    try std.testing.expectEqualSlices(u8, &pixels, conn.client.framebuffer.?.data);
+
+    // Stream stays aligned for the next valid layout update.
+    const good = [_]protocol.Screen{.{ .id = 7, .x = 0, .y = 0, .width = 8, .height = 4 }};
+    try writeExtendedDesktopSizeMsg(conn.server, 0, 0, 8, 4, &good);
+    try std.testing.expect(!try conn.client.receiveUpdate());
+    try std.testing.expectEqual(@as(u32, 7), conn.client.screenLayout()[0].id);
+}
+
+test "invalid ExtendedDesktopSize layouts fail closed" {
+    const allocator = std.testing.allocator;
+    const Case = struct {
+        w: u16,
+        h: u16,
+        screens: []const protocol.Screen,
+    };
+    const cases = [_]Case{
+        .{ .w = 8, .h = 4, .screens = &.{} },
+        .{ .w = 8, .h = 4, .screens = &.{.{ .id = 1, .x = 0, .y = 0, .width = 0, .height = 4 }} },
+        .{ .w = 8, .h = 4, .screens = &.{.{ .id = 1, .x = 6, .y = 0, .width = 4, .height = 4 }} },
+        .{ .w = 8, .h = 4, .screens = &.{.{ .id = 1, .x = 0, .y = 3, .width = 8, .height = 2 }} },
+        .{ .w = 8, .h = 4, .screens = &.{
+            .{ .id = 1, .x = 0, .y = 0, .width = 4, .height = 4 },
+            .{ .id = 1, .x = 4, .y = 0, .width = 4, .height = 4 },
+        } },
+        .{ .w = 0, .h = 4, .screens = &.{.{ .id = 1, .x = 0, .y = 0, .width = 1, .height = 1 }} },
+    };
+    for (cases) |case| {
+        var conn = try testConnect(allocator, 8, 4);
+        defer conn.deinit();
+        try writeExtendedDesktopSizeMsg(conn.server, 0, 0, case.w, case.h, case.screens);
+        try std.testing.expectError(error.ProtocolError, conn.client.receiveUpdate());
+        try std.testing.expect(conn.client.torn_down);
+    }
+}
+
+test "syncFullFrame follows ExtendedDesktopSize reply with an incremental request" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 4, 2);
+    defer conn.deinit();
+
+    const screens = [_]protocol.Screen{
+        .{ .id = 1, .x = 0, .y = 0, .width = 4, .height = 4 },
+        .{ .id = 2, .x = 4, .y = 0, .width = 4, .height = 4 },
+    };
+    try writeExtendedDesktopSizeMsg(conn.server, 0, 0, 8, 4, &screens);
+    var pixels: [8 * 4 * 4]u8 = undefined;
+    @memset(&pixels, 0x66);
+    try writeUpdateMsg(conn.server, 0, 0, 8, 4, &pixels);
+
+    try conn.client.syncFullFrame();
+    try std.testing.expectEqual(@as(u16, 8), conn.client.width);
+    try std.testing.expectEqual(@as(u16, 4), conn.client.height);
+    try std.testing.expectEqual(@as(usize, 2), conn.client.screenLayout().len);
+    try std.testing.expectEqualSlices(u8, &pixels, conn.client.framebuffer.?.data);
+    try std.testing.expect(conn.client.framebuffer_valid);
+    try std.testing.expectEqual(@as(usize, 0), conn.client.pending_updates.items.len);
+
+    var reqs: [20]u8 = undefined;
+    try readExactStream(conn.server, &reqs);
+    try std.testing.expectEqual(@as(u8, 3), reqs[0]);
+    try std.testing.expectEqual(@as(u8, 0), reqs[1]); // non-incremental baseline
+    try std.testing.expectEqual(@as(u8, 3), reqs[10]);
+    try std.testing.expectEqual(@as(u8, 1), reqs[11]); // follow-up incremental
+    try std.testing.expectEqual(@as(u16, 8), std.mem.readInt(u16, reqs[16..18], .big));
+    try std.testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, reqs[18..20], .big));
+}
+
+test "syncFullFrame follows legacy DesktopSize with a non-incremental refresh" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 4, 2);
+    defer conn.deinit();
+
+    try writeDesktopSizeMsg(conn.server, 6, 3);
+    var pixels: [6 * 3 * 4]u8 = undefined;
+    @memset(&pixels, 0x11);
+    try writeUpdateMsg(conn.server, 0, 0, 6, 3, &pixels);
+
+    try conn.client.syncFullFrame();
+    try std.testing.expectEqual(@as(u16, 6), conn.client.width);
+    try std.testing.expectEqual(@as(u16, 3), conn.client.height);
+    try std.testing.expectEqual(@as(usize, 1), conn.client.screenLayout().len);
+    try std.testing.expectEqual(@as(u16, 6), conn.client.screenLayout()[0].width);
+    try std.testing.expectEqualSlices(u8, &pixels, conn.client.framebuffer.?.data);
+
+    var reqs: [20]u8 = undefined;
+    try readExactStream(conn.server, &reqs);
+    try std.testing.expectEqual(@as(u8, 0), reqs[1]);
+    try std.testing.expectEqual(@as(u8, 0), reqs[11]);
+}
+
+test "syncFullFrame accepts layout-only reply when framebuffer is already valid" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 4, 2);
+    defer conn.deinit();
+
+    var pixels: [4 * 2 * 4]u8 = undefined;
+    @memset(&pixels, 0x22);
+    try writeUpdateMsg(conn.server, 0, 0, 4, 2, &pixels);
+    try std.testing.expect(try conn.client.receiveUpdate());
+    try std.testing.expect(conn.client.framebuffer_valid);
+
+    const screens = [_]protocol.Screen{.{ .id = 7, .x = 0, .y = 0, .width = 4, .height = 2 }};
+    try writeExtendedDesktopSizeMsg(conn.server, 0, 0, 4, 2, &screens);
+    try writeEmptyUpdateMsg(conn.server);
+
+    try conn.client.syncFullFrame();
+    try std.testing.expectEqual(@as(usize, 1), conn.client.screenLayout().len);
+    try std.testing.expectEqual(@as(u32, 7), conn.client.screenLayout()[0].id);
+    try std.testing.expectEqualSlices(u8, &pixels, conn.client.framebuffer.?.data);
+    try std.testing.expectEqual(@as(usize, 0), conn.client.pending_updates.items.len);
+
+    var reqs: [20]u8 = undefined;
+    try readExactStream(conn.server, &reqs);
+    try std.testing.expectEqual(@as(u8, 0), reqs[1]);
+    try std.testing.expectEqual(@as(u8, 1), reqs[11]);
+    try std.testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, reqs[16..18], .big));
 }
 
 test "syncSettledFrame retries past a cold all-black first frame" {
@@ -2093,12 +2584,13 @@ test "handshake negotiates compressed encodings with Raw fallback, cursor stays 
     const n_enc = std.mem.readInt(u16, enc_hdr[2..4], .big);
     // Tight/ZRLE/Zlib preferred ahead of Raw; requesting -239 up front would
     // make LibVNCServer-class servers stop drawing the cursor into Raw pixels
-    // before the client has a position to draw it at.
-    try std.testing.expectEqual(@as(u16, 4), n_enc);
+    // before the client has a position to draw it at. DesktopSize and
+    // ExtendedDesktopSize are negotiated up front so the layout is known.
+    try std.testing.expectEqual(@as(u16, 6), n_enc);
     var enc_body = try allocator.alloc(u8, n_enc * 4);
     defer allocator.free(enc_body);
     try readExactStream(accepted.stream, enc_body);
-    const want_enc = [_]i32{ 7, 16, 6, 0 };
+    const want_enc = [_]i32{ 7, 16, 6, 0, -308, -223 };
     for (want_enc, 0..) |want, idx| {
         try std.testing.expectEqual(want, std.mem.readInt(i32, enc_body[idx * 4 ..][0..4], .big));
     }
@@ -2143,10 +2635,10 @@ test "cursor encoding enabled lazily, first capture keeps the server-rendered cu
     try conn.client.enableCursorEncoding();
     var enc_hdr: [4]u8 = undefined;
     try readExactStream(conn.server, &enc_hdr);
-    try std.testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, enc_hdr[2..4], .big));
-    var enc_body: [20]u8 = undefined;
+    try std.testing.expectEqual(@as(u16, 7), std.mem.readInt(u16, enc_hdr[2..4], .big));
+    var enc_body: [28]u8 = undefined;
     try readExactStream(conn.server, &enc_body);
-    const want_enc = [_]i32{ 7, 16, 6, 0, -239 };
+    const want_enc = [_]i32{ 7, 16, 6, 0, -239, -308, -223 };
     for (want_enc, 0..) |want, idx| {
         try std.testing.expectEqual(want, std.mem.readInt(i32, enc_body[idx * 4 ..][0..4], .big));
     }
@@ -2572,7 +3064,7 @@ test "SetEncodings entry expiry retires the desynchronized stream" {
     defer conn.deinit();
     conn.client.connected.store(true, .release);
     conn.client.setReadDeadline(monotonic.nowNs() + 80 * std.time.ns_per_ms);
-    // Calls: header, tight, ZRLE, Zlib, raw (blocks), cursor.
+    // Calls: header, tight, ZRLE, Zlib, raw (blocks), cursor, -308, -223.
     ClientWaitGate.reset(5);
     try std.testing.expectError(error.Disconnected, conn.client.enableCursorEncoding());
     try std.testing.expectEqual(@as(u32, 5), ClientWaitGate.calls);
@@ -2583,7 +3075,7 @@ test "SetEncodings entry expiry retires the desynchronized stream" {
     var wire: [32]u8 = undefined;
     const n = readPeerAvailable(conn.server, &wire);
     try std.testing.expectEqualSlices(u8, &[_]u8{
-        2, 0, 0, 5,
+        2, 0, 0, 7,
         0, 0, 0, 7,
         0, 0, 0, 16,
         0, 0, 0, 6,
@@ -2991,6 +3483,31 @@ test "ZRLE encoding decodes tile subencodings and persistent stream" {
     try payload.appendSlice(allocator, &blue);
     try SendZrle.send(&conn, &comp, allocator, 0, 4, 2, 2, payload.items);
     try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 255 }, &conn.client.framebuffer.?.getPixelRgb(1, 5));
+}
+
+test "ZRLE full 64x64 tile decodes without tile-area overflow" {
+    const allocator = std.testing.allocator;
+    var conn = try testConnect(allocator, 64, 64);
+    defer conn.deinit();
+    var comp = TestDeflate{};
+    try comp.init();
+    defer comp.deinit();
+
+    var payload = std.ArrayList(u8).empty;
+    defer payload.deinit(allocator);
+    try payload.append(allocator, 1); // solid tile
+    const green = testCpixelRgb(0, 255, 0);
+    try payload.appendSlice(allocator, &green);
+
+    const z = try comp.syncFlush(allocator, payload.items);
+    defer allocator.free(z);
+    try testUpdateStart(conn.server, 1);
+    try testRectHeader(conn.server, 0, 0, 64, 64, 16);
+    try testWriteU32(conn.server, @intCast(z.len));
+    try writeServer(conn.server, z);
+    try std.testing.expect(try conn.client.receiveUpdate());
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 255, 0 }, &conn.client.framebuffer.?.getPixelRgb(0, 0));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 255, 0 }, &conn.client.framebuffer.?.getPixelRgb(63, 63));
 }
 
 test "Tight encoding decodes fill, copy, palette, gradient and resets" {
