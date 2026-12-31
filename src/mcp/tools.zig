@@ -4610,6 +4610,9 @@ const AgentScreenshotData = struct {
     content_b64: []u8,
     width: i64,
     height: i64,
+    virtual_desktop: bool = false,
+    origin_x: ?i64 = null,
+    origin_y: ?i64 = null,
     has_cursor_meta: bool = false,
     cursor_result: ?AgentCursorResult = null,
     cursor_highlighted: bool = false,
@@ -4700,6 +4703,10 @@ fn parseAgentScreenshotResponse(allocator: std.mem.Allocator, arguments: ?JsonVa
         getScreenDimsDeadline(allocator, arguments, &res_w, &res_h, deadline_ns orelse 0);
     }
 
+    const virtual_desktop = if (d.get("virtual_desktop")) |v|
+        (v == .bool and v.bool)
+    else
+        false;
     const has_cursor_meta = d.get("cursor_result") != null or
         d.get("cursor_highlighted") != null or d.get("cursor_visible") != null;
     const cursor_highlighted = if (d.get("cursor_highlighted")) |v|
@@ -4715,6 +4722,9 @@ fn parseAgentScreenshotResponse(allocator: std.mem.Allocator, arguments: ?JsonVa
         .content_b64 = content_b64,
         .width = res_w,
         .height = res_h,
+        .virtual_desktop = virtual_desktop,
+        .origin_x = jsonIntField(d, "origin_x"),
+        .origin_y = jsonIntField(d, "origin_y"),
         .has_cursor_meta = has_cursor_meta,
         .cursor_result = parseAgentCursorResult(d.get("cursor_result")),
         .cursor_highlighted = cursor_highlighted,
@@ -4790,6 +4800,13 @@ fn formatAgentScreenshotMeta(
         const base = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture, monitor {d})", .{ shot.width, shot.height, idx });
         defer allocator.free(base);
         try out.appendSlice(allocator, base);
+    } else if (shot.virtual_desktop) {
+        const base = if (shot.origin_x != null and shot.origin_y != null)
+            try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI virtual desktop capture, origin ({d},{d}))", .{ shot.width, shot.height, shot.origin_x.?, shot.origin_y.? })
+        else
+            try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI virtual desktop capture)", .{ shot.width, shot.height });
+        defer allocator.free(base);
+        try out.appendSlice(allocator, base);
     } else {
         const base = try std.fmt.allocPrint(allocator, "Resolution: {d}x{d} pixels (WinMCP agent DXGI capture)", .{ shot.width, shot.height });
         defer allocator.free(base);
@@ -4849,7 +4866,7 @@ const AgentScreenshotOutcome = union(enum) {
     unavailable,
 };
 
-fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, cursor_mode: u8, highlight: bool, region: ?[4]i64, window_id: ?[]const u8, monitor: ?u32, timeout_secs: u32, deadline_ns: u64) ScreenshotAttempt {
+fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, cursor_mode: u8, highlight: bool, region: ?[4]i64, window_id: ?[]const u8, monitor: ?u32, virtual_desktop: bool, timeout_secs: u32, deadline_ns: u64) ScreenshotAttempt {
     const highlight_param: []const u8 = if (cursor_mode == 1 and highlight) ",\"cursor_highlight\":1" else "";
     const params = if (window_id) |wid| blk: {
         const escaped = helper.jsonEscape(allocator, wid) catch return .unavailable;
@@ -4859,6 +4876,8 @@ fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonVal
         std.fmt.allocPrint(allocator, "\"monitor\":{d},\"quality\":{d},\"cursor\":{d}{s}", .{ mid, quality, cursor_mode, highlight_param }) catch return .unavailable
     else if (region) |r|
         std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"w\":{d},\"h\":{d},\"quality\":{d},\"cursor\":{d}{s}", .{ r[0], r[1], r[2], r[3], quality, cursor_mode, highlight_param }) catch return .unavailable
+    else if (virtual_desktop)
+        std.fmt.allocPrint(allocator, "\"virtual_desktop\":1,\"quality\":{d},\"cursor\":{d}{s}", .{ quality, cursor_mode, highlight_param }) catch return .unavailable
     else
         std.fmt.allocPrint(allocator, "\"quality\":{d},\"cursor\":{d}{s}", .{ quality, cursor_mode, highlight_param }) catch return .unavailable;
     defer allocator.free(params);
@@ -4876,15 +4895,36 @@ fn fetchAgentScreenshotAttempt(allocator: std.mem.Allocator, arguments: ?JsonVal
     return .{ .data = data };
 }
 
+fn fetchAgentScreenshotFullAttempt(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, cursor_mode: u8, highlight: bool, timeout_secs: u32, deadline_ns: u64) ScreenshotAttempt {
+    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, cursor_mode, highlight, null, null, null, true, timeout_secs, deadline_ns)) {
+        .unsupported => |err| {
+            if (err == error.AgentNativeUnsupported or err == error.AgentFeatureUnsupported) {
+                const retry_timeout: u32 = if (deadline_ns != 0) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else timeout_secs;
+                return fetchAgentScreenshotAttempt(allocator, arguments, quality, cursor_mode, highlight, null, null, null, false, retry_timeout, deadline_ns);
+            }
+            return .{ .unsupported = err };
+        },
+        else => |outcome| return outcome,
+    }
+}
+
 fn fetchAgentScreenshotRegionOutcome(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, region: ?[4]i64, highlight: bool, deadline: ?u64) AgentScreenshotOutcome {
     const deadline_ns = deadline orelse 0;
     const compose_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
-    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, region, null, null, compose_timeout, deadline_ns)) {
+    const first = if (region == null)
+        fetchAgentScreenshotFullAttempt(allocator, arguments, quality, 1, highlight, compose_timeout, deadline_ns)
+    else
+        fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, region, null, null, false, compose_timeout, deadline_ns);
+    switch (first) {
         .data => |shot| return .{ .data = shot },
         .unsupported => |err| return .{ .unsupported = err },
         .cursor_rejected => {
             const raw_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
-            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, region, null, null, raw_timeout, deadline_ns)) {
+            const raw_first = if (region == null)
+                fetchAgentScreenshotFullAttempt(allocator, arguments, quality, 0, false, raw_timeout, deadline_ns)
+            else
+                fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, region, null, null, false, raw_timeout, deadline_ns);
+            switch (raw_first) {
                 .data => |shot| return .{ .data = shot },
                 .unsupported => |err| return .{ .unsupported = err },
                 .cursor_rejected, .unavailable => return .unavailable,
@@ -4897,12 +4937,12 @@ fn fetchAgentScreenshotRegionOutcome(allocator: std.mem.Allocator, arguments: ?J
 fn fetchAgentWindowScreenshotOutcome(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, window_id: []const u8, highlight: bool, deadline: ?u64) AgentScreenshotOutcome {
     const deadline_ns = deadline orelse 0;
     const compose_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
-    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, null, window_id, null, compose_timeout, deadline_ns)) {
+    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, null, window_id, null, false, compose_timeout, deadline_ns)) {
         .data => |shot| return .{ .data = shot },
         .unsupported => |err| return .{ .unsupported = err },
         .cursor_rejected => {
             const raw_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
-            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, null, window_id, null, raw_timeout, deadline_ns)) {
+            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, null, window_id, null, false, raw_timeout, deadline_ns)) {
                 .data => |shot| return .{ .data = shot },
                 .unsupported => |err| return .{ .unsupported = err },
                 .cursor_rejected, .unavailable => return .unavailable,
@@ -4915,12 +4955,12 @@ fn fetchAgentWindowScreenshotOutcome(allocator: std.mem.Allocator, arguments: ?J
 fn fetchAgentScreenshotMonitorOutcome(allocator: std.mem.Allocator, arguments: ?JsonValue, quality: u8, monitor_index: u32, highlight: bool, deadline: ?u64) AgentScreenshotOutcome {
     const deadline_ns = deadline orelse 0;
     const compose_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
-    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, null, null, monitor_index, compose_timeout, deadline_ns)) {
+    switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 1, highlight, null, null, monitor_index, false, compose_timeout, deadline_ns)) {
         .data => |shot| return .{ .data = shot },
         .unsupported => |err| return .{ .unsupported = err },
         .cursor_rejected => {
             const raw_timeout: u32 = if (deadline != null) (helperTimeoutForDeadline(deadline_ns) orelse return .unavailable) else 0;
-            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, null, null, monitor_index, raw_timeout, deadline_ns)) {
+            switch (fetchAgentScreenshotAttempt(allocator, arguments, quality, 0, false, null, null, monitor_index, false, raw_timeout, deadline_ns)) {
                 .data => |shot| return .{ .data = shot },
                 .unsupported => |err| return .{ .unsupported = err },
                 .cursor_rejected, .unavailable => return .unavailable,
@@ -4948,6 +4988,7 @@ const CapturedFrame = struct {
     raw: helper.RawFrame,
     backend: FrameBackend,
     all_black: bool = false,
+    virtual_desktop: bool = false,
 };
 
 const FrameCaptureOutcome = union(enum) {
@@ -4962,6 +5003,7 @@ const FrameCaptureOutcome = union(enum) {
 
 const AgentRawPrep = struct {
     password: ?[]u8,
+    supports_virtual_desktop: bool = false,
 
     fn deinit(self: *AgentRawPrep, allocator: std.mem.Allocator) void {
         if (self.password) |pw| allocator.free(pw);
@@ -4998,7 +5040,8 @@ fn prepareAgentRawFrame(
         return error.AgentFeatureUnsupported;
     if (require_stream and caps.supportsFeature("stream") != true)
         return error.AgentFeatureUnsupported;
-    return .{ .password = password };
+    const supports_virtual_desktop = caps.protocol >= 2 and caps.supportsNative("virtual_desktop") == true;
+    return .{ .password = password, .supports_virtual_desktop = supports_virtual_desktop };
 }
 
 const AgentStreamStart = union(enum) {
@@ -5025,6 +5068,10 @@ fn startAgentCaptureStream(
         return .{ .unavailable = err };
     };
     defer prep.deinit(allocator);
+    // stream_start has no virtual_desktop selector, so streamed frames would
+    // only cover the primary output; use per-tick stitched raw captures.
+    if (prep.supports_virtual_desktop)
+        return .{ .unsupported = error.AgentFeatureUnsupported };
     const h_pool = helper_connections orelse return .{ .unavailable = error.ConnectionFailed };
     const conn = h_pool.getOrCreate(ep, if (prep.password) |pw| pw else null) catch |err| {
         return .{ .unavailable = err };
@@ -5065,19 +5112,22 @@ fn fetchAgentRawFrame(
         return .{ .unavailable = err };
     };
     defer prep.deinit(allocator);
+    var effective_req = req;
+    if (effective_req.virtual_desktop and !prep.supports_virtual_desktop)
+        effective_req.virtual_desktop = false;
     const h_pool = helper_connections orelse return .{ .unavailable = error.ConnectionFailed };
     const conn = h_pool.getOrCreate(ep, if (prep.password) |pw| pw else null) catch |err| {
         return .{ .unavailable = err };
     };
     trackHelperConn(conn) catch return .{ .unavailable = error.OutOfMemory };
     const owner: ?*anyopaque = if (tls_cancel) |c| @ptrCast(c) else null;
-    const reply = conn.captureRawFrame(allocator, req, helperAbortCheck, owner, deadline_ns) catch |err| {
+    const reply = conn.captureRawFrame(allocator, effective_req, helperAbortCheck, owner, deadline_ns) catch |err| {
         if (err == error.CallCancelled) return .{ .unsupported = error.CallCancelled };
         if (err == error.AgentFeatureUnsupported) return .{ .unsupported = err };
         return .{ .unavailable = err };
     };
     return switch (reply) {
-        .frame => |frame| .{ .frame = .{ .raw = frame, .backend = .agent_binary } },
+        .frame => |frame| .{ .frame = .{ .raw = frame, .backend = .agent_binary, .virtual_desktop = effective_req.virtual_desktop } },
         .rejected => |msg| .{ .rejected = msg },
     };
 }
@@ -5137,6 +5187,7 @@ fn captureFrame(
     const agent_outcome = fetchAgentRawFrame(allocator, arguments, .{
         .cursor = cursor_mode,
         .cursor_highlight = cursor_mode == 1 and highlight,
+        .virtual_desktop = true,
     }, deadline_ns);
     switch (agent_outcome) {
         .frame => |captured| return .{ .frame = captured },
@@ -5396,9 +5447,8 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     if (getEndpoint(arguments)) |ep| {
         if (ep.helper_port != 0) {
             if (helperTimeoutForDeadline(deadline)) |click_timeout| {
-                const click_params = std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"button\":\"{s}\",\"double\":{s}", .{ x, y, button_str, if (double_click) @as([]const u8, "1") else @as([]const u8, "0") }) catch return error.OutOfMemory;
-                defer allocator.free(click_params);
-                switch (tryHelperInputWithDeadline(allocator, arguments, "mouse_click", click_params, click_timeout, deadline)) {
+                const pointer: PointerCommand = .{ .mouse_click = .{ .x = x, .y = y, .button = button_str, .double = double_click } };
+                switch (tryHelperPointerInputWithDeadline(allocator, arguments, pointer, click_timeout, deadline)) {
                     .confirmed => agent_click = true,
                     .rejected => |r| rejection = r,
                     .pre_send_failure => {},
@@ -5502,15 +5552,14 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     // marker when a helper is configured; RFB-only endpoints have no marker
     // command and must not report a failed marker request for a completed
     // click.
-    const marker_params = try std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d}", .{ x, y });
-    defer allocator.free(marker_params);
     var marker_attempted = false;
     var marker_posted = false;
     if (getEndpoint(arguments)) |ep| {
         if (ep.helper_port != 0) {
             if (helperTimeoutForDeadline(deadline)) |marker_timeout| {
                 marker_attempted = true;
-                switch (tryHelperInputWithDeadline(allocator, arguments, "click_marker", marker_params, marker_timeout, deadline)) {
+                const marker_pointer: PointerCommand = .{ .click_marker = .{ .x = x, .y = y } };
+                switch (tryHelperPointerInputWithDeadline(allocator, arguments, marker_pointer, marker_timeout, deadline)) {
                     .confirmed => marker_posted = true,
                     .rejected => |r| allocator.free(r),
                     else => {},
@@ -5539,6 +5588,7 @@ fn toolClick(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
         const raw_outcome = fetchAgentRawFrame(allocator, arguments, .{
             .cursor = 1,
             .cursor_highlight = true,
+            .virtual_desktop = true,
         }, deadline);
         switch (raw_outcome) {
             .frame => |captured| {
@@ -5993,9 +6043,8 @@ fn toolMoveMouse(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue
     var unknown_err: ?anyerror = null;
     var agent_moved = false;
     {
-        const params = std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d}", .{ x, y }) catch return error.OutOfMemory;
-        defer allocator.free(params);
-        switch (tryHelperInput(allocator, arguments, "mouse_move", params)) {
+        const pointer: PointerCommand = .{ .mouse_move = .{ .x = x, .y = y } };
+        switch (tryHelperPointerInputWithDeadline(allocator, arguments, pointer, 0, 0)) {
             .confirmed => agent_moved = true,
             .rejected => |r| rejection = r,
             .pre_send_failure => {},
@@ -6060,9 +6109,8 @@ fn toolDrag(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
     var unknown_err: ?anyerror = null;
     var agent_dragged = false;
     {
-        const params = std.fmt.allocPrint(allocator, "\"x1\":{d},\"y1\":{d},\"x2\":{d},\"y2\":{d}", .{ x1, y1, x2, y2 }) catch return error.OutOfMemory;
-        defer allocator.free(params);
-        switch (tryHelperInput(allocator, arguments, "mouse_drag", params)) {
+        const pointer: PointerCommand = .{ .mouse_drag = .{ .x1 = x1, .y1 = y1, .x2 = x2, .y2 = y2 } };
+        switch (tryHelperPointerInputWithDeadline(allocator, arguments, pointer, 0, 0)) {
             .confirmed => agent_dragged = true,
             .rejected => |r| rejection = r,
             .pre_send_failure => {},
@@ -6280,9 +6328,8 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
             break;
         }
         const timeout_secs = timeout_opt.?;
-        const params = try std.fmt.allocPrint(allocator, "\"x\":{d},\"y\":{d},\"amount\":{d}", .{ x, y, chunk });
-        defer allocator.free(params);
-        switch (tryHelperInputWithDeadline(allocator, arguments, "mouse_scroll", params, timeout_secs, deadline)) {
+        const pointer: PointerCommand = .{ .mouse_scroll = .{ .x = x, .y = y, .amount = chunk } };
+        switch (tryHelperPointerInputWithDeadline(allocator, arguments, pointer, timeout_secs, deadline)) {
             .confirmed => {
                 agent_used = true;
                 remaining -= chunk;
@@ -6315,6 +6362,22 @@ fn toolScroll(allocator: std.mem.Allocator, arguments: ?JsonValue) !JsonValue {
             .unknown => |e| {
                 const remaining_abs: usize = @intCast(if (remaining < 0) -remaining else remaining);
                 const sent = if (agent_used) notches - remaining_abs else 0;
+                if (e == error.AgentVirtualDesktopLayoutUnavailable) {
+                    const msg = if (agent_used)
+                        try std.fmt.allocPrint(
+                            allocator,
+                            "ERROR: WinMCP agent confirmed {d} of {d} notches; the next chunk was not sent because the agent's screen_info did not return valid virtual_desktop bounds; {d} notches remain unsent. Not replaying over RFB. Verify the result before retrying.",
+                            .{ sent, notches, remaining_abs },
+                        )
+                    else
+                        try std.fmt.allocPrint(
+                            allocator,
+                            "ERROR: scroll was not sent because the WinMCP agent's screen_info did not return valid virtual_desktop bounds; {d} notches unsent. No action was taken.",
+                            .{notches},
+                        );
+                    defer allocator.free(msg);
+                    return errorTextContent(allocator, msg);
+                }
                 if (e == error.CallCancelled) {
                     const msg = if (agent_used)
                         try std.fmt.allocPrint(
@@ -6656,7 +6719,71 @@ fn callHelperWithTimeout(allocator: std.mem.Allocator, arguments: ?JsonValue, co
     return callHelperWithDeadline(allocator, arguments, command, extra_params, timeout_secs, 0);
 }
 
+const PointerCommand = union(enum) {
+    mouse_click: struct { x: u16, y: u16, button: []const u8, double: bool },
+    mouse_move: struct { x: u16, y: u16 },
+    mouse_drag: struct { x1: u16, y1: u16, x2: u16, y2: u16 },
+    mouse_scroll: struct { x: u16, y: u16, amount: i64 },
+    click_marker: struct { x: u16, y: u16 },
+};
+
+fn pointerCommandName(pointer: PointerCommand) []const u8 {
+    return switch (pointer) {
+        .mouse_click => "mouse_click",
+        .mouse_move => "mouse_move",
+        .mouse_drag => "mouse_drag",
+        .mouse_scroll => "mouse_scroll",
+        .click_marker => "click_marker",
+    };
+}
+
+fn formatPointerCommandParams(allocator: std.mem.Allocator, pointer: PointerCommand, origin: AgentPointerOrigin) ![]u8 {
+    return switch (pointer) {
+        .mouse_click => |p| std.fmt.allocPrint(
+            allocator,
+            "\"x\":{d},\"y\":{d},\"button\":\"{s}\",\"double\":{s}",
+            .{ @as(i64, p.x) + origin.x, @as(i64, p.y) + origin.y, p.button, if (p.double) @as([]const u8, "1") else @as([]const u8, "0") },
+        ),
+        .mouse_move => |p| std.fmt.allocPrint(
+            allocator,
+            "\"x\":{d},\"y\":{d}",
+            .{ @as(i64, p.x) + origin.x, @as(i64, p.y) + origin.y },
+        ),
+        .mouse_drag => |p| std.fmt.allocPrint(
+            allocator,
+            "\"x1\":{d},\"y1\":{d},\"x2\":{d},\"y2\":{d}",
+            .{ @as(i64, p.x1) + origin.x, @as(i64, p.y1) + origin.y, @as(i64, p.x2) + origin.x, @as(i64, p.y2) + origin.y },
+        ),
+        .mouse_scroll => |p| std.fmt.allocPrint(
+            allocator,
+            "\"x\":{d},\"y\":{d},\"amount\":{d}",
+            .{ @as(i64, p.x) + origin.x, @as(i64, p.y) + origin.y, p.amount },
+        ),
+        .click_marker => |p| std.fmt.allocPrint(
+            allocator,
+            "\"x\":{d},\"y\":{d}",
+            .{ @as(i64, p.x) + origin.x, @as(i64, p.y) + origin.y },
+        ),
+    };
+}
+
 fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, command: []const u8, extra_params: ?[]const u8, timeout_secs: u32, deadline_ns: u64) ![]u8 {
+    return dispatchHelperWithDeadline(allocator, arguments, command, extra_params, null, timeout_secs, deadline_ns);
+}
+
+fn callHelperPointerWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, pointer: PointerCommand, timeout_secs: u32, deadline_ns: u64) ![]u8 {
+    return dispatchHelperWithDeadline(allocator, arguments, pointerCommandName(pointer), null, pointer, timeout_secs, deadline_ns);
+}
+
+fn dispatchHelperWithDeadline(
+    allocator: std.mem.Allocator,
+    arguments: ?JsonValue,
+    command: []const u8,
+    extra_params: ?[]const u8,
+    pointer: ?PointerCommand,
+    timeout_secs: u32,
+    deadline_ns: u64,
+) ![]u8 {
     const ep = try getEndpoint(arguments);
     if (ep.helper_port == 0) {
         return error.FramebufferNotReady; // will be caught and shown as error
@@ -6691,6 +6818,9 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
             if (deadline_ns != 0 and helperTimeoutForDeadline(deadline_ns) == null) return error.CallCancelled;
             var effective_params = extra_params;
             const wants_monitor = extra_params != null and std.mem.indexOf(u8, extra_params.?, "\"monitor\":") != null;
+            const wants_window = extra_params != null and std.mem.indexOf(u8, extra_params.?, "\"window_id\":") != null;
+            const wants_virtual_desktop = extra_params != null and std.mem.indexOf(u8, extra_params.?, "\"virtual_desktop\":1") != null;
+            if (wants_virtual_desktop and (wants_monitor or wants_window)) return error.AgentFeatureUnsupported;
 
             const decision = helperCapabilitiesForCall(ep, pw_slice, timeout_secs, deadline_ns) catch |err| {
                 if (err == error.CapabilityProbeSoftTimeout) {
@@ -6707,6 +6837,11 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
                     if (wants_monitor) {
                         if (caps.protocol < 2) return error.AgentFeatureUnsupported;
                         if (caps.supportsNative("multi_monitor") != true)
+                            return error.AgentNativeUnsupported;
+                    }
+                    if (wants_virtual_desktop) {
+                        if (caps.protocol < 2) return error.AgentFeatureUnsupported;
+                        if (caps.supportsNative("virtual_desktop") != true)
                             return error.AgentNativeUnsupported;
                     }
                     if (caps.supportsCommand(command)) |supported| {
@@ -6744,11 +6879,53 @@ fn callHelperWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, c
                             if (!supported) return error.AgentFeatureUnsupported;
                         }
                     }
-                } else if (wants_monitor) {
+                } else if (wants_monitor or wants_virtual_desktop) {
                     return error.AgentFeatureUnsupported;
                 }
             }
-            if (wants_monitor and decision.entry == null) return error.AgentFeatureUnsupported;
+            if ((wants_monitor or wants_virtual_desktop) and decision.entry == null) return error.AgentFeatureUnsupported;
+
+            var pointer_params_owned: ?[]u8 = null;
+            defer if (pointer_params_owned) |params| allocator.free(params);
+            if (pointer) |ptr| {
+                var origin = AgentPointerOrigin{};
+                if (decision.entry) |caps_entry| {
+                    if (caps_entry.available()) |caps| {
+                        if (caps.protocol >= 2 and caps.supportsNative("virtual_desktop") == true) {
+                            if (caps.supportsCommand("screen_info") == false) return error.AgentCommandUnsupported;
+                            const si_reply = helperRequestWithDeadline(
+                                allocator,
+                                ep,
+                                pw_slice,
+                                "screen_info",
+                                null,
+                                timeout_secs,
+                                deadline_ns,
+                                null,
+                                expected_generation,
+                            ) catch |err| {
+                                if (err == error.StaleHelperGeneration) {
+                                    if (tls_capability_memo) |memo| {
+                                        if (memo.attempted and std.mem.eql(u8, memo.endpoint_id, ep.id)) {
+                                            memo.stale = true;
+                                            return error.CapabilitySnapshotStale;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if (err == error.CallCancelled or helperPreSendFailure(err)) return err;
+                                return error.AgentVirtualDesktopLayoutUnavailable;
+                            };
+                            defer allocator.free(si_reply);
+                            const geom = parseAgentScreenGeometry(allocator, si_reply) orelse return error.AgentVirtualDesktopLayoutUnavailable;
+                            const vd = geom.virtual_desktop orelse return error.AgentVirtualDesktopLayoutUnavailable;
+                            origin = .{ .x = vd.x, .y = vd.y };
+                        }
+                    }
+                }
+                pointer_params_owned = try formatPointerCommandParams(allocator, ptr, origin);
+                effective_params = pointer_params_owned.?;
+            }
 
             // The capability probe shares the call's absolute budget; recheck
             // before the command can be written.
@@ -7160,6 +7337,17 @@ fn tryHelperInputWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValu
     const resp = callHelperWithDeadline(allocator, arguments, command, params, timeout_secs, deadline_ns) catch |err| {
         return if (helperPreSendFailure(err)) .pre_send_failure else .{ .unknown = err };
     };
+    return classifyHelperInputReply(allocator, resp, command);
+}
+
+fn tryHelperPointerInputWithDeadline(allocator: std.mem.Allocator, arguments: ?JsonValue, pointer: PointerCommand, timeout_secs: u32, deadline_ns: u64) HelperInputOutcome {
+    const resp = callHelperPointerWithDeadline(allocator, arguments, pointer, timeout_secs, deadline_ns) catch |err| {
+        return if (helperPreSendFailure(err)) .pre_send_failure else .{ .unknown = err };
+    };
+    return classifyHelperInputReply(allocator, resp, pointerCommandName(pointer));
+}
+
+fn classifyHelperInputReply(allocator: std.mem.Allocator, resp: []u8, command: []const u8) HelperInputOutcome {
     switch (helperClassifyReply(allocator, resp, command)) {
         .ok => {
             allocator.free(resp);
@@ -7283,6 +7471,10 @@ fn helperErr(allocator: std.mem.Allocator, err: anyerror) !JsonValue {
         error.AgentCapabilitiesStale => errorTextContent(
             allocator,
             "ERROR: the WinMCP helper connection changed repeatedly during capability negotiation, so the requested command was not sent. Retry.",
+        ),
+        error.AgentVirtualDesktopLayoutUnavailable => errorTextContent(
+            allocator,
+            "ERROR: the WinMCP agent advertises virtual_desktop but screen_info did not return valid virtual_desktop bounds before pointer input was sent. No input was sent.",
         ),
         else => helperNotAvailable(allocator),
     };
@@ -8768,29 +8960,44 @@ fn getFloat(obj: std.json.ObjectMap, key: []const u8) ?f64 {
 
 const ScreenDims = struct { w: u16, h: u16 };
 
-fn agentScreenDims(
-    allocator: std.mem.Allocator,
-    arguments: ?JsonValue,
-    deadline_ns: u64,
-) !ScreenDims {
-    const timeout_secs: u32 = if (deadline_ns != 0)
-        (helperTimeoutForDeadline(deadline_ns) orelse return error.CallCancelled)
-    else
-        0;
-    const resp = try callHelperWithDeadline(allocator, arguments, "screen_info", null, timeout_secs, deadline_ns);
-    defer allocator.free(resp);
-    const parsed = std.json.parseFromSlice(JsonValue, allocator, resp, .{ .ignore_unknown_fields = true }) catch
-        return error.InvalidHelperReply;
+const AgentVirtualDesktopBounds = struct {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+};
+
+const AgentScreenGeometry = struct {
+    primary_w: i64,
+    primary_h: i64,
+    virtual_desktop: ?AgentVirtualDesktopBounds,
+};
+
+fn parseAgentVirtualDesktopBounds(data: std.json.ObjectMap) ?AgentVirtualDesktopBounds {
+    const vd_val = data.get("virtual_desktop") orelse return null;
+    if (vd_val != .object) return null;
+    const vd = vd_val.object;
+    const x = jsonIntField(vd, "x") orelse return null;
+    const y = jsonIntField(vd, "y") orelse return null;
+    const w = jsonIntField(vd, "w") orelse return null;
+    const h = jsonIntField(vd, "h") orelse return null;
+    if (w <= 0 or h <= 0 or w > 65535 or h > 65535) return null;
+    if (x < -1_000_000 or x > 1_000_000 or y < -1_000_000 or y > 1_000_000) return null;
+    return .{ .x = x, .y = y, .w = w, .h = h };
+}
+
+fn parseAgentScreenGeometry(allocator: std.mem.Allocator, response: []const u8) ?AgentScreenGeometry {
+    const parsed = std.json.parseFromSlice(JsonValue, allocator, response, .{ .ignore_unknown_fields = true }) catch return null;
     defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidHelperReply;
+    if (parsed.value != .object) return null;
     const root = parsed.value.object;
-    if (root.get("status")) |st| {
-        if (st != .string or !std.mem.eql(u8, st.string, "ok")) return error.ResourceUnavailable;
-    } else return error.InvalidHelperReply;
-    const data_val = root.get("data") orelse return error.InvalidHelperReply;
-    if (data_val != .object) return error.InvalidHelperReply;
-    const monitors_val = data_val.object.get("monitors") orelse return error.InvalidHelperReply;
-    if (monitors_val != .array or monitors_val.array.items.len == 0) return error.InvalidHelperReply;
+    const status_val = root.get("status") orelse return null;
+    if (status_val != .string or !std.mem.eql(u8, status_val.string, "ok")) return null;
+    const data_val = root.get("data") orelse return null;
+    if (data_val != .object) return null;
+    const data = data_val.object;
+    const monitors_val = data.get("monitors") orelse return null;
+    if (monitors_val != .array or monitors_val.array.items.len == 0) return null;
     var chosen = monitors_val.array.items[0];
     for (monitors_val.array.items) |item| {
         if (item != .object) continue;
@@ -8801,20 +9008,48 @@ fn agentScreenDims(
             }
         }
     }
-    if (chosen != .object) return error.InvalidHelperReply;
-    const wv = chosen.object.get("w") orelse return error.InvalidHelperReply;
-    const hv = chosen.object.get("h") orelse return error.InvalidHelperReply;
-    if (wv != .integer or hv != .integer or wv.integer <= 0 or hv.integer <= 0 or
-        wv.integer > 65535 or hv.integer > 65535)
-        return error.InvalidHelperReply;
-    return .{ .w = @intCast(wv.integer), .h = @intCast(hv.integer) };
+    if (chosen != .object) return null;
+    const w = jsonIntField(chosen.object, "w") orelse return null;
+    const h = jsonIntField(chosen.object, "h") orelse return null;
+    if (w <= 0 or h <= 0 or w > 65535 or h > 65535) return null;
+    return .{
+        .primary_w = w,
+        .primary_h = h,
+        .virtual_desktop = parseAgentVirtualDesktopBounds(data),
+    };
+}
+
+const AgentPointerOrigin = struct {
+    x: i64 = 0,
+    y: i64 = 0,
+};
+
+fn agentScreenDims(
+    allocator: std.mem.Allocator,
+    arguments: ?JsonValue,
+    deadline_ns: u64,
+    prefer_virtual_desktop: bool,
+) !ScreenDims {
+    const timeout_secs: u32 = if (deadline_ns != 0)
+        (helperTimeoutForDeadline(deadline_ns) orelse return error.CallCancelled)
+    else
+        0;
+    const resp = try callHelperWithDeadline(allocator, arguments, "screen_info", null, timeout_secs, deadline_ns);
+    defer allocator.free(resp);
+    const geom = parseAgentScreenGeometry(allocator, resp) orelse return error.InvalidHelperReply;
+    if (prefer_virtual_desktop) {
+        const vd = geom.virtual_desktop orelse return error.InvalidHelperReply;
+        return .{ .w = @intCast(vd.w), .h = @intCast(vd.h) };
+    }
+    return .{ .w = @intCast(geom.primary_w), .h = @intCast(geom.primary_h) };
 }
 
 /// Current framebuffer dimensions for the endpoint in these arguments.
 /// Follow the same backend selection as captureFrame: when the agent
-/// advertises binary_channel + native raw_frame, use its primary monitor from
-/// screen_info; otherwise use RFB handshake dimensions when VNC is enabled,
-/// falling back to agent screen_info for agent-only endpoints.
+/// advertises binary_channel + native raw_frame, use screen_info virtual-desktop
+/// union bounds when native virtual_desktop is advertised, otherwise its primary
+/// monitor; fall back to RFB handshake dimensions when VNC is enabled, then
+/// agent screen_info for agent-only endpoints.
 fn currentDims(
     allocator: std.mem.Allocator,
     arguments: ?JsonValue,
@@ -8824,8 +9059,8 @@ fn currentDims(
     if (ep.winmcpEnabled()) {
         if (prepareAgentRawFrame(allocator, ep, deadline_ns, false)) |prep_value| {
             var prep = prep_value;
-            prep.deinit(allocator);
-            if (agentScreenDims(allocator, arguments, deadline_ns)) |dims| {
+            defer prep.deinit(allocator);
+            if (agentScreenDims(allocator, arguments, deadline_ns, prep.supports_virtual_desktop)) |dims| {
                 return dims;
             } else |err| {
                 if (!ep.vncEnabled()) return err;
@@ -8845,7 +9080,7 @@ fn currentDims(
         }
     }
     if (!ep.winmcpEnabled()) return error.AgentFeatureUnsupported;
-    return agentScreenDims(allocator, arguments, deadline_ns);
+    return agentScreenDims(allocator, arguments, deadline_ns, false);
 }
 
 const ResolvedCoords = struct { x: u16, y: u16, note: []const u8 };
@@ -10348,6 +10583,9 @@ const RawBackendAgent = struct {
     req_mutex: std.Thread.Mutex = .{},
     requests: [max_recorded][max_recorded_len]u8 = undefined,
     request_lens: [max_recorded]usize = [_]usize{0} ** max_recorded,
+    json_requests: [max_recorded][max_recorded_len]u8 = undefined,
+    json_request_lens: [max_recorded]usize = [_]usize{0} ** max_recorded,
+    json_request_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     fn start(self: *RawBackendAgent) !void {
         self.thread = try std.Thread.spawn(.{}, run, .{self});
@@ -10386,6 +10624,28 @@ const RawBackendAgent = struct {
         return null;
     }
 
+    fn recordJsonRequest(self: *RawBackendAgent, line: []const u8) void {
+        const idx: usize = @intCast(self.json_request_count.fetchAdd(1, .acq_rel));
+        self.req_mutex.lock();
+        defer self.req_mutex.unlock();
+        if (idx < max_recorded) {
+            const n = @min(line.len, max_recorded_len);
+            @memcpy(self.json_requests[idx][0..n], line[0..n]);
+            self.json_request_lens[idx] = n;
+        }
+    }
+
+    fn findJsonRequest(self: *RawBackendAgent, needle: []const u8) ?[]const u8 {
+        self.req_mutex.lock();
+        defer self.req_mutex.unlock();
+        var i: usize = 0;
+        while (i < self.json_request_count.load(.acquire) and i < max_recorded) : (i += 1) {
+            const req = self.json_requests[i][0..self.json_request_lens[i]];
+            if (std.mem.indexOf(u8, req, needle) != null) return req;
+        }
+        return null;
+    }
+
     fn run(self: *RawBackendAgent) void {
         var threads: [max_conns]?std.Thread = .{null} ** max_conns;
         var spawned: usize = 0;
@@ -10416,6 +10676,7 @@ const RawBackendAgent = struct {
     }
 
     fn handleJsonLine(self: *RawBackendAgent, stream: std.net.Stream, line: []const u8) !void {
+        self.recordJsonRequest(line);
         const rid = testRequestId(line);
         var resp: []const u8 = "{\"status\":\"ok\"}\n";
         if (std.mem.indexOf(u8, line, "\"command\":\"capabilities\"") != null) {
@@ -10937,6 +11198,7 @@ const TestAgent = struct {
     mouse_click_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     click_marker_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     screenshot_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    screen_info_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     scroll_amounts: [12]i32 = [_]i32{0} ** 12,
     scroll_amount_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     screenshot_cursor_modes: [16]i32 = [_]i32{-1} ** 16,
@@ -11113,6 +11375,7 @@ const TestAgent = struct {
                         resp = self.screenshot_resp orelse "{\"status\":\"error\",\"message\":\"no screenshot\"}\n";
                     }
                 } else if (hasCommand(req, "screen_info")) {
+                    _ = self.screen_info_calls.fetchAdd(1, .monotonic);
                     resp = self.screen_info_resp orelse "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true}],\"dpi\":96}}\n";
                 } else if (hasCommand(req, "capabilities")) {
                     _ = self.capabilities_calls.fetchAdd(1, .monotonic);
@@ -19421,6 +19684,480 @@ test "click confirmation prefers agent raw frames" {
     try std.testing.expect(std.mem.indexOf(u8, raw_req, "\"command\":\"capture_raw\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, raw_req, "\"x\":0,\"y\":0,\"w\":0,\"h\":0") != null);
     try std.testing.expect(std.mem.indexOf(u8, raw_req, "\"cursor\":1,\"cursor_highlight\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw_req, "\"virtual_desktop\"") == null);
+}
+
+test "screenshot and resource use agent virtual_desktop capture" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"screen_info\",\"screenshot\"",
+        .native = "\"screenshot\",\"cursor_compose\",\"cursor_highlight\",\"virtual_desktop\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\"]",
+        .monitors = "[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true},{\"x\":-1920,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":false}]",
+    });
+    defer allocator.free(caps);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = caps,
+        .screenshot_resp = "{\"status\":\"ok\",\"data\":{\"width\":3840,\"height\":1080,\"virtual_desktop\":true,\"origin_x\":-1920,\"origin_y\":0,\"cursor_mode\":\"raw\",\"cursor_result\":\"raw\",\"jpeg_bytes\":4,\"content\":\"AAAA\"}}\n",
+        .screen_info_resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":true},{\"x\":-1920,\"y\":0,\"w\":1920,\"h\":1080,\"primary\":false}],\"dpi\":96,\"virtual_desktop\":{\"x\":-1920,\"y\":0,\"w\":3840,\"h\":1080}}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const shot = try toolScreenshot(arena.allocator(), null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(shot), "Resolution: 3840x1080 pixels (WinMCP agent DXGI virtual desktop capture, origin (-1920,0))") != null);
+    const shot_req = agent.findRequest("\"command\":\"screenshot\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, shot_req, "\"virtual_desktop\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shot_req, "\"cursor\":1") != null);
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+
+    const res = try readResource(arena.allocator(), "desktop://agent/screenshot");
+    const img = switch (res) {
+        .image => |v| v,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("AAAA", img.base64);
+    try std.testing.expect(std.mem.indexOf(u8, img.meta_text, "WinMCP agent DXGI virtual desktop capture, origin (-1920,0)") != null);
+    try std.testing.expectEqual(@as(u32, 2), agent.screenshot_calls.load(.acquire));
+}
+
+test "screenshot omits virtual_desktop when agent lacks capability" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"screen_info\",\"screenshot\"",
+        .native = "\"screenshot\",\"cursor_compose\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\"]",
+    });
+    defer allocator.free(caps);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = caps,
+        .screenshot_resp = "{\"status\":\"ok\",\"data\":{\"width\":64,\"height\":48,\"cursor_mode\":\"raw\",\"cursor_result\":\"raw\",\"jpeg_bytes\":4,\"content\":\"AAAA\"}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const shot = try toolScreenshot(arena.allocator(), null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(shot), "WinMCP agent DXGI capture") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(shot), "virtual desktop") == null);
+    const shot_req = agent.findRequest("\"command\":\"screenshot\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, shot_req, "\"virtual_desktop\"") == null);
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+    try std.testing.expectError(error.AgentNativeUnsupported, callHelperWithDeadline(arena.allocator(), null, "screenshot", "\"virtual_desktop\":1", 0, 0));
+    try std.testing.expect(agent.findRequest("\"virtual_desktop\":1") == null);
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+}
+
+test "protocol 1 agent screenshot keeps plain request without virtual_desktop" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = "{\"status\":\"ok\",\"data\":{\"version\":\"0.9.0\",\"protocol\":1}}\n",
+        .screenshot_resp = "{\"status\":\"ok\",\"data\":{\"width\":64,\"height\":48,\"cursor_mode\":\"raw\",\"cursor_result\":\"raw\",\"jpeg_bytes\":4,\"content\":\"AAAA\"}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const shot = try toolScreenshot(arena.allocator(), null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(shot), "WinMCP agent DXGI capture") != null);
+    const shot_req = agent.findRequest("\"command\":\"screenshot\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, shot_req, "\"virtual_desktop\"") == null);
+    try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
+}
+
+test "agent screen geometry validates virtual desktop bounds" {
+    const allocator = std.testing.allocator;
+    const valid = parseAgentScreenGeometry(allocator, "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":64,\"h\":48,\"primary\":true}],\"dpi\":96,\"virtual_desktop\":{\"x\":-10,\"y\":-20,\"w\":96,\"h\":48}}}") orelse return error.TestUnexpectedResult;
+    const bounds = valid.virtual_desktop orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i64, -10), bounds.x);
+    try std.testing.expectEqual(@as(i64, -20), bounds.y);
+    try std.testing.expectEqual(@as(i64, 96), bounds.w);
+    try std.testing.expectEqual(@as(i64, 48), bounds.h);
+
+    const zero_geom = parseAgentScreenGeometry(allocator, "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":64,\"h\":48,\"primary\":true}],\"dpi\":96,\"virtual_desktop\":{\"x\":0,\"y\":0,\"w\":0,\"h\":48}}}") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(zero_geom.virtual_desktop == null);
+    const type_geom = parseAgentScreenGeometry(allocator, "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":64,\"h\":48,\"primary\":true}],\"dpi\":96,\"virtual_desktop\":\"nope\"}}") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(type_geom.virtual_desktop == null);
+    const missing_geom = parseAgentScreenGeometry(allocator, "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":64,\"h\":48,\"primary\":true}],\"dpi\":96}}") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(missing_geom.virtual_desktop == null);
+    try std.testing.expect(parseAgentScreenGeometry(allocator, "{\"status\":\"ok\",\"data\":{\"monitors\":[],\"dpi\":96,\"virtual_desktop\":{\"x\":0,\"y\":0,\"w\":96,\"h\":48}}}") == null);
+}
+
+test "agent pointer commands translate virtual desktop origin" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"screen_info\",\"mouse_click\",\"mouse_move\",\"mouse_drag\",\"mouse_scroll\",\"click_marker\"",
+        .native = "\"virtual_desktop\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"click_marker\"],\"input\":[\"mouse_click\",\"mouse_move\",\"mouse_drag\",\"mouse_scroll\"]",
+        .monitors = "[{\"x\":0,\"y\":0,\"w\":100,\"h\":100,\"primary\":true},{\"x\":-100,\"y\":0,\"w\":100,\"h\":100,\"primary\":false}]",
+    });
+    defer allocator.free(caps);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = caps,
+        .screen_info_resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":100,\"h\":100,\"primary\":true},{\"x\":-100,\"y\":0,\"w\":100,\"h\":100,\"primary\":false}],\"dpi\":96,\"virtual_desktop\":{\"x\":-100,\"y\":0,\"w\":200,\"h\":100}}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const click_res = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(click_res), "Clicked at (10, 20)") != null);
+    const click_req = agent.findRequest("\"command\":\"mouse_click\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, click_req, "\"x\":-90,\"y\":20") != null);
+    const marker_req = agent.findRequest("\"command\":\"click_marker\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, marker_req, "\"x\":-90,\"y\":20") != null);
+
+    const move_res = try toolMoveMouse(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":5,\"y\":6}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(move_res), "Mouse moved to (5,6)") != null);
+    const move_req = agent.findRequest("\"command\":\"mouse_move\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, move_req, "\"x\":-95,\"y\":6") != null);
+
+    const drag_res = try toolDrag(arena.allocator(), try testArgs(arena.allocator(), "{\"x1\":1,\"y1\":2,\"x2\":3,\"y2\":4}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(drag_res), "Drag completed (1,2) -> (3,4)") != null);
+    const drag_req = agent.findRequest("\"command\":\"mouse_drag\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, drag_req, "\"x1\":-99,\"y1\":2,\"x2\":-97,\"y2\":4") != null);
+
+    const scroll_res = try toolScroll(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20,\"amount\":1}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(scroll_res), "Scrolled") != null);
+    const scroll_req = agent.findRequest("\"command\":\"mouse_scroll\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, scroll_req, "\"x\":-90,\"y\":20,\"amount\":1") != null);
+    try std.testing.expectEqual(@as(u32, 5), agent.screen_info_calls.load(.acquire));
+}
+
+test "dual enrollment RFB fallback keeps framebuffer image coordinates" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    var fixture = try RfbPointerRecordFixture.init();
+    defer fixture.close();
+    try fixture.start();
+
+    const caps = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"screen_info\"",
+        .native = "\"virtual_desktop\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\"]",
+    });
+    defer allocator.free(caps);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = caps,
+        .screen_info_resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":100,\"h\":100,\"primary\":true},{\"x\":-100,\"y\":0,\"w\":100,\"h\":100,\"primary\":false}],\"dpi\":96,\"virtual_desktop\":{\"x\":-100,\"y\":0,\"w\":200,\"h\":100}}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try std.fmt.allocPrint(
+        allocator,
+        "{{\"endpoints\":[{{\"id\":\"dual\",\"host\":\"127.0.0.1\",\"default\":true,\"protocols\":{{\"vnc\":{{\"port\":{d}}},\"winmcp\":{{\"port\":{d}}}}}}}]}}",
+        .{ fixture.listener.listen_address.getPort(), agent.listener.listen_address.getPort() },
+    );
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const result = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(result), "Clicked at (10, 20)") != null);
+    var waited: usize = 0;
+    while (fixture.mask_count.load(.acquire) < 2 and waited < 200) : (waited += 1) {
+        std.Thread.sleep(2 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(u32, 2), fixture.mask_count.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 1), fixture.masks[0]);
+    try std.testing.expectEqual(@as(u16, 10), fixture.xs[0]);
+    try std.testing.expectEqual(@as(u16, 20), fixture.ys[0]);
+    try std.testing.expectEqual(@as(u8, 0), fixture.masks[1]);
+    try std.testing.expectEqual(@as(u16, 10), fixture.xs[1]);
+    try std.testing.expectEqual(@as(u16, 20), fixture.ys[1]);
+    try std.testing.expect(agent.findRequest("\"command\":\"mouse_click\"") == null);
+    try std.testing.expectEqual(@as(u32, 0), agent.screen_info_calls.load(.acquire));
+}
+
+test "pointer input fails closed when advertised virtual_desktop bounds are missing" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"screen_info\",\"mouse_click\"",
+        .native = "\"virtual_desktop\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\"],\"input\":[\"mouse_click\"]",
+    });
+    defer allocator.free(caps);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = TestAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities_resp = caps,
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const result = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
+    try std.testing.expect(result.object.get("isError").?.bool);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(result), "screen_info did not return valid virtual_desktop bounds") != null);
+    try std.testing.expectEqual(@as(u32, 0), agent.mouse_click_calls.load(.acquire));
+    try std.testing.expect(agent.findRequest("\"command\":\"mouse_click\"") == null);
+    try std.testing.expectEqual(@as(u32, 1), agent.screen_info_calls.load(.acquire));
+}
+
+test "agent raw captures use virtual_desktop and skip primary-only stream" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"screen_info\"",
+        .native = "\"screenshot\",\"raw_frame\",\"virtual_desktop\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\"]",
+        .features = "\"command_families\",\"binary_channel\",\"stream\"",
+    });
+    defer allocator.free(caps);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = RawBackendAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities = caps,
+        .frame_w = 80,
+        .frame_h = 48,
+        .screen_info_resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":64,\"h\":48,\"primary\":true}],\"dpi\":96,\"virtual_desktop\":{\"x\":-16,\"y\":0,\"w\":80,\"h\":48}}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const probe = try toolProbe(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":5,\"y\":5}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(probe), "Resolution: 80x48 pixels") != null);
+    try std.testing.expectEqual(@as(u32, 1), agent.binary_requests.load(.acquire));
+    try std.testing.expect(agent.findRequest("\"virtual_desktop\":1") != null);
+
+    const cal_status = try toolCalibrate(arena.allocator(), try testArgs(arena.allocator(), "{\"action\":\"status\"}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(cal_status), "current resolution: 80x48") != null);
+
+    const burst = try toolCaptureBurst(arena.allocator(), try testArgs(arena.allocator(), "{\"count\":2,\"interval_ms\":50,\"quality\":30}"));
+    try std.testing.expect(std.mem.indexOf(u8, resultText(burst), "Burst: 2 frames") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resultText(burst), "Resolution: 80x48 framebuffer") != null);
+    try std.testing.expectEqual(@as(u32, 3), agent.binary_requests.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), agent.stream_start_requests.load(.acquire));
+    var i: usize = 0;
+    while (i < 3) : (i += 1) {
+        try std.testing.expect(std.mem.indexOf(u8, agent.recordedRequest(i), "\"virtual_desktop\":1") != null);
+    }
+}
+
+test "click confirmation raw capture uses virtual_desktop and translated pointer" {
+    tool_globals_mutex.lock();
+    defer tool_globals_mutex.unlock();
+    const allocator = std.testing.allocator;
+    beginCallTracking(null);
+    defer beginCallTracking(null);
+
+    const caps = try testV2Caps(allocator, .{
+        .commands = "\"capabilities\",\"screen_info\",\"screenshot\",\"mouse_click\",\"click_marker\"",
+        .native = "\"screenshot\",\"cursor_compose\",\"raw_frame\",\"virtual_desktop\"",
+        .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\",\"click_marker\"],\"input\":[\"mouse_click\"]",
+        .features = "\"command_families\",\"binary_channel\"",
+    });
+    defer allocator.free(caps);
+    var h_addr = try std.net.Address.parseIp4("127.0.0.1", 0);
+    var agent = RawBackendAgent{
+        .listener = try h_addr.listen(.{}),
+        .capabilities = caps,
+        .screen_info_resp = "{\"status\":\"ok\",\"data\":{\"monitors\":[{\"x\":0,\"y\":0,\"w\":64,\"h\":48,\"primary\":true}],\"dpi\":96,\"virtual_desktop\":{\"x\":-10,\"y\":0,\"w\":64,\"h\":48}}}\n",
+    };
+    defer agent.close();
+    try agent.start();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cfg = try agentOnlyConfig(allocator, agent.listener.listen_address.getPort());
+    defer allocator.free(cfg);
+    var reg = try poolTestRegistryJson(allocator, &tmp, cfg);
+    defer reg.deinit();
+    var pool = ConnectionPool.init(allocator);
+    var h_pool = HelperPool.init(allocator);
+    setup(allocator, &reg, &pool, &h_pool);
+    defer {
+        h_pool.deinit();
+        pool.deinit();
+        connections = null;
+        helper_connections = null;
+        global_registry = null;
+    }
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    const res = try toolClick(arena.allocator(), try testArgs(arena.allocator(), "{\"x\":10,\"y\":20}"));
+    const text = resultText(res);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Clicked at (10, 20)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Click marker requested at click location (agent acknowledged; painting not confirmed)") != null);
+    const content = res.object.get("content").?.array;
+    try std.testing.expectEqual(@as(usize, 2), content.items.len);
+    try std.testing.expectEqual(@as(u32, 1), agent.binary_requests.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), agent.screenshot_requests.load(.acquire));
+    const raw_req = agent.recordedRequest(0);
+    try std.testing.expect(std.mem.indexOf(u8, raw_req, "\"virtual_desktop\":1") != null);
+    const click_req = agent.findJsonRequest("\"command\":\"mouse_click\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, click_req, "\"x\":0,\"y\":20") != null);
+    const marker_req = agent.findJsonRequest("\"command\":\"click_marker\"") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, marker_req, "\"x\":0,\"y\":20") != null);
 }
 
 test "monitor screenshot uses indexed multi_monitor agent capture" {
@@ -19436,7 +20173,7 @@ test "monitor screenshot uses indexed multi_monitor agent capture" {
 
     const capabilities_v2 = try testV2Caps(allocator, .{
         .commands = "\"capabilities\",\"screen_info\",\"screenshot\"",
-        .native = "\"screenshot\",\"cursor_compose\",\"multi_monitor\"",
+        .native = "\"screenshot\",\"cursor_compose\",\"multi_monitor\",\"virtual_desktop\"",
         .families = "\"capability\":[\"capabilities\"],\"screen\":[\"screen_info\",\"screenshot\"]",
         .monitors = "[{\"x\":0,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":true},{\"x\":1920,\"y\":0,\"w\":1280,\"h\":1024,\"primary\":false}]",
     });
@@ -19479,6 +20216,7 @@ test "monitor screenshot uses indexed multi_monitor agent capture" {
     const mon_req = agent.recordedRequest(agent.requestCount() - 1);
     try std.testing.expect(std.mem.indexOf(u8, mon_req, "\"command\":\"screenshot\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, mon_req, "\"monitor\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mon_req, "\"virtual_desktop\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, mon_req, "\"x\":") == null);
     try std.testing.expect(std.mem.indexOf(u8, mon_req, "\"cursor\":1") != null);
     try std.testing.expectEqual(@as(u32, 1), agent.screenshot_calls.load(.acquire));
